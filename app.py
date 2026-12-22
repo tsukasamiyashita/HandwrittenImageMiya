@@ -6158,6 +6158,7 @@ class AdvancedAnnotationApp(QMainWindow):
             self.open_file_path(file_path, skip_confirm=True)
 
     def open_file_path(self, file_path, skip_confirm=False):
+        file_path = os.path.abspath(file_path)
         if not os.path.exists(file_path):
             QMessageBox.warning(self, "エラー", f"ファイルが見つかりませんでした。\n{file_path}")
             self.recent_files = [p for p in self.recent_files if os.path.normcase(p) != os.path.normcase(file_path)]
@@ -6880,4 +6881,19 @@ if __name__ == "__main__":
     apply_light_theme(app)
     window = AdvancedAnnotationApp()
     window.showMaximized()
+
+    # エクスプローラーの「プログラムで開く」や関連付け起動時の引数ファイルを読み込み
+    startup_file = None
+    for raw_arg in app.arguments()[1:]:
+        candidate = raw_arg.strip()
+        if not candidate:
+            continue
+        if candidate.startswith("-") and not os.path.exists(candidate):
+            continue
+        startup_file = os.path.abspath(candidate)
+        break
+
+    if startup_file:
+        QTimer.singleShot(0, lambda path=startup_file: window.open_file_path(path, skip_confirm=True))
+
     sys.exit(app.exec())
