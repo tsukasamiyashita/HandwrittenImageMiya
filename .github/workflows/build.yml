@@ -20,10 +20,12 @@ jobs:
         python-version: '3.11'
 
     # 必要なライブラリのインストール
+    # icon.ico の実体が PNG 形式のため、PyInstaller でのアイコン変換用に pillow もインストールする
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install pymupdf==1.24.10 PyQt6 pyinstaller
+        pip install -r requirements.txt
+        pip install pyinstaller pillow
 
     # PyInstallerでexe化の実行
     - name: Build with PyInstaller
