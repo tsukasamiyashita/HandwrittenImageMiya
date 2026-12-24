@@ -3,10 +3,6 @@ import os
 import math
 import json
 import tempfile
-try:
-    import pymupdf
-except ImportError:
-    import fitz as pymupdf
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QGraphicsView, QGraphicsScene,
     QToolBar, QFileDialog, QInputDialog, QColorDialog, QFontDialog,
@@ -24,14 +20,41 @@ from PyQt6.QtGui import (
     QBrush, QPalette, QIcon, QCursor, QDoubleValidator, QKeySequence,
     QGuiApplication, QFontMetricsF
 )
+from PyQt6 import sip
 from PyQt6.QtCore import (
     Qt, QPointF, QRectF, QLineF, QTimer, QBuffer, QByteArray, QIODevice,
-    QSettings, pyqtSignal, QSize, QRect, QPoint
+    QSettings, pyqtSignal, QSize, QRect
 )
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+
+_pymupdf_module = None
+
+
+def _get_pymupdf():
+    """PDF操作時のみPyMuPDFを遅延インポートしてアプリ起動を高速化する"""
+    global _pymupdf_module
+    if _pymupdf_module is None:
+        try:
+            import pymupdf as _mod
+        except ImportError:
+            import fitz as _mod
+        _pymupdf_module = _mod
+    return _pymupdf_module
+
+
+def _is_qt_alive(obj):
+    """PyQt6ラッパーのC++オブジェクトが破棄されていないか安全に判定する"""
+    if obj is None:
+        return False
+    try:
+        return not sip.isdeleted(obj)
+    except Exception:
+        return False
 
 APP_NAME = "HandwrittenImageMiya"
-APP_VERSION = "v2.1.0"
+APP_VERSION = "v2.2.0"
 PROJECT_FORMAT_VERSION = "2.1.0"
+SINGLE_INSTANCE_SERVER_NAME = f"{APP_NAME}_SingleInstance"
 DEFAULT_FONT_FAMILY = "Meiryo UI"
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
 SUPPORTED_OPEN_EXTS = SUPPORTED_IMAGE_EXTS | {".pdf", ".hwi"}
@@ -151,7 +174,7 @@ def render_pdf_page_to_pixmap(page, target_dpi=150.0, max_dim=3600):
         zoom = max_dim / max_side
     zoom = max(0.5, zoom)
 
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+    pix = page.get_pixmap(matrix=_get_pymupdf().Matrix(zoom, zoom), alpha=False)
     samples = pix.samples  # バッファの寿命を明示的に保持
     qimg = QImage(samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
     return QPixmap.fromImage(qimg)
@@ -220,8 +243,15 @@ def create_blur_pixmap(source_pixmap, strength=12):
     )
 
 
+_COLOR_ICON_CACHE = {}
+
+
 def create_color_icon(color, size=14):
-    """現在選択中の色を分かりやすく示すスウォッチアイコンを生成する"""
+    """現在選択中の色を分かりやすく示すスウォッチアイコンをキャッシュ付きで生成する"""
+    key = (color.rgba(), int(size))
+    cached = _COLOR_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pix)
@@ -239,7 +269,11 @@ def create_color_icon(color, size=14):
     painter.setPen(QPen(QColor("#555555"), 1))
     painter.drawRect(0, 0, size - 1, size - 1)
     painter.end()
-    return QIcon(pix)
+    icon = QIcon(pix)
+    if len(_COLOR_ICON_CACHE) >= 256:
+        _COLOR_ICON_CACHE.clear()
+    _COLOR_ICON_CACHE[key] = icon
+    return icon
 
 
 def snap_line_point(start, end):
@@ -268,22 +302,22 @@ def snap_square_point(anchor, current):
 def build_shape_path(shape_type, rect):
     """指定された矩形内に収まる拡張図形のQPainterPathを生成する"""
     r = QRectF(rect).normalized()
-    l, t, ri, b = r.left(), r.top(), r.right(), r.bottom()
+    lf, t, ri, b = r.left(), r.top(), r.right(), r.bottom()
     w, h = r.width(), r.height()
     cx, cy = r.center().x(), r.center().y()
     path = QPainterPath()
 
     if w < 1e-3 and h < 1e-3:
-        path.moveTo(l, t)
+        path.moveTo(lf, t)
         return path
 
     if shape_type in ("jp_corner_bracket", "jp_corner_open", "jp_corner_close"):
         if shape_type == "jp_corner_open":
             path.moveTo(ri, t)
-            path.lineTo(l, t)
-            path.lineTo(l, b)
+            path.lineTo(lf, t)
+            path.lineTo(lf, b)
         elif shape_type == "jp_corner_close":
-            path.moveTo(l, b)
+            path.moveTo(lf, b)
             path.lineTo(ri, b)
             path.lineTo(ri, t)
         else:
@@ -291,9 +325,9 @@ def build_shape_path(shape_type, rect):
             arm_x = min(arm, w * 0.45)
             arm_y = min(arm, h * 0.45)
             # 左上「
-            path.moveTo(l + arm_x, t)
-            path.lineTo(l, t)
-            path.lineTo(l, t + arm_y)
+            path.moveTo(lf + arm_x, t)
+            path.lineTo(lf, t)
+            path.lineTo(lf, t + arm_y)
             # 右下 」
             path.moveTo(ri - arm_x, b)
             path.lineTo(ri, b)
@@ -306,10 +340,10 @@ def build_shape_path(shape_type, rect):
             lip = w
         if shape_type in ("bracket_lr", "bracket_left"):
             # 左 [
-            path.moveTo(l + lip, t)
-            path.lineTo(l, t)
-            path.lineTo(l, b)
-            path.lineTo(l + lip, b)
+            path.moveTo(lf + lip, t)
+            path.lineTo(lf, t)
+            path.lineTo(lf, b)
+            path.lineTo(lf + lip, b)
         if shape_type in ("bracket_lr", "bracket_right"):
             # 右 ]
             path.moveTo(ri - lip, t)
@@ -324,14 +358,14 @@ def build_shape_path(shape_type, rect):
             lip = h
         if shape_type in ("bracket_tb", "bracket_top"):
             # 上 ⊓
-            path.moveTo(l, t + lip)
-            path.lineTo(l, t)
+            path.moveTo(lf, t + lip)
+            path.lineTo(lf, t)
             path.lineTo(ri, t)
             path.lineTo(ri, t + lip)
         if shape_type in ("bracket_tb", "bracket_bottom"):
             # 下 ⊔
-            path.moveTo(l, b - lip)
-            path.lineTo(l, b)
+            path.moveTo(lf, b - lip)
+            path.lineTo(lf, b)
             path.lineTo(ri, b)
             path.lineTo(ri, b - lip)
 
@@ -340,13 +374,13 @@ def build_shape_path(shape_type, rect):
         mid_off = bw * 0.55
         if shape_type in ("brace_lr", "brace_left"):
             # 左 {
-            path.moveTo(l + bw, t)
-            path.cubicTo(l + mid_off * 0.4, t, l + mid_off, t + h * 0.08, l + mid_off, t + h * 0.22)
-            path.lineTo(l + mid_off, cy - h * 0.08)
-            path.cubicTo(l + mid_off, cy - h * 0.02, l + bw * 0.2, cy, l, cy)
-            path.cubicTo(l + bw * 0.2, cy, l + mid_off, cy + h * 0.02, l + mid_off, cy + h * 0.08)
-            path.lineTo(l + mid_off, b - h * 0.22)
-            path.cubicTo(l + mid_off, b - h * 0.08, l + mid_off * 0.4, b, l + bw, b)
+            path.moveTo(lf + bw, t)
+            path.cubicTo(lf + mid_off * 0.4, t, lf + mid_off, t + h * 0.08, lf + mid_off, t + h * 0.22)
+            path.lineTo(lf + mid_off, cy - h * 0.08)
+            path.cubicTo(lf + mid_off, cy - h * 0.02, lf + bw * 0.2, cy, lf, cy)
+            path.cubicTo(lf + bw * 0.2, cy, lf + mid_off, cy + h * 0.02, lf + mid_off, cy + h * 0.08)
+            path.lineTo(lf + mid_off, b - h * 0.22)
+            path.cubicTo(lf + mid_off, b - h * 0.08, lf + mid_off * 0.4, b, lf + bw, b)
         if shape_type in ("brace_lr", "brace_right"):
             # 右 }
             path.moveTo(ri - bw, t)
@@ -362,8 +396,8 @@ def build_shape_path(shape_type, rect):
         mid_off = bh * 0.55
         if shape_type in ("brace_tb", "brace_top"):
             # 上側 波括弧
-            path.moveTo(l, t + bh)
-            path.cubicTo(l, t + mid_off * 0.4, l + w * 0.08, t + mid_off, l + w * 0.22, t + mid_off)
+            path.moveTo(lf, t + bh)
+            path.cubicTo(lf, t + mid_off * 0.4, lf + w * 0.08, t + mid_off, lf + w * 0.22, t + mid_off)
             path.lineTo(cx - w * 0.08, t + mid_off)
             path.cubicTo(cx - w * 0.02, t + mid_off, cx, t + bh * 0.2, cx, t)
             path.cubicTo(cx, t + bh * 0.2, cx + w * 0.02, t + mid_off, cx + w * 0.08, t + mid_off)
@@ -371,8 +405,8 @@ def build_shape_path(shape_type, rect):
             path.cubicTo(ri - w * 0.08, t + mid_off, ri, t + mid_off * 0.4, ri, t + bh)
         if shape_type in ("brace_tb", "brace_bottom"):
             # 下側 波括弧
-            path.moveTo(l, b - bh)
-            path.cubicTo(l, b - mid_off * 0.4, l + w * 0.08, b - mid_off, l + w * 0.22, b - mid_off)
+            path.moveTo(lf, b - bh)
+            path.cubicTo(lf, b - mid_off * 0.4, lf + w * 0.08, b - mid_off, lf + w * 0.22, b - mid_off)
             path.lineTo(cx - w * 0.08, b - mid_off)
             path.cubicTo(cx - w * 0.02, b - mid_off, cx, b - bh * 0.2, cx, b)
             path.cubicTo(cx, b - bh * 0.2, cx + w * 0.02, b - mid_off, cx + w * 0.08, b - mid_off)
@@ -384,17 +418,17 @@ def build_shape_path(shape_type, rect):
         ax = min(arm, w * 0.4)
         ay = min(arm, h * 0.4)
         # 左上
-        path.moveTo(l + ax, t)
-        path.lineTo(l, t)
-        path.lineTo(l, t + ay)
+        path.moveTo(lf + ax, t)
+        path.lineTo(lf, t)
+        path.lineTo(lf, t + ay)
         # 右上
         path.moveTo(ri - ax, t)
         path.lineTo(ri, t)
         path.lineTo(ri, t + ay)
         # 左下
-        path.moveTo(l + ax, b)
-        path.lineTo(l, b)
-        path.lineTo(l, b - ay)
+        path.moveTo(lf + ax, b)
+        path.lineTo(lf, b)
+        path.lineTo(lf, b - ay)
         # 右下
         path.moveTo(ri - ax, b)
         path.lineTo(ri, b)
@@ -404,7 +438,7 @@ def build_shape_path(shape_type, rect):
         path.moveTo(cx, t)
         path.lineTo(ri, cy)
         path.lineTo(cx, b)
-        path.lineTo(l, cy)
+        path.lineTo(lf, cy)
         path.closeSubpath()
 
     elif shape_type == "pentagon":
@@ -419,12 +453,12 @@ def build_shape_path(shape_type, rect):
 
     elif shape_type == "hexagon":
         dx = w * 0.25
-        path.moveTo(l + dx, t)
+        path.moveTo(lf + dx, t)
         path.lineTo(ri - dx, t)
         path.lineTo(ri, cy)
         path.lineTo(ri - dx, b)
-        path.lineTo(l + dx, b)
-        path.lineTo(l, cy)
+        path.lineTo(lf + dx, b)
+        path.lineTo(lf, cy)
         path.closeSubpath()
 
     elif shape_type == "star":
@@ -439,45 +473,45 @@ def build_shape_path(shape_type, rect):
         path.closeSubpath()
 
     elif shape_type == "cloud":
-        path.moveTo(l + w * 0.22, t + h * 0.30)
-        path.cubicTo(l + w * 0.22, t + h * 0.04, l + w * 0.48, t + h * 0.00, l + w * 0.55, t + h * 0.20)
-        path.cubicTo(l + w * 0.68, t + h * 0.04, l + w * 0.90, t + h * 0.16, l + w * 0.85, t + h * 0.38)
-        path.cubicTo(l + w * 1.02, t + h * 0.45, l + w * 1.02, t + h * 0.72, l + w * 0.84, t + h * 0.78)
-        path.cubicTo(l + w * 0.85, t + h * 0.98, l + w * 0.58, t + h * 1.02, l + w * 0.48, t + h * 0.84)
-        path.cubicTo(l + w * 0.35, t + h * 1.02, l + w * 0.12, t + h * 0.94, l + w * 0.16, t + h * 0.76)
-        path.cubicTo(l - w * 0.02, t + h * 0.68, l + w * 0.00, t + h * 0.36, l + w * 0.22, t + h * 0.30)
+        path.moveTo(lf + w * 0.22, t + h * 0.30)
+        path.cubicTo(lf + w * 0.22, t + h * 0.04, lf + w * 0.48, t + h * 0.00, lf + w * 0.55, t + h * 0.20)
+        path.cubicTo(lf + w * 0.68, t + h * 0.04, lf + w * 0.90, t + h * 0.16, lf + w * 0.85, t + h * 0.38)
+        path.cubicTo(lf + w * 1.02, t + h * 0.45, lf + w * 1.02, t + h * 0.72, lf + w * 0.84, t + h * 0.78)
+        path.cubicTo(lf + w * 0.85, t + h * 0.98, lf + w * 0.58, t + h * 1.02, lf + w * 0.48, t + h * 0.84)
+        path.cubicTo(lf + w * 0.35, t + h * 1.02, lf + w * 0.12, t + h * 0.94, lf + w * 0.16, t + h * 0.76)
+        path.cubicTo(lf - w * 0.02, t + h * 0.68, lf + w * 0.00, t + h * 0.36, lf + w * 0.22, t + h * 0.30)
         path.closeSubpath()
 
     elif shape_type == "check":
-        path.moveTo(l + w * 0.08, t + h * 0.52)
-        path.lineTo(l + w * 0.38, t + h * 0.86)
-        path.lineTo(l + w * 0.92, t + h * 0.14)
+        path.moveTo(lf + w * 0.08, t + h * 0.52)
+        path.lineTo(lf + w * 0.38, t + h * 0.86)
+        path.lineTo(lf + w * 0.92, t + h * 0.14)
 
     elif shape_type == "cross":
-        path.moveTo(l + w * 0.10, t + h * 0.10)
+        path.moveTo(lf + w * 0.10, t + h * 0.10)
         path.lineTo(ri - w * 0.10, b - h * 0.10)
         path.moveTo(ri - w * 0.10, t + h * 0.10)
-        path.lineTo(l + w * 0.10, b - h * 0.10)
+        path.lineTo(lf + w * 0.10, b - h * 0.10)
 
     elif shape_type == "block_arrow_right":
-        head_x = l + w * 0.58
+        head_x = lf + w * 0.58
         sy1, sy2 = t + h * 0.26, b - h * 0.26
-        path.moveTo(l, sy1)
+        path.moveTo(lf, sy1)
         path.lineTo(head_x, sy1)
         path.lineTo(head_x, t)
         path.lineTo(ri, cy)
         path.lineTo(head_x, b)
         path.lineTo(head_x, sy2)
-        path.lineTo(l, sy2)
+        path.lineTo(lf, sy2)
         path.closeSubpath()
 
     elif shape_type == "block_arrow_left":
-        head_x = l + w * 0.42
+        head_x = lf + w * 0.42
         sy1, sy2 = t + h * 0.26, b - h * 0.26
         path.moveTo(ri, sy1)
         path.lineTo(head_x, sy1)
         path.lineTo(head_x, t)
-        path.lineTo(l, cy)
+        path.lineTo(lf, cy)
         path.lineTo(head_x, b)
         path.lineTo(head_x, sy2)
         path.lineTo(ri, sy2)
@@ -485,10 +519,10 @@ def build_shape_path(shape_type, rect):
 
     elif shape_type == "block_arrow_up":
         head_y = t + h * 0.42
-        sx1, sx2 = l + w * 0.26, ri - w * 0.26
+        sx1, sx2 = lf + w * 0.26, ri - w * 0.26
         path.moveTo(sx1, b)
         path.lineTo(sx1, head_y)
-        path.lineTo(l, head_y)
+        path.lineTo(lf, head_y)
         path.lineTo(cx, t)
         path.lineTo(ri, head_y)
         path.lineTo(sx2, head_y)
@@ -497,10 +531,10 @@ def build_shape_path(shape_type, rect):
 
     elif shape_type == "block_arrow_down":
         head_y = t + h * 0.58
-        sx1, sx2 = l + w * 0.26, ri - w * 0.26
+        sx1, sx2 = lf + w * 0.26, ri - w * 0.26
         path.moveTo(sx1, t)
         path.lineTo(sx1, head_y)
-        path.lineTo(l, head_y)
+        path.lineTo(lf, head_y)
         path.lineTo(cx, b)
         path.lineTo(ri, head_y)
         path.lineTo(sx2, head_y)
@@ -817,6 +851,7 @@ class CustomGraphicsView(QGraphicsView):
     """拡大縮小、横スクロール、パン移動、ドラッグ＆ドロップに対応したカスタムQGraphicsView"""
     zoomChanged = pyqtSignal(float)
     fileDropped = pyqtSignal(str, bool)  # (path, insert_as_annotation)
+    filesDropped = pyqtSignal(list, bool)  # (paths, insert_as_annotation)
 
     MIN_ZOOM = 0.05
     MAX_ZOOM = 20.0
@@ -831,7 +866,8 @@ class CustomGraphicsView(QGraphicsView):
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.BoundingRectViewportUpdate)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
-        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+        self.setRubberBandSelectionMode(Qt.ItemSelectionMode.IntersectsItemShape)
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
 
@@ -974,14 +1010,17 @@ class CustomGraphicsView(QGraphicsView):
     def dropEvent(self, event):
         if event.mimeData().hasUrls():
             insert_mode = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            matched_paths = []
             for url in event.mimeData().urls():
                 if url.isLocalFile():
                     path = url.toLocalFile()
                     ext = os.path.splitext(path)[1].lower()
                     if ext in SUPPORTED_OPEN_EXTS:
-                        self.fileDropped.emit(path, insert_mode)
-                        event.acceptProposedAction()
-                        return
+                        matched_paths.append(path)
+            if matched_paths:
+                self.filesDropped.emit(matched_paths, insert_mode)
+                event.acceptProposedAction()
+                return
         super().dropEvent(event)
 
 
@@ -1874,13 +1913,8 @@ class CurvedArrowItem(QGraphicsItem):
         dx = abs(self._p2.x() - self._p1.x())
         dy = abs(self._p2.y() - self._p1.y())
         if dx >= dy:
-            if self._ctrl.y() < min_y - 16.0 or self._ctrl.y() > max_y + 16.0:
-                return False
-            return True
-        else:
-            if self._ctrl.x() < min_x - 16.0 or self._ctrl.x() > max_x + 16.0:
-                return True
-            return False
+            return not (self._ctrl.y() < min_y - 16.0 or self._ctrl.y() > max_y + 16.0)
+        return self._ctrl.x() < min_x - 16.0 or self._ctrl.x() > max_x + 16.0
 
     def _elbow_points(self):
         if self._elbow_mode_is_vertical_mid():
@@ -2513,8 +2547,11 @@ class AnnotationScene(QGraphicsScene):
         self._crop_orig_rect = None
         self._last_crop_dirty_rect = QRectF()
 
-        # スポイト状態（1x1オンデマンドサンプル＋差分再描画）
+        # スポイト状態（中〜高解像度キャッシュ＋超巨大画像オンデマンド自動切替）
         self._eyedropper_image = None
+        self._eyedropper_origin = QPointF()
+        self._eyedropper_last_px = None
+        self._eyedropper_last_color = None
         self._eyedropper_hover_pos = None
         self._eyedropper_hover_color = None
         self._last_eyedropper_rect = QRectF()
@@ -2546,7 +2583,7 @@ class AnnotationScene(QGraphicsScene):
         self._rotate_initial_rotation = 0.0
 
         self.current_path = None
-        self.copied_items = []
+        self._local_copied_items = []
 
         self.has_unsaved_changes = False
         self.margin_handles = []
@@ -2590,6 +2627,8 @@ class AnnotationScene(QGraphicsScene):
         return 1.0
 
     def _on_selection_changed(self):
+        if not _is_qt_alive(self):
+            return
         self.invalidate_handles()
         self.stateChanged.emit()
 
@@ -2658,6 +2697,23 @@ class AnnotationScene(QGraphicsScene):
         item.setTransformOriginPoint(desired)
         new_scene = item.mapToScene(desired)
         item.moveBy(old_scene.x() - new_scene.x(), old_scene.y() - new_scene.y())
+
+    def annotation_item_count(self):
+        """背景・ハンドル・一時UIを除いた注釈アイテムの個数のみをソートなしで高速取得する"""
+        count = 0
+        for item in self.items():
+            if (
+                item == self.bg_item
+                or item.zValue() < 0
+                or item == self.pending_text_item
+                or isinstance(item, MarginHandleItem)
+                or item == self.temp_item
+                or item.data(0) == "transient_ui"
+                or item.parentItem() is not None
+            ):
+                continue
+            count += 1
+        return count
 
     def annotation_items(self):
         """背景・ハンドル・配置待ち・一時UIを除いた全注釈アイテムをZ値昇順で返す"""
@@ -3055,8 +3111,11 @@ class AnnotationScene(QGraphicsScene):
             self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
 
     def set_eyedropper_image(self, image=None):
-        """後方互換のために残しつつ、メモリ消費ゼロのオンデマンドサンプル方式で初期化する"""
-        self._eyedropper_image = None
+        """スポイト状態を初期化する（実際のスナップショットは初回サンプル時にオンデマンド生成）"""
+        self._eyedropper_image = image
+        self._eyedropper_origin = QPointF()
+        self._eyedropper_last_px = None
+        self._eyedropper_last_color = None
         self._eyedropper_hover_pos = None
         self._eyedropper_hover_color = None
         self._last_eyedropper_rect = QRectF()
@@ -3065,6 +3124,9 @@ class AnnotationScene(QGraphicsScene):
         had = not self._last_eyedropper_rect.isEmpty() or self._eyedropper_hover_pos is not None
         dirty = QRectF(self._last_eyedropper_rect)
         self._eyedropper_image = None
+        self._eyedropper_origin = QPointF()
+        self._eyedropper_last_px = None
+        self._eyedropper_last_color = None
         self._eyedropper_hover_pos = None
         self._eyedropper_hover_color = None
         self._last_eyedropper_rect = QRectF()
@@ -3109,10 +3171,8 @@ class AnnotationScene(QGraphicsScene):
         if sr.isEmpty():
             return 0
         removed = 0
-        for item in list(self.annotation_items()):
-            if isinstance(item, SpotlightItem):
-                item_rect = item.mapRectToScene(item.rect())
-            elif isinstance(item, MagnifierItem):
+        for item in self.annotation_items():
+            if isinstance(item, (SpotlightItem, MagnifierItem)):
                 item_rect = item.mapRectToScene(item.rect())
             else:
                 item_rect = item.sceneBoundingRect()
@@ -3880,24 +3940,69 @@ class AnnotationScene(QGraphicsScene):
                     self.temp_item.setZValue(self.get_next_z_value())
                     self.addItem(self.temp_item)
 
+    def _ensure_eyedropper_snapshot(self, sr):
+        """通常解像度ではスポイト中のみ1枚のスナップショットをキャッシュしてO(1)色取得を実現する"""
+        if self._eyedropper_image is not None:
+            return True
+        w = max(1, int(round(sr.width())))
+        h = max(1, int(round(sr.height())))
+        # 16Mピクセル（例: 4096x4096）超の超巨大画像はオンデマンド1x1レンダーへフォールバック
+        if w * h > 16_777_216:
+            return False
+        self._eyedropper_origin = QPointF(sr.left(), sr.top())
+        if (
+            self.annotation_item_count() == 0
+            and self.bg_item is not None
+            and self.bg_item.pos().isNull()
+            and self.bg_item.pixmap().width() == w
+            and self.bg_item.pixmap().height() == h
+            and abs(sr.left()) < 1e-6
+            and abs(sr.top()) < 1e-6
+        ):
+            self._eyedropper_image = self.bg_item.pixmap().toImage()
+            return not self._eyedropper_image.isNull()
+
+        img = QImage(w, h, QImage.Format.Format_RGB32)
+        img.fill(Qt.GlobalColor.white)
+        prev_export = self._is_exporting
+        self._is_exporting = True
+        painter = QPainter(img)
+        self.render(painter, QRectF(0.0, 0.0, float(w), float(h)), sr)
+        painter.end()
+        self._is_exporting = prev_export
+        self._eyedropper_image = img
+        return True
+
     def _sample_eyedropper_color(self, scene_pos):
-        """指定座標の1x1ピクセルのみをオンデマンド描画して即座に色を取得する（メモリ負荷ゼロ）"""
+        """指定座標のピクセル色をキャッシュまたは1x1オンデマンド描画で高速取得する"""
         if self.bg_item is None:
             return None
         sr = self.sceneRect()
         if sr.isEmpty() or not sr.contains(scene_pos):
             return None
-        px = min(max(sr.left(), math.floor(scene_pos.x())), max(sr.left(), sr.right() - 1.0))
-        py = min(max(sr.top(), math.floor(scene_pos.y())), max(sr.top(), sr.bottom() - 1.0))
-        img = QImage(1, 1, QImage.Format.Format_RGB32)
-        img.fill(Qt.GlobalColor.white)
-        prev_export = self._is_exporting
-        self._is_exporting = True
-        painter = QPainter(img)
-        self.render(painter, QRectF(0.0, 0.0, 1.0, 1.0), QRectF(px, py, 1.0, 1.0))
-        painter.end()
-        self._is_exporting = prev_export
-        return img.pixelColor(0, 0)
+        px = int(min(max(sr.left(), math.floor(scene_pos.x())), max(sr.left(), sr.right() - 1.0)))
+        py = int(min(max(sr.top(), math.floor(scene_pos.y())), max(sr.top(), sr.bottom() - 1.0)))
+        if self._eyedropper_last_px == (px, py) and self._eyedropper_last_color is not None:
+            return self._eyedropper_last_color
+
+        if self._ensure_eyedropper_snapshot(sr):
+            ix = max(0, min(self._eyedropper_image.width() - 1, int(px - self._eyedropper_origin.x())))
+            iy = max(0, min(self._eyedropper_image.height() - 1, int(py - self._eyedropper_origin.y())))
+            color = self._eyedropper_image.pixelColor(ix, iy)
+        else:
+            img = QImage(1, 1, QImage.Format.Format_RGB32)
+            img.fill(Qt.GlobalColor.white)
+            prev_export = self._is_exporting
+            self._is_exporting = True
+            painter = QPainter(img)
+            self.render(painter, QRectF(0.0, 0.0, 1.0, 1.0), QRectF(float(px), float(py), 1.0, 1.0))
+            painter.end()
+            self._is_exporting = prev_export
+            color = img.pixelColor(0, 0)
+
+        self._eyedropper_last_px = (px, py)
+        self._eyedropper_last_color = color
+        return color
 
     def mouseDoubleClickEvent(self, event):
         if self.current_tool == "crop" and self.crop_rect is not None and self.crop_rect.width() >= 10 and self.crop_rect.height() >= 10:
@@ -4001,7 +4106,9 @@ class AnnotationScene(QGraphicsScene):
                     cursor = Qt.CursorShape.SizeBDiagCursor
                 elif cr.contains(pos):
                     cursor = Qt.CursorShape.SizeAllCursor
-                self.views()[0].viewport().setCursor(cursor)
+                vp = self.views()[0].viewport()
+                if vp.cursor().shape() != cursor:
+                    vp.setCursor(cursor)
             return
 
         if self.current_tool == "select":
@@ -4034,7 +4141,9 @@ class AnnotationScene(QGraphicsScene):
                         )
 
                 if self.views():
-                    self.views()[0].viewport().setCursor(cursor_shape)
+                    vp = self.views()[0].viewport()
+                    if vp.cursor().shape() != cursor_shape:
+                        vp.setCursor(cursor_shape)
 
                 super().mouseMoveEvent(event)
                 return
@@ -4568,12 +4677,14 @@ class AnnotationScene(QGraphicsScene):
 
         copy_action = menu.addAction("コピー (Ctrl+C)")
         copy_action.setEnabled(has_target)
+        cut_action = menu.addAction("切り取り (Ctrl+X)")
+        cut_action.setEnabled(has_target)
         duplicate_action = menu.addAction("複製 (Ctrl+D)")
         duplicate_action.setEnabled(has_target)
         paste_action = menu.addAction("貼り付け (Ctrl+V)")
         clipboard = QGuiApplication.clipboard()
         has_clip_image = bool(clipboard and clipboard.mimeData() and clipboard.mimeData().hasImage())
-        paste_action.setEnabled(bool(self.copied_items) or has_clip_image)
+        paste_action.setEnabled(self.has_copied_items() or has_clip_image)
 
         line_style_actions = {}
         if target_item is not None and isinstance(
@@ -4728,7 +4839,15 @@ class AnnotationScene(QGraphicsScene):
         elif action == send_back_action:
             self.send_to_back(target_item)
         elif action == copy_action:
-            self.copy_selected_items(fallback_item=target_item)
+            if self.copy_selected_items(fallback_item=target_item):
+                main_win = self.parent()
+                if hasattr(main_win, "show_toast"):
+                    main_win.show_toast("選択した注釈をコピーしました（別タブへも貼付可）", 1500)
+        elif action == cut_action:
+            if self.cut_selected_items(fallback_item=target_item):
+                main_win = self.parent()
+                if hasattr(main_win, "show_toast"):
+                    main_win.show_toast("選択した注釈を切り取りました（別タブへも貼付可）", 1500)
         elif action == duplicate_action:
             self.duplicate_selected_items()
         elif action == paste_action:
@@ -4894,12 +5013,7 @@ class AnnotationScene(QGraphicsScene):
                     SpotlightItem,
                     MagnifierItem,
                 ),
-            ):
-                pen = QPen(item.pen())
-                pen.setStyle(pen_style)
-                item.setPen(pen)
-                changed = True
-            elif isinstance(item, CustomTextItem) and item.pen().style() != Qt.PenStyle.NoPen:
+            ) or (isinstance(item, CustomTextItem) and item.pen().style() != Qt.PenStyle.NoPen):
                 pen = QPen(item.pen())
                 pen.setStyle(pen_style)
                 item.setPen(pen)
@@ -4927,8 +5041,37 @@ class AnnotationScene(QGraphicsScene):
                 self.save_state()
                 self.invalidate_handles()
 
+    def _get_clipboard_store(self):
+        """親ウィンドウのタブ間共有クリップボード辞書を返す（単独利用時はローカルにフォールバック）"""
+        main_win = self.parent()
+        if main_win is not None and hasattr(main_win, "shared_object_clipboard"):
+            return main_win.shared_object_clipboard
+        if not hasattr(self, "_local_clipboard_store"):
+            self._local_clipboard_store = {
+                "items": self._local_copied_items,
+                "source_scene_id": None,
+                "last_paste_scene_id": None,
+                "paste_count": 0,
+            }
+        return self._local_clipboard_store
+
+    def has_copied_items(self):
+        return bool(self._get_clipboard_store().get("items"))
+
+    @property
+    def copied_items(self):
+        return self._get_clipboard_store().get("items", [])
+
+    @copied_items.setter
+    def copied_items(self, value):
+        store = self._get_clipboard_store()
+        store["items"] = list(value)
+        store["source_scene_id"] = id(self)
+        store["last_paste_scene_id"] = None
+        store["paste_count"] = 0
+
     def copy_selected_items(self, fallback_item=None):
-        """選択中アイテムをすべてコピーする"""
+        """選択中アイテムをすべてタブ間共有クリップボードへコピーする"""
         targets = [
             it for it in self.selectedItems()
             if it != self.bg_item and not isinstance(it, MarginHandleItem)
@@ -4941,33 +5084,102 @@ class AnnotationScene(QGraphicsScene):
         for it in targets:
             d = self._serialize_item_to_dict(it)
             if d is not None:
-                d["_scene_origin"] = QPointF(it.sceneBoundingRect().topLeft())
+                if isinstance(it, (SpotlightItem, MagnifierItem)):
+                    br = it.mapRectToScene(it.rect())
+                else:
+                    br = it.sceneBoundingRect()
+                d["_scene_origin"] = QPointF(br.topLeft())
+                d["_scene_rect"] = QRectF(br)
                 serialized.append(d)
 
         if serialized:
-            self.copied_items = serialized
+            store = self._get_clipboard_store()
+            store["items"] = serialized
+            store["source_scene_id"] = id(self)
+            store["last_paste_scene_id"] = None
+            store["paste_count"] = 0
             main_win = self.parent()
             if hasattr(main_win, "mark_clipboard_source_scene"):
                 main_win.mark_clipboard_source_scene()
             return True
         return False
 
+    def cut_selected_items(self, fallback_item=None):
+        """選択中アイテムをタブ間共有クリップボードへ切り取り（コピー後に削除）する"""
+        targets = [
+            it for it in self.selectedItems()
+            if it != self.bg_item and not isinstance(it, MarginHandleItem)
+        ]
+        if not targets and fallback_item is not None:
+            targets = [fallback_item]
+        if not targets:
+            return False
+        if not self.copy_selected_items(fallback_item=fallback_item):
+            return False
+        deleted = False
+        for item in targets:
+            if item.scene() is self and item != self.bg_item and not isinstance(item, MarginHandleItem):
+                self.removeItem(item)
+                deleted = True
+        if deleted:
+            self.has_unsaved_changes = True
+            self.save_state()
+            self.invalidate_handles()
+        return deleted
+
     def paste_items(self, pos=None):
-        """コピーしたアイテム群を指定位置（省略時は少しずらした位置）に貼り付ける"""
-        if not self.copied_items:
+        """共有クリップボードのアイテム群を指定位置（別タブ貼付時は自動位置補正）に貼り付ける"""
+        store = self._get_clipboard_store()
+        items = store.get("items") or []
+        if not items:
             return False
 
         self.clearSelection()
-        min_x = min(d["_scene_origin"].x() for d in self.copied_items)
-        min_y = min(d["_scene_origin"].y() for d in self.copied_items)
+        group_rect = QRectF()
+        for d in items:
+            r = d.get("_scene_rect")
+            if r is None:
+                origin = d.get("_scene_origin", QPointF(0.0, 0.0))
+                r = QRectF(origin.x(), origin.y(), 1.0, 1.0)
+            group_rect = group_rect.united(r) if not group_rect.isEmpty() else QRectF(r)
 
-        if pos is None:
-            offset = QPointF(24.0, 24.0)
-        else:
+        min_x = group_rect.left()
+        min_y = group_rect.top()
+        same_scene = (store.get("source_scene_id") == id(self))
+
+        if pos is not None:
             offset = QPointF(pos.x() - min_x, pos.y() - min_y)
+        else:
+            if same_scene:
+                if store.get("last_paste_scene_id") == id(self):
+                    store["paste_count"] = store.get("paste_count", 0) + 1
+                else:
+                    store["last_paste_scene_id"] = id(self)
+                    store["paste_count"] = 1
+                shift = 24.0 * store["paste_count"]
+                offset = QPointF(shift, shift)
+            else:
+                if store.get("last_paste_scene_id") == id(self):
+                    store["paste_count"] = store.get("paste_count", 0) + 1
+                else:
+                    store["last_paste_scene_id"] = id(self)
+                    store["paste_count"] = 0
+                shift = 24.0 * store["paste_count"]
+                sr = self.sceneRect()
+                if not sr.isEmpty() and not sr.intersects(group_rect):
+                    if self.views():
+                        v = self.views()[0]
+                        target_center = v.mapToScene(v.viewport().rect().center())
+                    else:
+                        target_center = sr.center()
+                    base_dx = target_center.x() - group_rect.center().x()
+                    base_dy = target_center.y() - group_rect.center().y()
+                    offset = QPointF(base_dx + shift, base_dy + shift)
+                else:
+                    offset = QPointF(shift, shift)
 
         pasted = []
-        for data in self.copied_items:
+        for data in items:
             new_item = self._create_item_from_dict(data)
             if new_item is not None:
                 new_item.moveBy(offset.x(), offset.y())
@@ -4977,11 +5189,6 @@ class AnnotationScene(QGraphicsScene):
                 pasted.append(new_item)
 
         if pasted:
-            # 連続ペースト時に重ならないよう元オフセットを更新
-            if pos is None:
-                for d in self.copied_items:
-                    d["pos"] = QPointF(d["pos"]) + offset
-                    d["_scene_origin"] = QPointF(d["_scene_origin"]) + offset
             self.has_unsaved_changes = True
             self.save_state()
             self.invalidate_handles()
@@ -6217,7 +6424,7 @@ class ToastBanner(QLabel):
 
 
 class AboutDialog(QDialog):
-    """アプリアイコン・バージョン・v2.1.0ハイライトを見やすく表示するバージョン情報ダイアログ"""
+    """アプリアイコン・バージョン・v2.2.0ハイライトを見やすく表示するバージョン情報ダイアログ"""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"{APP_NAME} について")
@@ -6271,7 +6478,7 @@ class AboutDialog(QDialog):
         header_layout.addLayout(title_col, 1)
         layout.addWidget(header)
 
-        # v2.1.0 ハイライトカード
+        # v2.2.0 ハイライトカード
         info_browser = QTextBrowser(self)
         info_browser.setStyleSheet(
             "QTextBrowser { background-color: #FFFFFF; border: 1px solid #D5DBE2; border-radius: 6px; padding: 6px; }"
@@ -6329,7 +6536,7 @@ class HelpCenterDialog(QDialog):
             [
                 ("📸 画面撮影", "Ctrl+Shift+A", "画面上の好きな範囲をドラッグして撮影し、そのまま編集を始められます（Enterで全画面撮影）。"),
                 ("📋 画像コピー", "Ctrl+Shift+C", "完成した注釈画像をクリップボードにコピーします。Teams・Slack・メール・Wordへすぐ貼り付けできます。"),
-                ("📂 開く / D&D", "Ctrl+O", "PNG・JPG・BMP・GIF・WebP・PDF・プロジェクト(.hwi)を開けます。ウィンドウへのドラッグ＆ドロップにも対応しています。"),
+                ("📂 開く / タブ表示", "Ctrl+O / Ctrl+T", "PNG・JPG・BMP・GIF・WebP・PDF・プロジェクト(.hwi)をタブで複数同時に開けます。ウィンドウへのドラッグ＆ドロップや、タブの並べ替えにも対応しています。"),
                 ("🖼️ 画像挿入 / 連結", "Ctrl+ドロップ", "別の画像やPDFページを注釈として重ねて配置（右クリックで枠線・影表示も可）。編集メニューから2枚の画像を左右・上下に並べるBefore/After連結も可能です。"),
                 ("📄 新規 / 外周枠線・影", "Ctrl+N", "白紙キャンバスの作成に加え、編集メニューから白背景スクショが資料に埋もれない『外周の枠線・ドロップシャドウ』をワンクリックで追加できます。"),
             ],
@@ -6384,8 +6591,10 @@ class HelpCenterDialog(QDialog):
                 ("Ctrl + Shift + A", "画面を範囲選択して撮影し、すぐ編集を開始"),
                 ("Ctrl + Shift + C", "完成画像をクリップボードにコピー（チャットや資料へ即貼付）"),
                 ("Ctrl + Shift + V", "クリップボードの画像を新規キャンバスとして開く"),
-                ("Ctrl + N", "新規白紙キャンバスを作成"),
-                ("Ctrl + O", "画像・PDF・プロジェクト(.hwi)を開く"),
+                ("Ctrl + N", "新規白紙キャンバスを作成（新しいタブ）"),
+                ("Ctrl + T / Ctrl + W", "新しいタブを開く / 現在のタブを閉じる"),
+                ("Ctrl + Tab / Shift+Tab", "次のタブ / 前のタブへ切り替え"),
+                ("Ctrl + O", "画像・PDF・プロジェクト(.hwi)をタブで開く"),
                 ("Ctrl + S", "上書き保存"),
                 ("Ctrl + Shift + S", "名前を付けて保存（JPG / PNG / PDF）"),
                 ("Ctrl + P", "再編集用プロジェクト(.hwi)として保存"),
@@ -6411,7 +6620,7 @@ class HelpCenterDialog(QDialog):
             "編集・配置・微調整",
             [
                 ("Ctrl + Z / Ctrl + Y", "元に戻す / やり直す（Ctrl + Shift + Z も対応）"),
-                ("Ctrl + C / Ctrl + V", "選択注釈のコピー / 貼り付け（外部スクショ画像もそのまま貼付）"),
+                ("Ctrl + C / Ctrl + X / Ctrl + V", "選択注釈のコピー / 切り取り / 貼り付け（タブ間での移動・複製や外部スクショ貼付にも対応）"),
                 ("Ctrl + D", "選択中の注釈を複製"),
                 ("Ctrl + A / Delete", "すべての注釈を選択 / 選択中の注釈を削除（Backspaceも可）"),
                 ("矢印キー / Shift + 矢印", "選択中の注釈を 1px / 10px ずつ微調整移動"),
@@ -6643,7 +6852,7 @@ class HelpCenterDialog(QDialog):
         readme_path = find_readme_path()
         if os.path.exists(readme_path):
             try:
-                with open(readme_path, "r", encoding="utf-8") as f:
+                with open(readme_path, encoding="utf-8") as f:
                     content = f.read()
             except Exception as e:
                 content = f"ファイルの読み込みに失敗しました:\n{e}"
@@ -6765,6 +6974,58 @@ class HelpCenterDialog(QDialog):
         return guide_hits, sc_hits, tips_hits
 
 
+class DocumentTab:
+    """1つのタブごとに独立したキャンバス・注釈・PDF・保存状態を保持する管理クラス"""
+    def __init__(self, scene, view):
+        self.scene = scene
+        self.view = view
+        self.current_pdf_doc = None
+        self.current_pdf_page = 0
+        self.virtual_page_count = 0
+        self.pdf_page_states = {}
+        self.pdf_modified_pages = set()
+        self.current_filename = ""
+        self.current_dir = ""
+        self.current_ext = ""
+        self.current_file_path = ""
+        self.confirm_overwrite_original = False
+
+    def total_page_count(self):
+        if self.current_pdf_doc is not None and len(self.current_pdf_doc) > 0:
+            return len(self.current_pdf_doc)
+        if self.virtual_page_count > 1:
+            return self.virtual_page_count
+        return 0
+
+    def has_any_unsaved_changes(self):
+        return self.scene.has_unsaved_changes or bool(self.pdf_modified_pages)
+
+    def is_empty(self):
+        return (
+            self.scene.bg_item is None
+            and not self.current_file_path
+            and not self.has_any_unsaved_changes()
+            and self.current_pdf_doc is None
+        )
+
+    def display_title(self):
+        total = self.total_page_count()
+        if self.current_file_path:
+            name = os.path.basename(self.current_file_path)
+            if total > 1 or self.current_pdf_doc is not None:
+                shown_total = total if total > 0 else 1
+                title = f"{name} ({self.current_pdf_page + 1}/{shown_total})"
+            else:
+                title = name
+        elif self.scene.bg_item is not None:
+            title = "無題キャンバス"
+        else:
+            title = "新規タブ"
+        if self.has_any_unsaved_changes():
+            title = f"* {title}"
+        return title
+
+
 class AdvancedAnnotationApp(QMainWindow):
     TOOL_HINTS = {
         "select": "クリックで選択・移動 / ダブルクリックで文字編集 / 複数選択→右クリックで整列 / 上部緑丸で回転",
@@ -6790,22 +7051,49 @@ class AdvancedAnnotationApp(QMainWindow):
         self.settings = QSettings(APP_NAME, APP_NAME)
         self.recent_files = self._load_recent_files()
 
-        self.scene = AnnotationScene(self)
-        self.scene.selectionChanged.connect(self.sync_properties_from_selection)
-        self.scene.stateChanged.connect(self.update_ui_state)
-        self.scene.mouseSceneMoved.connect(self._update_cursor_coords)
-        self.scene.statusMessageRequested.connect(self._show_status_hint)
-        self.scene.cropSelectionChanged.connect(self._on_crop_selection_changed)
-
-        self.view = CustomGraphicsView(self.scene, self)
-        self.view.zoomChanged.connect(self._on_zoom_changed)
-        self.view.fileDropped.connect(self._on_file_dropped)
+        # タブ間共有の注釈オブジェクトクリップボード
+        self.shared_object_clipboard = {
+            "items": [],
+            "source_scene_id": None,
+            "last_paste_scene_id": None,
+            "paste_count": 0,
+        }
+        self._tab_map = {}  # QWidget(view) -> DocumentTab
+        self._active_doc_tab = None
+        self._is_closing = False
+        self._last_coords_text = None
+        self._last_canvas_text = None
+        self._last_window_title = None
 
         central_container = QWidget(self)
         central_layout = QVBoxLayout(central_container)
         central_layout.setContentsMargins(0, 0, 0, 0)
         central_layout.setSpacing(0)
-        central_layout.addWidget(self.view, 1)
+
+        # 複数ファイル用タブウィジェット
+        self.doc_tabs = QTabWidget(central_container)
+        self.doc_tabs.setDocumentMode(True)
+        self.doc_tabs.setTabsClosable(True)
+        self.doc_tabs.setMovable(True)
+        self.doc_tabs.setElideMode(Qt.TextElideMode.ElideMiddle)
+        self.doc_tabs.setUsesScrollButtons(True)
+        self.doc_tabs.tabBar().setExpanding(False)
+        self.doc_tabs.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.doc_tabs.tabBar().customContextMenuRequested.connect(self._show_tab_context_menu)
+
+        add_tab_btn = QToolButton(self.doc_tabs)
+        add_tab_btn.setText("＋")
+        add_tab_btn.setToolTip("新しいタブを開く (Ctrl+T)")
+        add_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_tab_btn.setStyleSheet(
+            "QToolButton { font-size: 11pt; font-weight: bold; padding: 2px 9px; "
+            "color: #005FB8; border: none; border-radius: 3px; min-height: 20px; }"
+            "QToolButton:hover { background-color: #E3EEF9; }"
+        )
+        add_tab_btn.clicked.connect(lambda: self.new_empty_tab(switch=True))
+        self.doc_tabs.setCornerWidget(add_tab_btn, Qt.Corner.TopRightCorner)
+
+        central_layout.addWidget(self.doc_tabs, 1)
 
         self.quick_hint_bar = self._build_quick_hint_bar(central_container)
         central_layout.addWidget(self.quick_hint_bar)
@@ -6815,26 +7103,21 @@ class AdvancedAnnotationApp(QMainWindow):
 
         self.setCentralWidget(central_container)
 
-        self.toast = ToastBanner(self.view.viewport())
-        self.crop_bar = CropActionBar(self.view.viewport())
+        # 最初のタブを生成
+        self._create_document_tab(switch=True)
+
+        self.toast = ToastBanner(central_container)
+        self.crop_bar = CropActionBar(central_container)
         self.crop_bar.confirmClicked.connect(self.confirm_crop)
         self.crop_bar.cancelClicked.connect(self.cancel_crop)
+
+        self.doc_tabs.currentChanged.connect(self._on_tab_changed)
+        self.doc_tabs.tabCloseRequested.connect(self.close_tab)
 
         self._prev_tool_before_eyedropper = "select"
         self._capture_overlay = None
         self._capture_insert_mode = False
         self._capture_was_maximized = False
-
-        self.current_pdf_doc = None
-        self.current_pdf_page = 0
-        self.virtual_page_count = 0
-        self.pdf_page_states = {}
-        self.pdf_modified_pages = set()
-        self.current_filename = ""
-        self.current_dir = ""
-        self.current_ext = ""
-        self.current_file_path = ""
-        self._confirm_overwrite_original = False
 
         # クリップボードの直近コピー元（アプリ内アイテム vs OSクリップボード）を追跡
         self._clipboard_source = "system"
@@ -6857,6 +7140,512 @@ class AdvancedAnnotationApp(QMainWindow):
         self.set_tool("select")
         self.update_color_icons()
         self.update_ui_state()
+
+    # --- アクティブタブ状態への透過プロパティ（既存コードと完全整合） ---
+    def _active_tab(self):
+        return self._active_doc_tab
+
+    @property
+    def scene(self):
+        return self._active_doc_tab.scene if self._active_doc_tab is not None else None
+
+    @property
+    def view(self):
+        return self._active_doc_tab.view if self._active_doc_tab is not None else None
+
+    @property
+    def current_pdf_doc(self):
+        return self._active_doc_tab.current_pdf_doc if self._active_doc_tab is not None else None
+
+    @current_pdf_doc.setter
+    def current_pdf_doc(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.current_pdf_doc = value
+
+    @property
+    def current_pdf_page(self):
+        return self._active_doc_tab.current_pdf_page if self._active_doc_tab is not None else 0
+
+    @current_pdf_page.setter
+    def current_pdf_page(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.current_pdf_page = value
+
+    @property
+    def virtual_page_count(self):
+        return self._active_doc_tab.virtual_page_count if self._active_doc_tab is not None else 0
+
+    @virtual_page_count.setter
+    def virtual_page_count(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.virtual_page_count = value
+
+    @property
+    def pdf_page_states(self):
+        return self._active_doc_tab.pdf_page_states if self._active_doc_tab is not None else {}
+
+    @pdf_page_states.setter
+    def pdf_page_states(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.pdf_page_states = value
+
+    @property
+    def pdf_modified_pages(self):
+        return self._active_doc_tab.pdf_modified_pages if self._active_doc_tab is not None else set()
+
+    @pdf_modified_pages.setter
+    def pdf_modified_pages(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.pdf_modified_pages = value
+
+    @property
+    def current_filename(self):
+        return self._active_doc_tab.current_filename if self._active_doc_tab is not None else ""
+
+    @current_filename.setter
+    def current_filename(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.current_filename = value
+
+    @property
+    def current_dir(self):
+        return self._active_doc_tab.current_dir if self._active_doc_tab is not None else ""
+
+    @current_dir.setter
+    def current_dir(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.current_dir = value
+
+    @property
+    def current_ext(self):
+        return self._active_doc_tab.current_ext if self._active_doc_tab is not None else ""
+
+    @current_ext.setter
+    def current_ext(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.current_ext = value
+
+    @property
+    def current_file_path(self):
+        return self._active_doc_tab.current_file_path if self._active_doc_tab is not None else ""
+
+    @current_file_path.setter
+    def current_file_path(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.current_file_path = value
+
+    @property
+    def _confirm_overwrite_original(self):
+        return self._active_doc_tab.confirm_overwrite_original if self._active_doc_tab is not None else False
+
+    @_confirm_overwrite_original.setter
+    def _confirm_overwrite_original(self, value):
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.confirm_overwrite_original = bool(value)
+
+    def _create_document_tab(self, switch=True):
+        """新しい独立したドキュメントタブ（Scene + View）を生成して追加する"""
+        prev_tab = self._active_doc_tab
+        new_scene = AnnotationScene(self)
+        new_view = CustomGraphicsView(new_scene, self.doc_tabs)
+
+        # 現在の描画ツール・色・太さ・フォント設定を新タブへ引き継ぐ
+        if prev_tab is not None and prev_tab.scene is not None:
+            ps = prev_tab.scene
+            new_scene.current_line_type = ps.current_line_type
+            new_scene.current_shape_type = ps.current_shape_type
+            new_scene.current_pen_style = ps.current_pen_style
+            new_scene.current_pen_color = QColor(ps.current_pen_color)
+            new_scene.current_text_color = QColor(ps.current_text_color)
+            new_scene.current_brush_color = QColor(ps.current_brush_color)
+            new_scene.current_fill_mode = ps.current_fill_mode
+            new_scene.pen_width = ps.pen_width
+            new_scene.current_font_size = ps.current_font_size
+            new_scene.current_font_family = ps.current_font_family
+            new_scene.current_font_bold = ps.current_font_bold
+            new_scene.current_font_italic = ps.current_font_italic
+            new_scene.current_label_stamp = ps.current_label_stamp
+            new_scene.show_grid = ps.show_grid
+            new_scene.recent_texts = list(ps.recent_texts)
+
+        tab = DocumentTab(new_scene, new_view)
+        self._tab_map[new_view] = tab
+
+        new_scene.selectionChanged.connect(lambda t=tab: self._on_tab_selection_changed(t))
+        new_scene.stateChanged.connect(lambda t=tab: self._on_tab_state_changed(t))
+        new_scene.mouseSceneMoved.connect(lambda p, t=tab: self._on_tab_mouse_moved(t, p))
+        new_scene.statusMessageRequested.connect(lambda msg, ms, t=tab: self._on_tab_status_message(t, msg, ms))
+        new_scene.cropSelectionChanged.connect(lambda has_v, t=tab: self._on_tab_crop_selection_changed(t, has_v))
+        new_view.zoomChanged.connect(lambda z, t=tab: self._on_tab_zoom_changed(t, z))
+        new_view.filesDropped.connect(self._on_files_dropped)
+
+        idx = self.doc_tabs.addTab(new_view, self._escape_tab_label(tab.display_title()))
+        if self._active_doc_tab is None or switch:
+            self._active_doc_tab = tab
+            self.doc_tabs.setCurrentIndex(idx)
+        return tab
+
+    @staticmethod
+    def _safe_disconnect_signal(sig):
+        try:
+            sig.disconnect()
+        except Exception:
+            pass
+
+    def _disconnect_tab_signals(self, tab):
+        """タブ破棄・アプリ終了時にシーン/ビューからのシグナル発火によるRuntimeErrorを防止する"""
+        if tab is None:
+            return
+        sc = tab.scene
+        if _is_qt_alive(sc):
+            sc.blockSignals(True)
+            for sig in (
+                sc.selectionChanged,
+                sc.stateChanged,
+                sc.mouseSceneMoved,
+                sc.statusMessageRequested,
+                sc.cropSelectionChanged,
+            ):
+                self._safe_disconnect_signal(sig)
+        vw = tab.view
+        if _is_qt_alive(vw):
+            for sig in (vw.zoomChanged, vw.fileDropped, vw.filesDropped):
+                self._safe_disconnect_signal(sig)
+
+    def _on_tab_selection_changed(self, tab):
+        if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.scene):
+            return
+        self.sync_properties_from_selection()
+
+    def _on_tab_state_changed(self, tab):
+        if self._is_closing or not _is_qt_alive(tab.scene):
+            return
+        self._update_tab_title(tab)
+        if tab is self._active_doc_tab:
+            self.update_ui_state()
+
+    def _on_tab_mouse_moved(self, tab, scene_pos):
+        if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.scene):
+            return
+        self._update_cursor_coords(scene_pos)
+
+    def _on_tab_status_message(self, tab, text, timeout_ms):
+        if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.scene):
+            return
+        self._show_status_hint(text, timeout_ms)
+
+    def _on_tab_crop_selection_changed(self, tab, has_valid):
+        if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.scene):
+            return
+        self._on_crop_selection_changed(has_valid)
+
+    def _on_tab_zoom_changed(self, tab, zoom_factor):
+        if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.view):
+            return
+        self._on_zoom_changed(zoom_factor)
+
+    def _tab_index_of(self, tab):
+        return self.doc_tabs.indexOf(tab.view) if tab is not None else -1
+
+    @staticmethod
+    def _escape_tab_label(text):
+        """ファイル名に&が含まれていてもQtのニーモニック誤解釈を防ぐ"""
+        return text.replace("&", "&&")
+
+    def _update_tab_title(self, tab):
+        idx = self._tab_index_of(tab)
+        if idx >= 0:
+            raw_title = tab.display_title()
+            label = self._escape_tab_label(raw_title)
+            if self.doc_tabs.tabText(idx) != label:
+                self.doc_tabs.setTabText(idx, label)
+            tip = tab.current_file_path if tab.current_file_path else raw_title
+            if self.doc_tabs.tabToolTip(idx) != tip:
+                self.doc_tabs.setTabToolTip(idx, tip)
+
+    def _update_all_tab_titles(self):
+        for i in range(self.doc_tabs.count()):
+            w = self.doc_tabs.widget(i)
+            tab = self._tab_map.get(w)
+            if tab is not None:
+                raw_title = tab.display_title()
+                label = self._escape_tab_label(raw_title)
+                if self.doc_tabs.tabText(i) != label:
+                    self.doc_tabs.setTabText(i, label)
+                tip = tab.current_file_path if tab.current_file_path else raw_title
+                if self.doc_tabs.tabToolTip(i) != tip:
+                    self.doc_tabs.setTabToolTip(i, tip)
+
+    def _sync_overlays_to_active_view(self):
+        if hasattr(self, "toast") and self.toast is not None and self.toast.isVisible():
+            self.toast._reposition()
+            self.toast.raise_()
+        if hasattr(self, "crop_bar") and self.crop_bar is not None and self.crop_bar.isVisible():
+            self.crop_bar.reposition()
+            self.crop_bar.raise_()
+
+    def _sync_toolbar_from_active_scene(self):
+        """アクティブタブの描画設定をツールバー表示へ同期する"""
+        if self.scene is None or not hasattr(self, "width_combo"):
+            return
+        sc = self.scene
+        self.width_combo.blockSignals(True)
+        self.width_combo.setCurrentText(str(round(sc.pen_width, 1)))
+        self.width_combo.blockSignals(False)
+
+        self.font_size_combo.blockSignals(True)
+        self.font_size_combo.setCurrentText(str(round(sc.current_font_size, 1)))
+        self.font_size_combo.blockSignals(False)
+
+        self.fill_combo.blockSignals(True)
+        self.fill_combo.setCurrentIndex(sc.current_fill_mode)
+        self.fill_combo.blockSignals(False)
+
+        if sc.current_line_type in LINE_TYPES:
+            self.line_combo.blockSignals(True)
+            self.line_combo.setCurrentIndex(LINE_TYPES.index(sc.current_line_type))
+            self.line_combo.blockSignals(False)
+        if sc.current_shape_type in SHAPE_TYPES:
+            self.shape_combo.blockSignals(True)
+            self.shape_combo.setCurrentIndex(SHAPE_TYPES.index(sc.current_shape_type))
+            self.shape_combo.blockSignals(False)
+
+        if hasattr(self, "pen_style_actions") and sc.current_pen_style in self.pen_style_actions:
+            self.pen_style_actions[sc.current_pen_style].setChecked(True)
+        if hasattr(self, "bold_action"):
+            self.bold_action.setChecked(sc.current_font_bold)
+        if hasattr(self, "italic_action"):
+            self.italic_action.setChecked(sc.current_font_italic)
+        if hasattr(self, "grid_action"):
+            self.grid_action.setChecked(sc.show_grid)
+        if hasattr(self, "tool_actions"):
+            for tid, action in self.tool_actions.items():
+                action.setChecked(tid == sc.current_tool)
+        self._sync_view_mode_for_tool(self._active_doc_tab)
+        self.update_color_icons()
+
+    def _sync_view_mode_for_tool(self, tab):
+        """現在のツールに応じてビューのドラッグモード（ラバーバンド範囲選択等）とカーソルを同期する"""
+        if tab is None or tab.view is None or tab.scene is None:
+            return
+        tool_id = tab.scene.current_tool
+        if tool_id == "select":
+            tab.view.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+            tab.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        elif tool_id == "margin":
+            tab.view.setDragMode(QGraphicsView.DragMode.NoDrag)
+            tab.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        else:
+            tab.view.setDragMode(QGraphicsView.DragMode.NoDrag)
+            tab.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
+
+    def _on_tab_changed(self, index):
+        if index < 0:
+            return
+        self._commit_pending_property_state()
+        prev_tab = self._active_doc_tab
+        widget = self.doc_tabs.widget(index)
+        new_tab = self._tab_map.get(widget)
+        if new_tab is None:
+            return
+        if prev_tab is not None and prev_tab is not new_tab:
+            prev_tab.scene.clear_eyedropper()
+            prev_tab.scene.clear_eraser_cursor()
+            if prev_tab.scene.pending_text_item is not None:
+                prev_tab.scene.removeItem(prev_tab.scene.pending_text_item)
+                prev_tab.scene.pending_text_item = None
+                prev_tab.scene.current_tool = "select"
+            elif prev_tab.scene.current_tool == "eyedropper":
+                prev_tab.scene.current_tool = "select"
+            # 直前タブのツール・色・太さ等の描画設定を新タブへ引き継ぐ（切り抜き/余白調整中は選択に戻す）
+            ps = prev_tab.scene
+            ns = new_tab.scene
+            ns.current_line_type = ps.current_line_type
+            ns.current_shape_type = ps.current_shape_type
+            ns.current_pen_style = ps.current_pen_style
+            ns.current_pen_color = QColor(ps.current_pen_color)
+            ns.current_text_color = QColor(ps.current_text_color)
+            ns.current_brush_color = QColor(ps.current_brush_color)
+            ns.current_fill_mode = ps.current_fill_mode
+            ns.pen_width = ps.pen_width
+            ns.current_font_size = ps.current_font_size
+            ns.current_font_family = ps.current_font_family
+            ns.current_font_bold = ps.current_font_bold
+            ns.current_font_italic = ps.current_font_italic
+            ns.current_label_stamp = ps.current_label_stamp
+            ns.recent_texts = list(ps.recent_texts)
+            if ns.current_tool in ("crop", "margin", "eyedropper", "eraser") and ns.bg_item is None:
+                ns.current_tool = "select"
+
+        self._active_doc_tab = new_tab
+        self._sync_overlays_to_active_view()
+        self._sync_toolbar_from_active_scene()
+
+        if hasattr(self, "status_coords_label") and new_tab.scene.bg_item is None:
+            if self._last_coords_text != "X: -, Y: -":
+                self._last_coords_text = "X: -, Y: -"
+                self.status_coords_label.setText("X: -, Y: -")
+
+        if hasattr(self, "status_zoom_label"):
+            pct = int(round(new_tab.view.current_zoom() * 100.0))
+            self.status_zoom_label.setText(f"ズーム: {pct}%")
+        if hasattr(self, "status_hint_label"):
+            self.status_hint_label.setText(self.TOOL_HINTS.get(new_tab.scene.current_tool, ""))
+        if hasattr(self, "crop_bar"):
+            has_valid_crop = bool(
+                new_tab.scene.current_tool == "crop"
+                and new_tab.scene.crop_rect is not None
+                and new_tab.scene.crop_rect.width() >= 10.0
+                and new_tab.scene.crop_rect.height() >= 10.0
+            )
+            if has_valid_crop:
+                self.crop_bar.reposition()
+                self.crop_bar.show()
+                self.crop_bar.raise_()
+            else:
+                self.crop_bar.hide()
+
+        self.update_ui_state()
+        new_tab.view.setFocus()
+
+    def new_empty_tab(self, switch=True):
+        """新しい空タブを追加する"""
+        tab = self._create_document_tab(switch=switch)
+        self.update_ui_state()
+        return tab
+
+    def _prepare_tab_for_new_document(self):
+        """新規ファイルを開く際、現在のタブが空なら再利用し、そうでなければ新タブを作成する"""
+        cur = self._active_doc_tab
+        if cur is None or not cur.is_empty():
+            return self._create_document_tab(switch=True)
+        return cur
+
+    def _find_tab_by_path(self, file_path):
+        norm = os.path.normcase(os.path.abspath(file_path))
+        for i in range(self.doc_tabs.count()):
+            w = self.doc_tabs.widget(i)
+            tab = self._tab_map.get(w)
+            if tab is not None and tab.current_file_path:
+                if os.path.normcase(os.path.abspath(tab.current_file_path)) == norm:
+                    return i, tab
+        return -1, None
+
+    def _close_tab_pdf(self, tab):
+        if tab is not None and tab.current_pdf_doc is not None:
+            try:
+                tab.current_pdf_doc.close()
+            except Exception:
+                pass
+            tab.current_pdf_doc = None
+        if tab is not None:
+            tab.current_pdf_page = 0
+            tab.virtual_page_count = 0
+            tab.pdf_page_states.clear()
+            tab.pdf_modified_pages.clear()
+
+    def _confirm_discard_tab(self, tab):
+        if tab is None:
+            return True
+        if tab is self._active_doc_tab:
+            self._commit_pending_property_state()
+        if tab.has_any_unsaved_changes():
+            name = os.path.basename(tab.current_file_path) if tab.current_file_path else "無題キャンバス"
+            reply = QMessageBox.question(
+                self, "確認",
+                f"「{name}」に保存されていない変更があります。\n変更を破棄して閉じてもよろしいですか？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            return reply == QMessageBox.StandardButton.Yes
+        return True
+
+    def close_tab(self, index=None):
+        """指定したインデックス（省略時はアクティブタブ）のタブを閉じる"""
+        if index is None:
+            index = self.doc_tabs.currentIndex()
+        if index < 0 or index >= self.doc_tabs.count():
+            return False
+        widget = self.doc_tabs.widget(index)
+        tab = self._tab_map.get(widget)
+        if tab is None:
+            return False
+        if not self._confirm_discard_tab(tab):
+            return False
+
+        self._close_tab_pdf(tab)
+        self._disconnect_tab_signals(tab)
+        old_scene = tab.scene
+
+        # 最後の1タブを閉じる場合は空のタブに差し替えて常に操作可能状態を維持
+        if self.doc_tabs.count() <= 1:
+            self._tab_map.pop(widget, None)
+            self._create_document_tab(switch=True)
+            old_idx = self.doc_tabs.indexOf(widget)
+            if old_idx >= 0:
+                self.doc_tabs.removeTab(old_idx)
+            widget.setScene(None)
+            widget.deleteLater()
+            old_scene.deleteLater()
+            self._sync_overlays_to_active_view()
+            self.update_ui_state()
+            return True
+
+        self._tab_map.pop(widget, None)
+        self.doc_tabs.removeTab(index)
+        widget.setScene(None)
+        widget.deleteLater()
+        old_scene.deleteLater()
+
+        new_idx = self.doc_tabs.currentIndex()
+        if new_idx >= 0:
+            self._on_tab_changed(new_idx)
+        return True
+
+    def close_other_tabs(self, keep_index):
+        """指定タブ以外のすべてのタブを閉じる"""
+        if keep_index < 0 or keep_index >= self.doc_tabs.count():
+            return
+        keep_widget = self.doc_tabs.widget(keep_index)
+        targets = [self.doc_tabs.widget(i) for i in range(self.doc_tabs.count()) if self.doc_tabs.widget(i) is not keep_widget]
+        for w in targets:
+            idx = self.doc_tabs.indexOf(w)
+            if idx >= 0:
+                if not self.close_tab(idx):
+                    break
+
+    def switch_tab_relative(self, delta):
+        """次のタブ / 前のタブへ循環切替する"""
+        count = self.doc_tabs.count()
+        if count <= 1:
+            return
+        nxt = (self.doc_tabs.currentIndex() + delta) % count
+        self.doc_tabs.setCurrentIndex(nxt)
+
+    def _show_tab_context_menu(self, pos):
+        bar = self.doc_tabs.tabBar()
+        idx = bar.tabAt(pos)
+        menu = QMenu(self)
+        new_act = menu.addAction("＋ 新しいタブ (Ctrl+T)")
+        close_act = menu.addAction("タブを閉じる (Ctrl+W)")
+        close_act.setEnabled(idx >= 0)
+        close_others_act = menu.addAction("他のタブをすべて閉じる")
+        close_others_act.setEnabled(idx >= 0 and self.doc_tabs.count() > 1)
+        chosen = menu.exec(bar.mapToGlobal(pos))
+        if chosen == new_act:
+            self.new_empty_tab(switch=True)
+        elif chosen == close_act and idx >= 0:
+            self.close_tab(idx)
+        elif chosen == close_others_act and idx >= 0:
+            self.close_other_tabs(idx)
+
+    def _active_undo(self):
+        if self.scene is not None:
+            self.scene.undo()
+
+    def _active_redo(self):
+        if self.scene is not None:
+            self.scene.redo()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -6994,9 +7783,13 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def _on_system_clipboard_changed(self):
         self._clipboard_source = "system"
+        if hasattr(self, "paste_action"):
+            self.update_ui_state()
 
     def mark_clipboard_source_scene(self):
         self._clipboard_source = "scene"
+        if hasattr(self, "paste_action"):
+            self.update_ui_state()
 
     def _load_recent_files(self):
         val = self.settings.value("recent_files", [])
@@ -7060,12 +7853,27 @@ class AdvancedAnnotationApp(QMainWindow):
         self.undo_action = QAction("↩️ 戻る", self)
         self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
         self.undo_action.setToolTip("直前の操作を取り消す (Ctrl+Z)")
-        self.undo_action.triggered.connect(self.scene.undo)
+        self.undo_action.triggered.connect(self._active_undo)
 
         self.redo_action = QAction("↪️ 進む", self)
         self.redo_action.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
         self.redo_action.setToolTip("取り消した操作をやり直す (Ctrl+Y / Ctrl+Shift+Z)")
-        self.redo_action.triggered.connect(self.scene.redo)
+        self.redo_action.triggered.connect(self._active_redo)
+
+        self.copy_action = QAction("📄 コピー", self)
+        self.copy_action.setShortcut(QKeySequence("Ctrl+C"))
+        self.copy_action.setToolTip("選択中の注釈をコピー（別タブへも貼付可） (Ctrl+C)")
+        self.copy_action.triggered.connect(self._shortcut_copy)
+
+        self.cut_action = QAction("✂ 切取", self)
+        self.cut_action.setShortcut(QKeySequence("Ctrl+X"))
+        self.cut_action.setToolTip("選択中の注釈を切り取り（別タブへも貼付可） (Ctrl+X)")
+        self.cut_action.triggered.connect(self._shortcut_cut)
+
+        self.paste_action = QAction("📥 貼付", self)
+        self.paste_action.setShortcut(QKeySequence("Ctrl+V"))
+        self.paste_action.setToolTip("コピー/切り取りした注釈やクリップボード画像を貼り付け (Ctrl+V)")
+        self.paste_action.triggered.connect(self._shortcut_paste)
 
         self.delete_action = QAction("🗑️ 削除", self)
         self.delete_action.setToolTip("選択中の注釈を削除 (Delete)")
@@ -7082,6 +7890,16 @@ class AdvancedAnnotationApp(QMainWindow):
         new_canvas_act.setShortcut(QKeySequence("Ctrl+N"))
         new_canvas_act.triggered.connect(self.create_new_canvas)
         file_menu.addAction(new_canvas_act)
+
+        new_tab_act = QAction("新しいタブを開く", self)
+        new_tab_act.setShortcut(QKeySequence("Ctrl+T"))
+        new_tab_act.triggered.connect(lambda: self.new_empty_tab(switch=True))
+        file_menu.addAction(new_tab_act)
+
+        close_tab_act = QAction("現在のタブを閉じる", self)
+        close_tab_act.setShortcut(QKeySequence("Ctrl+W"))
+        close_tab_act.triggered.connect(lambda: self.close_tab())
+        file_menu.addAction(close_tab_act)
 
         file_menu.addAction(self.open_action)
 
@@ -7134,15 +7952,9 @@ class AdvancedAnnotationApp(QMainWindow):
 
         edit_menu.addSeparator()
 
-        copy_act = QAction("コピー", self)
-        copy_act.setShortcut(QKeySequence("Ctrl+C"))
-        copy_act.triggered.connect(self._shortcut_copy)
-        edit_menu.addAction(copy_act)
-
-        paste_act = QAction("貼り付け", self)
-        paste_act.setShortcut(QKeySequence("Ctrl+V"))
-        paste_act.triggered.connect(self._shortcut_paste)
-        edit_menu.addAction(paste_act)
+        edit_menu.addAction(self.copy_action)
+        edit_menu.addAction(self.cut_action)
+        edit_menu.addAction(self.paste_action)
 
         dup_act = QAction("複製", self)
         dup_act.setShortcut(QKeySequence("Ctrl+D"))
@@ -7285,6 +8097,18 @@ class AdvancedAnnotationApp(QMainWindow):
         self.hint_bar_action.setChecked(self.quick_hint_bar.isVisible())
         self.hint_bar_action.triggered.connect(self.toggle_quick_hint_bar)
         view_menu.addAction(self.hint_bar_action)
+
+        view_menu.addSeparator()
+
+        next_tab_act = QAction("次のタブへ切り替え", self)
+        next_tab_act.setShortcut(QKeySequence("Ctrl+Tab"))
+        next_tab_act.triggered.connect(lambda: self.switch_tab_relative(1))
+        view_menu.addAction(next_tab_act)
+
+        prev_tab_act = QAction("前のタブへ切り替え", self)
+        prev_tab_act.setShortcut(QKeySequence("Ctrl+Shift+Tab"))
+        prev_tab_act.triggered.connect(lambda: self.switch_tab_relative(-1))
+        view_menu.addAction(prev_tab_act)
 
         # --- ヘルプメニュー ---
         help_menu = menubar.addMenu("ヘルプ")
@@ -7519,6 +8343,9 @@ class AdvancedAnnotationApp(QMainWindow):
         toolbar2.addAction(act_eraser)
         self.tool_actions["eraser"] = act_eraser
 
+        toolbar2.addAction(self.copy_action)
+        toolbar2.addAction(self.cut_action)
+        toolbar2.addAction(self.paste_action)
         toolbar2.addAction(self.delete_action)
 
         toolbar2.addSeparator()
@@ -7672,10 +8499,13 @@ class AdvancedAnnotationApp(QMainWindow):
         sb.addPermanentWidget(self.status_zoom_label)
 
     def _update_cursor_coords(self, scene_pos):
-        if self.scene.bg_item is not None:
-            self.status_coords_label.setText(f"X: {int(round(scene_pos.x()))}, Y: {int(round(scene_pos.y()))}")
+        if self.scene is not None and self.scene.bg_item is not None:
+            txt = f"X: {int(round(scene_pos.x()))}, Y: {int(round(scene_pos.y()))}"
         else:
-            self.status_coords_label.setText("X: -, Y: -")
+            txt = "X: -, Y: -"
+        if txt != self._last_coords_text:
+            self._last_coords_text = txt
+            self.status_coords_label.setText(txt)
 
     def _show_status_hint(self, text, timeout_ms=0):
         if timeout_ms > 0:
@@ -7691,10 +8521,14 @@ class AdvancedAnnotationApp(QMainWindow):
         self.scene.invalidate_handles()
 
     def _on_file_dropped(self, file_path, insert_as_annotation):
-        if insert_as_annotation and self.scene.bg_item is not None and os.path.splitext(file_path)[1].lower() != ".hwi":
-            self._insert_image_from_path(file_path)
-        else:
-            self.open_file_path(file_path)
+        self._on_files_dropped([file_path], insert_as_annotation)
+
+    def _on_files_dropped(self, file_paths, insert_as_annotation):
+        for file_path in file_paths:
+            if insert_as_annotation and self.scene.bg_item is not None and os.path.splitext(file_path)[1].lower() != ".hwi":
+                self._insert_image_from_path(file_path)
+            else:
+                self.open_file_path(file_path)
 
     def update_color_icons(self):
         """ツールバーの色ボタンに現在の選択色をリアルタイム反映する"""
@@ -7729,10 +8563,15 @@ class AdvancedAnnotationApp(QMainWindow):
 
         if self._has_any_unsaved_changes():
             title = f"* {title}"
-        self.setWindowTitle(title)
+        if title != self._last_window_title:
+            self._last_window_title = title
+            self.setWindowTitle(title)
+        self._update_tab_title(self._active_doc_tab)
 
     def update_ui_state(self):
         """ボタンの有効状態・タイトル・キャンバス情報表示を一括同期する"""
+        if self._is_closing or not _is_qt_alive(self.scene):
+            return
         self.undo_action.setEnabled(self.scene.can_undo())
         self.redo_action.setEnabled(self.scene.can_redo())
 
@@ -7741,15 +8580,24 @@ class AdvancedAnnotationApp(QMainWindow):
             for it in self.scene.selectedItems()
         )
         self.delete_action.setEnabled(has_selection)
+        if hasattr(self, "copy_action"):
+            self.copy_action.setEnabled(has_selection)
+        if hasattr(self, "cut_action"):
+            self.cut_action.setEnabled(has_selection)
+        if hasattr(self, "paste_action"):
+            clipboard = QGuiApplication.clipboard()
+            has_clip_image = bool(clipboard and clipboard.mimeData() and clipboard.mimeData().hasImage())
+            self.paste_action.setEnabled(bool(self.shared_object_clipboard.get("items")) or has_clip_image)
 
         rect = self.scene.sceneRect()
         if self.scene.bg_item is not None and not rect.isEmpty():
-            item_count = len(self.scene.annotation_items())
-            self.status_canvas_label.setText(
-                f"サイズ: {int(round(rect.width()))} × {int(round(rect.height()))} px  (注釈: {item_count})"
-            )
+            item_count = self.scene.annotation_item_count()
+            canvas_txt = f"サイズ: {int(round(rect.width()))} × {int(round(rect.height()))} px  (注釈: {item_count})"
         else:
-            self.status_canvas_label.setText("キャンバス: なし")
+            canvas_txt = "キャンバス: なし"
+        if canvas_txt != self._last_canvas_text:
+            self._last_canvas_text = canvas_txt
+            self.status_canvas_label.setText(canvas_txt)
 
         total = self._total_page_count()
         if total > 0:
@@ -7779,7 +8627,16 @@ class AdvancedAnnotationApp(QMainWindow):
                 w.copy()
             return
         if self.scene.copy_selected_items():
-            self.show_toast("選択した注釈をコピーしました", 1500)
+            self.show_toast("選択した注釈をコピーしました（別タブへも貼付可）", 1500)
+
+    def _shortcut_cut(self):
+        if self._is_text_input_focused():
+            w = QApplication.focusWidget()
+            if hasattr(w, "cut"):
+                w.cut()
+            return
+        if self.scene.cut_selected_items():
+            self.show_toast("選択した注釈を切り取りました（別タブへも貼付可）", 1500)
 
     def _shortcut_paste(self):
         if self._is_text_input_focused():
@@ -7802,12 +8659,21 @@ class AdvancedAnnotationApp(QMainWindow):
         self.set_tool("select")
         self.scene.select_all_items()
 
+    def _ensure_canvas_for_annotation_paste(self):
+        """空タブに注釈を貼り付ける場合、保存可能な白紙キャンバスを自動生成する"""
+        if self.scene.bg_item is None:
+            blank = QPixmap(1280, 720)
+            blank.fill(Qt.GlobalColor.white)
+            self._load_pixmap_as_new_canvas(blank, "canvas")
+            self.show_toast("白紙キャンバス (1280 × 720 px) を自動作成して貼り付けました", 2000)
+
     def smart_paste(self, scene_pos=None):
         """直近のコピー元に応じてシーン内注釈またはクリップボード画像を賢く貼り付ける"""
         clipboard = QGuiApplication.clipboard()
         has_clip_image = bool(clipboard and clipboard.mimeData() and clipboard.mimeData().hasImage())
 
         if self._clipboard_source == "scene" and self.scene.copied_items:
+            self._ensure_canvas_for_annotation_paste()
             self.scene.paste_items(scene_pos)
             return
 
@@ -7822,6 +8688,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 return
 
         if self.scene.copied_items:
+            self._ensure_canvas_for_annotation_paste()
             self.scene.paste_items(scene_pos)
 
     def set_tool(self, tool_id):
@@ -7916,17 +8783,9 @@ class AdvancedAnnotationApp(QMainWindow):
         self.scene.update_margin_handles()
         self.scene.invalidate_handles()
 
-        if tool_id == "select":
-            self.view.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
-            self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
-        elif tool_id == "margin":
-            self.view.setDragMode(QGraphicsView.DragMode.NoDrag)
+        if tool_id != "select":
             self.scene.clearSelection()
-            self.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
-        else:
-            self.view.setDragMode(QGraphicsView.DragMode.NoDrag)
-            self.scene.clearSelection()
-            self.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        self._sync_view_mode_for_tool(self._active_doc_tab)
 
         self.status_hint_label.setText(self.TOOL_HINTS.get(tool_id, ""))
         self.view.setFocus()
@@ -8038,6 +8897,8 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def sync_properties_from_selection(self):
         """選択アイテムからの各種プロパティ（色・線スタイル・太さ・文字サイズ・書式）同期処理"""
+        if self._is_closing or not _is_qt_alive(self.scene):
+            return
         items = [
             it for it in self.scene.selectedItems()
             if it != self.scene.bg_item and not isinstance(it, MarginHandleItem)
@@ -8390,19 +9251,18 @@ class AdvancedAnnotationApp(QMainWindow):
         self.update_ui_state()
 
     def create_new_canvas(self):
-        """新規白紙キャンバスを作成する"""
-        if not self.check_unsaved_changes():
-            return
+        """新規白紙キャンバスを新しいタブ（空タブがあれば再利用）で作成する"""
         dialog = NewCanvasDialog(self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             w, h, bg_color = dialog.get_values()
+            self._prepare_tab_for_new_document()
             pixmap = QPixmap(w, h)
             pixmap.fill(bg_color)
             self._load_pixmap_as_new_canvas(pixmap, "canvas")
             self.show_toast(f"新規キャンバス ({w} × {h} px) を作成しました")
 
     def open_from_clipboard(self):
-        """クリップボードにある画像を新規キャンバスとして開く"""
+        """クリップボードにある画像を新しいタブ（空タブがあれば再利用）で開く"""
         clipboard = QGuiApplication.clipboard()
         if not clipboard or not clipboard.mimeData() or not clipboard.mimeData().hasImage():
             QMessageBox.information(self, "案内", "クリップボードに画像が見つかりませんでした。")
@@ -8411,23 +9271,28 @@ class AdvancedAnnotationApp(QMainWindow):
         if img.isNull():
             QMessageBox.warning(self, "エラー", "クリップボードから画像を読み込めませんでした。")
             return
-        if not self.check_unsaved_changes():
-            return
+        self._prepare_tab_for_new_document()
         self._load_pixmap_as_new_canvas(QPixmap.fromImage(img), "clipboard")
         self.show_toast("クリップボードの画像を開きました")
 
     def open_file(self):
-        if not self.check_unsaved_changes():
-            return
         default_dir = self.current_dir if self.current_dir else os.path.expanduser("~")
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "ファイルを開く", default_dir,
+        file_paths, _ = QFileDialog.getOpenFileNames(
+            self, "ファイルを開く（複数選択可）", default_dir,
             "Supported Files (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf *.hwi);;"
             "Images/PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf);;"
             "HandwrittenImage Projects (*.hwi)"
         )
-        if file_path:
+        for file_path in file_paths:
             self.open_file_path(file_path, skip_confirm=True)
+
+    def _rollback_failed_new_tab(self, created_new_tab, target_tab, prev_tab):
+        """ファイル読み込み失敗時に新規作成した空タブを閉じ、元のタブへ正確に戻す"""
+        if created_new_tab:
+            self.close_tab(self._tab_index_of(target_tab))
+            prev_idx = self._tab_index_of(prev_tab)
+            if prev_idx >= 0:
+                self.doc_tabs.setCurrentIndex(prev_idx)
 
     def open_file_path(self, file_path, skip_confirm=False):
         file_path = os.path.abspath(file_path)
@@ -8438,7 +9303,11 @@ class AdvancedAnnotationApp(QMainWindow):
             self._rebuild_recent_menu()
             return
 
-        if not skip_confirm and not self.check_unsaved_changes():
+        # すでに別タブで開いているファイルならそのタブへ切り替える
+        existing_idx, _ = self._find_tab_by_path(file_path)
+        if existing_idx >= 0:
+            self.doc_tabs.setCurrentIndex(existing_idx)
+            self.show_toast(f"既に開いているタブを表示しました: {os.path.basename(file_path)}", 1800)
             return
 
         ext = os.path.splitext(file_path)[1].lower()
@@ -8446,9 +9315,15 @@ class AdvancedAnnotationApp(QMainWindow):
             QMessageBox.warning(self, "エラー", f"未対応のファイル形式です: {ext}")
             return
 
+        prev_tab = self._active_doc_tab
+        created_new_tab = False
+        target_tab = self._prepare_tab_for_new_document()
+        if target_tab is not prev_tab:
+            created_new_tab = True
+
         try:
             if ext == ".hwi":
-                with open(file_path, "r", encoding="utf-8") as f:
+                with open(file_path, encoding="utf-8") as f:
                     project_data = json.load(f)
                 self._close_current_pdf()
                 self.zoom_reset()
@@ -8456,7 +9331,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 if len(states) > 1:
                     self.virtual_page_count = len(states)
                     self.current_pdf_page = cur_idx
-                    self.pdf_page_states = {i: st for i, st in enumerate(states)}
+                    self.pdf_page_states = dict(enumerate(states))
                     self.pdf_modified_pages.clear()
                 self.current_file_path = file_path
                 self.current_dir = os.path.dirname(file_path)
@@ -8468,7 +9343,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 self.update_ui_state()
 
             elif ext == ".pdf":
-                doc = pymupdf.open(file_path)
+                doc = _get_pymupdf().open(file_path)
                 if doc.needs_pass:
                     pw, ok = QInputDialog.getText(
                         self, "パスワード保護されたPDF", "PDFを開くパスワードを入力してください:",
@@ -8478,10 +9353,12 @@ class AdvancedAnnotationApp(QMainWindow):
                         doc.close()
                         if ok:
                             QMessageBox.warning(self, "エラー", "パスワードが正しくありません。")
+                        self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
                         return
                 if len(doc) == 0:
                     doc.close()
                     QMessageBox.warning(self, "エラー", "このPDFにはページが含まれていません。")
+                    self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
                     return
 
                 self._close_current_pdf()
@@ -8503,6 +9380,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 image = reader.read()
                 if image.isNull():
                     QMessageBox.warning(self, "エラー", f"画像の読み込みに失敗しました。\n{reader.errorString()}")
+                    self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
                     return
                 self._close_current_pdf()
                 self.current_file_path = file_path
@@ -8517,6 +9395,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 self.update_ui_state()
 
         except Exception as e:
+            self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
             QMessageBox.warning(self, "エラー", f"ファイルの読み込みに失敗しました。\n{e}")
 
     def _stash_current_pdf_page_state(self):
@@ -8585,7 +9464,7 @@ class AdvancedAnnotationApp(QMainWindow):
 
         try:
             if ext == ".pdf":
-                doc = pymupdf.open(file_path)
+                doc = _get_pymupdf().open(file_path)
                 try:
                     if doc.needs_pass:
                         pw, ok = QInputDialog.getText(
@@ -8819,7 +9698,7 @@ class AdvancedAnnotationApp(QMainWindow):
         """画像ファイルまたはPDF指定ページをQPixmapとして読み込む"""
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".pdf":
-            doc = pymupdf.open(file_path)
+            doc = _get_pymupdf().open(file_path)
             try:
                 if doc.needs_pass:
                     pw, ok = QInputDialog.getText(
@@ -9035,8 +9914,6 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def start_screen_capture(self, insert_as_annotation=False):
         """ウィンドウを一時的に隠してデスクトップ画面の任意範囲を撮影する"""
-        if not insert_as_annotation and not self.check_unsaved_changes():
-            return
         if insert_as_annotation and self.scene.bg_item is None:
             insert_as_annotation = False
 
@@ -9087,6 +9964,7 @@ class AdvancedAnnotationApp(QMainWindow):
             self._insert_pixmap_annotation(pixmap)
             self.show_toast("撮影した画像を注釈として挿入しました")
         else:
+            self._prepare_tab_for_new_document()
             self._load_pixmap_as_new_canvas(pixmap, "screenshot")
             self.show_toast(f"画面を撮影しました ({pixmap.width()} × {pixmap.height()} px)")
 
@@ -9262,7 +10140,8 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def _save_pdf_file(self, file_path):
         """オンメモリ処理と全ページ維持に対応した安全なPDF保存"""
-        out_doc = pymupdf.open()
+        pdf_mod = _get_pymupdf()
+        out_doc = pdf_mod.open()
         try:
             if self.current_pdf_doc is not None and len(self.current_pdf_doc) > 0:
                 self._stash_current_pdf_page_state()
@@ -9322,7 +10201,7 @@ class AdvancedAnnotationApp(QMainWindow):
                     self.current_pdf_doc.close()
                     self.current_pdf_doc = None
                     os.replace(tmp_path, file_path)
-                    self.current_pdf_doc = pymupdf.open(file_path)
+                    self.current_pdf_doc = pdf_mod.open(file_path)
                     self.current_pdf_page = min(keep_page, len(self.current_pdf_doc) - 1)
                 except Exception:
                     if os.path.exists(tmp_path):
@@ -9331,7 +10210,7 @@ class AdvancedAnnotationApp(QMainWindow):
                         except OSError:
                             pass
                     if self.current_pdf_doc is None and os.path.exists(file_path):
-                        self.current_pdf_doc = pymupdf.open(file_path)
+                        self.current_pdf_doc = pdf_mod.open(file_path)
                     raise
             else:
                 out_doc.save(file_path, deflate=True)
@@ -9341,7 +10220,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 # 別名PDF保存した場合は新しいPDFを開き直して整合性を維持
                 keep_page = self.current_pdf_page if self.current_pdf_doc is not None else 0
                 self._close_current_pdf()
-                self.current_pdf_doc = pymupdf.open(file_path)
+                self.current_pdf_doc = pdf_mod.open(file_path)
                 self.current_pdf_page = min(keep_page, len(self.current_pdf_doc) - 1)
         finally:
             if out_doc is not None:
@@ -9416,7 +10295,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 if all_states is not None and len(all_states) > 1:
                     self.virtual_page_count = len(all_states)
                     self.current_pdf_page = keep_page
-                    self.pdf_page_states = {i: st for i, st in enumerate(all_states)}
+                    self.pdf_page_states = dict(enumerate(all_states))
                 self.pdf_modified_pages.clear()
                 self.scene.mark_as_saved()
                 self.current_file_path = file_path
@@ -9458,37 +10337,169 @@ class AdvancedAnnotationApp(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "致命的なエラー", f"保存処理中にエラーが発生しました。\n{e}")
 
+    def bring_window_to_front(self):
+        """最小化・背面にあるウィンドウを前面に表示する"""
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        if not self.isVisible():
+            self.showMaximized()
+        self.raise_()
+        self.activateWindow()
+
+    def open_files_from_external(self, file_paths):
+        """別プロセス（エクスプローラー起動等）から渡されたファイルをタブで開く"""
+        self.bring_window_to_front()
+        for raw_path in file_paths:
+            if raw_path and os.path.exists(raw_path):
+                self.open_file_path(raw_path, skip_confirm=True)
+
     def show_toast(self, text, duration_ms=2500):
         """操作をブロックせずに完了メッセージを表示する"""
         self.toast.show_message(text, duration_ms)
         self.statusBar().showMessage(text, duration_ms)
 
     def closeEvent(self, event):
-        if self.check_unsaved_changes():
-            self._close_current_pdf()
-            event.accept()
-        else:
-            event.ignore()
+        self._commit_pending_property_state()
+        unsaved_tabs = []
+        for i in range(self.doc_tabs.count()):
+            w = self.doc_tabs.widget(i)
+            tab = self._tab_map.get(w)
+            if tab is not None and tab.has_any_unsaved_changes():
+                unsaved_tabs.append(tab)
+
+        if unsaved_tabs:
+            if len(unsaved_tabs) == 1:
+                name = os.path.basename(unsaved_tabs[0].current_file_path) if unsaved_tabs[0].current_file_path else "無題キャンバス"
+                msg = f"「{name}」に保存されていない変更があります。\n変更を破棄して終了してもよろしいですか？"
+            else:
+                names = "\n".join(
+                    f"・{os.path.basename(t.current_file_path) if t.current_file_path else '無題キャンバス'}"
+                    for t in unsaved_tabs[:8]
+                )
+                if len(unsaved_tabs) > 8:
+                    names += f"\n（他 {len(unsaved_tabs) - 8} 件）"
+                msg = f"以下のタブに保存されていない変更があります。\n{names}\n\n変更を破棄して終了してもよろしいですか？"
+            reply = QMessageBox.question(
+                self, "確認", msg,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
+        self._is_closing = True
+        for tab in list(self._tab_map.values()):
+            self._disconnect_tab_signals(tab)
+            self._close_tab_pdf(tab)
+        event.accept()
 
 
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    apply_light_theme(app)
-    window = AdvancedAnnotationApp()
-    window.showMaximized()
-
-    # エクスプローラーの「プログラムで開く」や関連付け起動時の引数ファイルを読み込み
-    startup_file = None
-    for raw_arg in app.arguments()[1:]:
+def _collect_startup_files(raw_args):
+    """コマンドライン引数から開くべきファイルパス一覧（絶対パス）を抽出する"""
+    files = []
+    for raw_arg in raw_args:
         candidate = raw_arg.strip()
         if not candidate:
             continue
         if candidate.startswith("-") and not os.path.exists(candidate):
             continue
-        startup_file = os.path.abspath(candidate)
-        break
+        files.append(os.path.abspath(candidate))
+    return files
 
-    if startup_file:
-        QTimer.singleShot(0, lambda path=startup_file: window.open_file_path(path, skip_confirm=True))
+
+def _try_send_to_existing_instance(server_name, file_paths, timeout_ms=400):
+    """既に起動中のインスタンスがあればファイルパスを送信し、成功したらTrueを返す"""
+    sock = QLocalSocket()
+    sock.connectToServer(server_name)
+    if not sock.waitForConnected(timeout_ms):
+        return False
+    payload = (json.dumps({"files": list(file_paths)}, ensure_ascii=False) + "\n").encode("utf-8")
+    sock.write(payload)
+    sock.flush()
+    sock.waitForBytesWritten(1000)
+    sock.disconnectFromServer()
+    return True
+
+
+def _setup_single_instance_server(server_name, window):
+    """エクスプローラーからの追加起動を受け取り、既存ウィンドウの新しいタブで開くサーバーを構築する"""
+    QLocalServer.removeServer(server_name)
+    server = QLocalServer(window)
+
+    def _on_new_connection():
+        while server.hasPendingConnections():
+            conn = server.nextPendingConnection()
+            if conn is None:
+                continue
+            buf = bytearray()
+            handled = [False]
+
+            def _process_payload(c=conn, b=buf, done=handled):
+                if done[0]:
+                    return
+                if _is_qt_alive(c) and c.bytesAvailable() > 0:
+                    b.extend(bytes(c.readAll()))
+                if b"\n" not in b and _is_qt_alive(c) and c.state() == QLocalSocket.LocalSocketState.ConnectedState:
+                    return
+                raw_text = bytes(b).decode("utf-8", errors="ignore").strip()
+                if not raw_text:
+                    return
+                done[0] = True
+                try:
+                    for line in raw_text.splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        data = json.loads(line)
+                        files = data.get("files", []) if isinstance(data, dict) else []
+                        if isinstance(files, list):
+                            window.open_files_from_external(files)
+                except Exception:
+                    pass
+                finally:
+                    if _is_qt_alive(c):
+                        c.disconnectFromServer()
+                        c.deleteLater()
+
+            def _on_disconnected(c=conn, b=buf, done=handled):
+                _process_payload(c, b, done)
+                if _is_qt_alive(c):
+                    c.deleteLater()
+
+            conn.readyRead.connect(_process_payload)
+            conn.disconnected.connect(_on_disconnected)
+            if conn.bytesAvailable() > 0:
+                _process_payload()
+
+    server.newConnection.connect(_on_new_connection)
+    server.listen(server_name)
+    return server
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    apply_light_theme(app)
+
+    startup_files = _collect_startup_files(app.arguments()[1:])
+
+    # 既に起動しているインスタンスがあれば、新しいタブで開くよう依頼して終了する
+    if _try_send_to_existing_instance(SINGLE_INSTANCE_SERVER_NAME, startup_files):
+        sys.exit(0)
+
+    window = AdvancedAnnotationApp()
+    instance_server = _setup_single_instance_server(SINGLE_INSTANCE_SERVER_NAME, window)
+
+    def _cleanup_instance_server():
+        if _is_qt_alive(instance_server):
+            instance_server.close()
+        QLocalServer.removeServer(SINGLE_INSTANCE_SERVER_NAME)
+
+    app.aboutToQuit.connect(_cleanup_instance_server)
+    window.showMaximized()
+
+    # 初回起動時にエクスプローラー等から渡されたファイルをタブで読み込み
+    if startup_files:
+        QTimer.singleShot(0, lambda paths=startup_files: window.open_files_from_external(paths))
 
     sys.exit(app.exec())
