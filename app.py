@@ -5598,6 +5598,46 @@ def serialize_project(scene, page_states=None, current_page=0):
     }
 
 
+def serialize_workspace_tabs(tab_entries, current_tab_index=0):
+    """複数のタブを1つの.hwiワークスペース辞書へシリアライズする"""
+    if not tab_entries:
+        raise ValueError("保存対象のタブがありません。")
+    pix_cache = {}
+    serialized_tabs = []
+    for entry in tab_entries:
+        page_states = entry.get("page_states") or []
+        if not page_states:
+            continue
+        pages_json = [serialize_scene_state_dict(st, pix_cache=pix_cache) for st in page_states]
+        cur_page = max(0, min(len(pages_json) - 1, int(entry.get("current_page", 0))))
+        serialized_tabs.append({
+            "title": str(entry.get("title", "")),
+            "filename": str(entry.get("filename", "")),
+            "ext": str(entry.get("ext", "")),
+            "current_page": cur_page,
+            "pages": pages_json,
+        })
+
+    if not serialized_tabs:
+        raise ValueError("保存対象のタブがありません。")
+
+    cur_tab = max(0, min(len(serialized_tabs) - 1, int(current_tab_index)))
+    active_tab_json = serialized_tabs[cur_tab]
+    active_page = active_tab_json["pages"][active_tab_json["current_page"]]
+    return {
+        "version": PROJECT_FORMAT_VERSION,
+        "type": "workspace_tabs",
+        "current_tab": cur_tab,
+        "tabs": serialized_tabs,
+        # 旧形式互換フォールバックとしてアクティブタブのアクティブページをルートに格納
+        "bg_pixmap": active_page["bg_pixmap"],
+        "bg_rect": active_page["bg_rect"],
+        "original_image_rect": active_page["original_image_rect"],
+        "next_stamp_number": active_page.get("next_stamp_number", 1),
+        "items": active_page["items"],
+    }
+
+
 def deserialize_scene_state_dict(page_data):
     """JSON化された1ページ分のデータを検証し、AnnotationScene用のstate辞書へ変換する"""
     if not isinstance(page_data, dict) or "items" not in page_data:
@@ -5813,6 +5853,35 @@ def deserialize_project_pages(project_data):
         return states, cur_page
     single_state = deserialize_scene_state_dict(project_data)
     return [single_state], 0
+
+
+def deserialize_workspace_tabs(project_data):
+    """workspace_tabs形式の.hwi辞書から全タブの状態リストと初期表示タブ番号を復元する"""
+    if not isinstance(project_data, dict) or project_data.get("type") != "workspace_tabs":
+        raise ValueError("まとめ保存プロジェクトの形式が正しくありません。")
+    raw_tabs = project_data.get("tabs")
+    if not isinstance(raw_tabs, list) or len(raw_tabs) == 0:
+        raise ValueError("まとめ保存プロジェクトにタブデータが含まれていません。")
+    restored = []
+    for tab_data in raw_tabs:
+        if not isinstance(tab_data, dict):
+            continue
+        raw_pages = tab_data.get("pages")
+        if not isinstance(raw_pages, list) or len(raw_pages) == 0:
+            continue
+        states = [deserialize_scene_state_dict(p) for p in raw_pages]
+        cur_page = max(0, min(len(states) - 1, int(tab_data.get("current_page", 0))))
+        restored.append({
+            "title": str(tab_data.get("title", "")),
+            "filename": str(tab_data.get("filename", "")),
+            "ext": str(tab_data.get("ext", "")),
+            "current_page": cur_page,
+            "states": states,
+        })
+    if not restored:
+        raise ValueError("復元できるタブデータが見つかりませんでした。")
+    cur_tab = max(0, min(len(restored) - 1, int(project_data.get("current_tab", 0))))
+    return restored, cur_tab
 
 
 def deserialize_project(project_data, scene):
@@ -6597,6 +6666,7 @@ class HelpCenterDialog(QDialog):
                 ("📑 複数ページPDF", "前/次ページ", "ページを切り替えても各ページの注釈が保持されます。ページ番号表示をクリックすると指定ページへ直接ジャンプできます。"),
                 ("💾 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "JPG・PNG・PDFで保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
                 ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
+                ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
             ],
         ),
     ]
@@ -6615,6 +6685,7 @@ class HelpCenterDialog(QDialog):
                 ("Ctrl + S", "上書き保存"),
                 ("Ctrl + Shift + S", "名前を付けて保存（JPG / PNG / PDF）"),
                 ("Ctrl + P", "再編集用プロジェクト(.hwi)として保存"),
+                ("Ctrl + Shift + P", "開いている全タブを1つのPDF / .hwiにまとめて保存"),
             ],
         ),
         (
@@ -7005,6 +7076,7 @@ class DocumentTab:
         self.current_dir = ""
         self.current_ext = ""
         self.current_file_path = ""
+        self.custom_title = ""
         self.confirm_overwrite_original = False
 
     def total_page_count(self):
@@ -7021,23 +7093,28 @@ class DocumentTab:
         return (
             self.scene.bg_item is None
             and not self.current_file_path
+            and not self.custom_title
             and not self.has_any_unsaved_changes()
             and self.current_pdf_doc is None
         )
 
+    def base_display_name(self):
+        if self.current_file_path:
+            return os.path.basename(self.current_file_path)
+        if self.custom_title:
+            return self.custom_title
+        if self.scene.bg_item is not None:
+            return "無題キャンバス"
+        return "新規タブ"
+
     def display_title(self):
         total = self.total_page_count()
-        if self.current_file_path:
-            name = os.path.basename(self.current_file_path)
-            if total > 1 or self.current_pdf_doc is not None:
-                shown_total = total if total > 0 else 1
-                title = f"{name} ({self.current_pdf_page + 1}/{shown_total})"
-            else:
-                title = name
-        elif self.scene.bg_item is not None:
-            title = "無題キャンバス"
+        name = self.base_display_name()
+        if (self.current_file_path or self.custom_title) and (total > 1 or self.current_pdf_doc is not None):
+            shown_total = total if total > 0 else 1
+            title = f"{name} ({self.current_pdf_page + 1}/{shown_total})"
         else:
-            title = "新規タブ"
+            title = name
         if self.has_any_unsaved_changes():
             title = f"* {title}"
         return title
@@ -7658,6 +7735,9 @@ class AdvancedAnnotationApp(QMainWindow):
         close_act.setEnabled(idx >= 0)
         close_others_act = menu.addAction("他のタブをすべて閉じる")
         close_others_act.setEnabled(idx >= 0 and self.doc_tabs.count() > 1)
+        menu.addSeparator()
+        save_all_act = menu.addAction("📑 全タブをまとめて保存... (Ctrl+Shift+P)")
+        save_all_act.setEnabled(bool(self._content_tabs()))
         chosen = menu.exec(bar.mapToGlobal(pos))
         if chosen == new_act:
             self.new_empty_tab(switch=True)
@@ -7665,6 +7745,8 @@ class AdvancedAnnotationApp(QMainWindow):
             self.close_tab(idx)
         elif chosen == close_others_act and idx >= 0:
             self.close_other_tabs(idx)
+        elif chosen == save_all_act:
+            self.save_all_tabs_as()
 
     def _active_undo(self):
         if self.scene is not None:
@@ -7877,6 +7959,11 @@ class AdvancedAnnotationApp(QMainWindow):
         self.save_project_action.setToolTip("再編集可能なプロジェクト(.hwi)として保存 (Ctrl+P)")
         self.save_project_action.triggered.connect(self.save_project)
 
+        self.save_all_tabs_action = QAction("📑 まとめ保存", self)
+        self.save_all_tabs_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
+        self.save_all_tabs_action.setToolTip("開いている全タブを1つのPDFまたはプロジェクト(.hwi)にまとめて保存 (Ctrl+Shift+P)")
+        self.save_all_tabs_action.triggered.connect(self.save_all_tabs_as)
+
         self.undo_action = QAction("↩️ 戻る", self)
         self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
         self.undo_action.setToolTip("直前の操作を取り消す (Ctrl+Z)")
@@ -7956,6 +8043,8 @@ class AdvancedAnnotationApp(QMainWindow):
         save_proj_as_act = QAction("名前を付けてプロジェクト保存...", self)
         save_proj_as_act.triggered.connect(self.save_project_as)
         file_menu.addAction(save_proj_as_act)
+
+        file_menu.addAction(self.save_all_tabs_action)
 
         file_menu.addSeparator()
 
@@ -8195,6 +8284,7 @@ class AdvancedAnnotationApp(QMainWindow):
         toolbar1.addAction(self.save_action)
         toolbar1.addAction(self.save_as_action)
         toolbar1.addAction(self.save_project_action)
+        toolbar1.addAction(self.save_all_tabs_action)
         toolbar1.addAction(self.open_action)
 
         capture_toolbar_action = QAction("📸 画面撮影", self)
@@ -8581,6 +8671,7 @@ class AdvancedAnnotationApp(QMainWindow):
     def update_window_title(self):
         base = APP_NAME
         total = self._total_page_count()
+        tab = self._active_doc_tab
         if self.current_file_path:
             name = os.path.basename(self.current_file_path)
             if total > 1 or self.current_pdf_doc is not None:
@@ -8588,6 +8679,11 @@ class AdvancedAnnotationApp(QMainWindow):
                 title = f"{base} - {name} (Page {self.current_pdf_page + 1}/{shown_total})"
             else:
                 title = f"{base} - {name}"
+        elif tab is not None and tab.custom_title:
+            if total > 1:
+                title = f"{base} - {tab.custom_title} (Page {self.current_pdf_page + 1}/{total})"
+            else:
+                title = f"{base} - {tab.custom_title}"
         elif self.scene.bg_item is not None:
             title = f"{base} - 無題キャンバス"
         else:
@@ -8630,6 +8726,10 @@ class AdvancedAnnotationApp(QMainWindow):
         if canvas_txt != self._last_canvas_text:
             self._last_canvas_text = canvas_txt
             self.status_canvas_label.setText(canvas_txt)
+
+        has_any_content = bool(self._content_tabs())
+        if hasattr(self, "save_all_tabs_action"):
+            self.save_all_tabs_action.setEnabled(has_any_content)
 
         total = self._total_page_count()
         if total > 0:
@@ -9276,6 +9376,8 @@ class AdvancedAnnotationApp(QMainWindow):
         self.current_file_path = ""
         self.current_filename = display_name
         self.current_ext = ""
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.custom_title = ""
         self._confirm_overwrite_original = False
         self.zoom_reset()
         self.scene.set_background(pixmap)
@@ -9359,6 +9461,46 @@ class AdvancedAnnotationApp(QMainWindow):
             if ext == ".hwi":
                 with open(file_path, encoding="utf-8") as f:
                     project_data = json.load(f)
+
+                if isinstance(project_data, dict) and project_data.get("type") == "workspace_tabs":
+                    restored_tabs, active_rel_idx = deserialize_workspace_tabs(project_data)
+                    created_widgets = []
+                    base_dir = os.path.dirname(file_path)
+                    for i, tdata in enumerate(restored_tabs):
+                        if i == 0:
+                            tab = target_tab
+                        else:
+                            tab = self._create_document_tab(switch=True)
+                            created_widgets.append(tab.view)
+                        self._close_tab_pdf(tab)
+                        tab.view.reset_zoom()
+                        states = tdata["states"]
+                        cur_pg = tdata["current_page"]
+                        tab.scene.load_state_as_clean(states[cur_pg], is_modified=False)
+                        if len(states) > 1:
+                            tab.virtual_page_count = len(states)
+                            tab.current_pdf_page = cur_pg
+                            tab.pdf_page_states = dict(enumerate(states))
+                            tab.pdf_modified_pages.clear()
+                        tab.current_file_path = ""
+                        tab.current_dir = base_dir
+                        tab.current_filename = tdata["filename"]
+                        tab.current_ext = tdata["ext"]
+                        tab.custom_title = tdata["title"] or (tdata["filename"] + tdata["ext"] if tdata["filename"] else "")
+                        tab.confirm_overwrite_original = False
+                        tab.view.fit_scene_in_view()
+                        self._update_tab_title(tab)
+                    if created_widgets or target_tab is not None:
+                        all_restored_views = [target_tab.view, *created_widgets]
+                        target_view = all_restored_views[active_rel_idx]
+                        target_idx = self.doc_tabs.indexOf(target_view)
+                        if target_idx >= 0:
+                            self.doc_tabs.setCurrentIndex(target_idx)
+                    self._add_recent_file(file_path)
+                    self.update_ui_state()
+                    self.show_toast(f"{len(restored_tabs)}個のタブを復元しました")
+                    return
+
                 self._close_current_pdf()
                 self.zoom_reset()
                 states, cur_idx = deserialize_project(project_data, self.scene)
@@ -9371,6 +9513,8 @@ class AdvancedAnnotationApp(QMainWindow):
                 self.current_dir = os.path.dirname(file_path)
                 self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
                 self.current_ext = ".hwi"
+                if self._active_doc_tab is not None:
+                    self._active_doc_tab.custom_title = ""
                 self._confirm_overwrite_original = False
                 self.fit_to_view()
                 self._add_recent_file(file_path)
@@ -10171,6 +10315,247 @@ class AdvancedAnnotationApp(QMainWindow):
             file_path += ".hwi"
 
         self.perform_actual_save(file_path)
+
+    def _content_tabs(self):
+        """背景キャンバスを持つ保存対象のタブをタブバーの左から順に返す"""
+        tabs = []
+        for i in range(self.doc_tabs.count()):
+            w = self.doc_tabs.widget(i)
+            tab = self._tab_map.get(w)
+            if tab is not None and _is_qt_alive(tab.scene) and tab.scene.bg_item is not None:
+                tabs.append(tab)
+        return tabs
+
+    def _stash_tab_pdf_page_state(self, tab):
+        """指定タブの現在ページ（PDFまたは複数ページ.hwi）の注釈状態をメモリへ退避する"""
+        if tab is None or tab.total_page_count() <= 0 or tab.scene.bg_item is None:
+            return
+        if tab is self._active_doc_tab:
+            self._commit_pending_property_state()
+        if (
+            tab.scene.has_unsaved_changes
+            or tab.current_pdf_page in tab.pdf_modified_pages
+            or (tab.current_pdf_doc is None and tab.virtual_page_count > 1)
+        ):
+            tab.pdf_page_states[tab.current_pdf_page] = tab.scene.get_scene_state()
+            if tab.scene.has_unsaved_changes:
+                tab.pdf_modified_pages.add(tab.current_pdf_page)
+
+    def _collect_tab_page_states(self, tab):
+        """指定タブの全ページ分のscene stateリストを返す（.hwiまとめ保存用）"""
+        if tab.scene.pending_text_item is not None:
+            tab.scene.removeItem(tab.scene.pending_text_item)
+            tab.scene.pending_text_item = None
+        total_pages = tab.total_page_count()
+        if total_pages > 1:
+            self._stash_tab_pdf_page_state(tab)
+            all_states = []
+            for i in range(total_pages):
+                if i == tab.current_pdf_page:
+                    st = tab.scene.get_scene_state()
+                elif i in tab.pdf_page_states:
+                    st = tab.pdf_page_states[i]
+                elif tab.current_pdf_doc is not None:
+                    page = tab.current_pdf_doc.load_page(i)
+                    pix = render_pdf_page_to_pixmap(page)
+                    st = {
+                        "items": [],
+                        "bg_pixmap": pix,
+                        "bg_rect": QRectF(pix.rect()),
+                        "original_image_rect": QRectF(pix.rect()),
+                        "next_stamp_number": 1,
+                    }
+                else:
+                    continue
+                all_states.append(st)
+            return all_states
+        return [tab.scene.get_scene_state()]
+
+    def save_all_tabs_as(self):
+        """開いている全タブを1つのPDFまたはプロジェクト(.hwi)にまとめて名前を付けて保存する"""
+        tabs = self._content_tabs()
+        if not tabs:
+            QMessageBox.information(self, "案内", "保存対象となる開いているタブがありません。")
+            return
+
+        base_name = tabs[0].current_filename or APP_NAME
+        initial_name = f"{base_name}_まとめ.pdf"
+        default_dir = self.current_dir or tabs[0].current_dir or os.path.expanduser("~")
+        initial_path = os.path.join(default_dir, initial_name)
+
+        filter_str = "PDF Document (*.pdf);;HandwrittenImage Workspace (*.hwi)"
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self, "開いているタブをまとめて保存", initial_path, filter_str
+        )
+        if not file_path:
+            return
+
+        if not os.path.splitext(file_path)[1]:
+            if "*.hwi" in selected_filter:
+                file_path += ".hwi"
+            else:
+                file_path += ".pdf"
+
+        self.save_all_tabs_to_file(file_path)
+
+    def save_all_tabs_to_file(self, file_path):
+        """開いている全タブを指定パス（.pdf または .hwi）へ1つのファイルとして保存する"""
+        self._commit_pending_property_state()
+        tabs = self._content_tabs()
+        if not tabs:
+            QMessageBox.warning(self, "エラー", "保存対象のタブがありません。")
+            return False
+
+        save_ext = os.path.splitext(file_path)[1].lower()
+        if save_ext not in (".pdf", ".hwi"):
+            QMessageBox.warning(self, "エラー", f"まとめ保存は .pdf または .hwi 形式に対応しています: {save_ext}")
+            return False
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            if save_ext == ".hwi":
+                active_idx = 0
+                tab_entries = []
+                for idx, tab in enumerate(tabs):
+                    if tab is self._active_doc_tab:
+                        active_idx = idx
+                    page_states = self._collect_tab_page_states(tab)
+                    tab_entries.append({
+                        "title": tab.base_display_name(),
+                        "filename": tab.current_filename,
+                        "ext": tab.current_ext,
+                        "current_page": tab.current_pdf_page,
+                        "page_states": page_states,
+                    })
+                project_data = serialize_workspace_tabs(tab_entries, current_tab_index=active_idx)
+
+                target_dir = os.path.dirname(os.path.abspath(file_path))
+                os.makedirs(target_dir, exist_ok=True)
+                fd, tmp_path = tempfile.mkstemp(suffix=".hwi", dir=target_dir)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(project_data, f, ensure_ascii=False, separators=(",", ":"))
+                    os.replace(tmp_path, file_path)
+                except Exception:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                    raise
+
+                total_pages = sum(len(e["page_states"]) for e in tab_entries)
+                for tab in tabs:
+                    tab.pdf_modified_pages.clear()
+                    tab.scene.mark_as_saved()
+                self._add_recent_file(file_path)
+                self._update_all_tab_titles()
+                self.update_ui_state()
+                self.show_toast(
+                    f"{len(tab_entries)}個のタブ（全{total_pages}ページ）を .hwi としてまとめて保存しました"
+                )
+                return True
+
+            # PDFまとめ保存
+            pdf_mod = _get_pymupdf()
+            out_doc = pdf_mod.open()
+            total_pages_written = 0
+            try:
+                for tab in tabs:
+                    if tab.scene.pending_text_item is not None:
+                        tab.scene.removeItem(tab.scene.pending_text_item)
+                        tab.scene.pending_text_item = None
+                    if tab.current_pdf_doc is not None and len(tab.current_pdf_doc) > 0:
+                        self._stash_tab_pdf_page_state(tab)
+                        for i in range(len(tab.current_pdf_doc)):
+                            if i in tab.pdf_modified_pages:
+                                if i == tab.current_pdf_page:
+                                    img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
+                                else:
+                                    img = self._render_state_to_image(tab.pdf_page_states[i], Qt.GlobalColor.white)
+                                img_bytes = qimage_to_bytes(img, "JPEG", 95)
+                                orig_rect = tab.current_pdf_doc.load_page(i).rect
+                                scale_pt = orig_rect.width / max(1.0, float(img.width()))
+                                page_w = orig_rect.width
+                                page_h = float(img.height()) * scale_pt
+                                new_page = out_doc.new_page(width=page_w, height=page_h)
+                                new_page.insert_image(new_page.rect, stream=img_bytes)
+                            else:
+                                out_doc.insert_pdf(tab.current_pdf_doc, from_page=i, to_page=i)
+                            total_pages_written += 1
+                    elif tab.virtual_page_count > 1:
+                        self._stash_tab_pdf_page_state(tab)
+                        for i in range(tab.virtual_page_count):
+                            if i == tab.current_pdf_page:
+                                img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
+                            else:
+                                img = self._render_state_to_image(tab.pdf_page_states[i], Qt.GlobalColor.white)
+                            img_bytes = qimage_to_bytes(img, "JPEG", 95)
+                            new_page = out_doc.new_page(width=float(img.width()), height=float(img.height()))
+                            new_page.insert_image(new_page.rect, stream=img_bytes)
+                            total_pages_written += 1
+                    else:
+                        img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
+                        img_bytes = qimage_to_bytes(img, "JPEG", 95)
+                        new_page = out_doc.new_page(width=float(img.width()), height=float(img.height()))
+                        new_page.insert_image(new_page.rect, stream=img_bytes)
+                        total_pages_written += 1
+
+                norm_target = os.path.normcase(os.path.abspath(file_path))
+                conflicting_tabs = [
+                    t for t in tabs
+                    if t.current_pdf_doc is not None
+                    and t.current_file_path
+                    and os.path.normcase(os.path.abspath(t.current_file_path)) == norm_target
+                ]
+                if conflicting_tabs:
+                    target_dir = os.path.dirname(os.path.abspath(file_path))
+                    os.makedirs(target_dir, exist_ok=True)
+                    fd, tmp_path = tempfile.mkstemp(suffix=".pdf", dir=target_dir)
+                    os.close(fd)
+                    saved_pages = [(t, t.current_pdf_page) for t in conflicting_tabs]
+                    try:
+                        out_doc.save(tmp_path, deflate=True)
+                        out_doc.close()
+                        out_doc = None
+                        for t in conflicting_tabs:
+                            t.current_pdf_doc.close()
+                            t.current_pdf_doc = None
+                        os.replace(tmp_path, file_path)
+                        for t, kp in saved_pages:
+                            t.current_pdf_doc = pdf_mod.open(file_path)
+                            t.current_pdf_page = min(kp, len(t.current_pdf_doc) - 1)
+                    except Exception:
+                        if os.path.exists(tmp_path):
+                            try:
+                                os.remove(tmp_path)
+                            except OSError:
+                                pass
+                        for t, _ in saved_pages:
+                            if t.current_pdf_doc is None and os.path.exists(file_path):
+                                t.current_pdf_doc = pdf_mod.open(file_path)
+                        raise
+                else:
+                    target_dir = os.path.dirname(os.path.abspath(file_path))
+                    os.makedirs(target_dir, exist_ok=True)
+                    out_doc.save(file_path, deflate=True)
+                    out_doc.close()
+                    out_doc = None
+            finally:
+                if out_doc is not None:
+                    out_doc.close()
+
+            self._add_recent_file(file_path)
+            self.show_toast(
+                f"{len(tabs)}個のタブ（全{total_pages_written}ページ）をPDFとしてまとめて保存しました"
+            )
+            return True
+
+        except Exception as e:
+            QMessageBox.critical(self, "エラー", f"タブのまとめ保存中にエラーが発生しました。\n{e}")
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def _save_pdf_file(self, file_path):
         """オンメモリ処理と全ページ維持に対応した安全なPDF保存"""
