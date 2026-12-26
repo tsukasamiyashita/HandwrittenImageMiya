@@ -11334,6 +11334,98 @@ class AdvancedAnnotationApp(QMainWindow):
             view_rect = self.view.viewport().rect()
             scene_pos = self.view.mapToScene(view_rect.center())
 
+        w = float(pixmap.width())
+        h = float(pixmap.height())
+        max_size = 320.0
+        if w > max_size or h > max_size:
+            ratio = min(max_size / w, max_size / h)
+            w *= ratio
+            h *= ratio
+
+        rect = QRectF(0.0, 0.0, w, h)
+        item = CustomPixmapItem(pixmap, rect)
+        item.setPos(scene_pos - QPointF(w * 0.5, h * 0.5))
+        item.setZValue(self.scene.get_next_z_value())
+        self.scene.addItem(item)
+
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self.scene.has_unsaved_changes = True
+        self.scene.save_state()
+        self.set_tool("select")
+
+    def rotate_canvas(self, angle_deg):
+        """背景画像とすべての注釈を90度単位で回転する（Undo完全対応）"""
+        if self.scene.bg_item is None:
+            QMessageBox.information(self, "案内", "回転する画像が開かれていません。")
+            return
+        if not self._ensure_single_page_for_canvas_op("キャンバスを回転"):
+            return
+
+        bg = self.scene.bg_item.pixmap()
+        old_w = float(bg.width())
+        old_h = float(bg.height())
+        if old_w <= 0 or old_h <= 0:
+            return
+
+        t_img = QTransform().rotate(angle_deg)
+        new_bg = bg.transformed(t_img, Qt.TransformationMode.SmoothTransformation)
+
+        def rot_pt(p):
+            if angle_deg == 90:
+                return QPointF(old_h - p.y(), p.x())
+            if angle_deg == -90:
+                return QPointF(p.y(), old_w - p.x())
+            return QPointF(old_w - p.x(), old_h - p.y())
+
+        t_scene = QTransform()
+        if angle_deg == 90:
+            t_scene.translate(old_h, 0.0)
+            t_scene.rotate(90.0)
+        elif angle_deg == -90:
+            t_scene.translate(0.0, old_w)
+            t_scene.rotate(-90.0)
+        else:
+            t_scene.translate(old_w, old_h)
+            t_scene.rotate(180.0)
+
+        for item in self.scene.annotation_items():
+            if self.scene._is_rotatable_item(item) and abs(item.rotation()) > 1e-6:
+                self.scene._ensure_rotation_origin(item)
+                c = item.mapToScene(item.transformOriginPoint())
+                new_c = rot_pt(c)
+                if isinstance(item, CustomPixmapItem):
+                    new_c_delta = new_c - c
+                    item.moveBy(new_c_delta.x(), new_c_delta.y())
+                else:
+                    delta = new_c - c
+                    item.moveBy(delta.x(), delta.y())
+                new_rot = ((item.rotation() + angle_deg + 180.0) % 360.0) - 180.0
+                item.setRotation(new_rot)
+                continue
+            if isinstance(item, CustomLineItem):
+                p1 = rot_pt(item.mapToScene(item.line().p1()))
+                p2 = rot_pt(item.mapToScene(item.line().p2()))
+                item.setPos(QPointF(0, 0))
+                item.setLine(QLineF(p1, p2))
+            elif isinstance(item, CurvedArrowItem):
+                p1 = rot_pt(item.mapToScene(item.p1()))
+                p2 = rot_pt(item.mapToScene(item.p2()))
+                ctrl = rot_pt(item.mapToScene(item.ctrl()))
+                item.setPos(QPointF(0, 0))
+                item.setP1(p1)
+                item.setP2(p2)
+                item.setCtrl(ctrl)
+            elif isinstance(item, (CustomRectItem, CustomEllipseItem, SpotlightItem, MagnifierItem)):
+                src_scene = rot_pt(item.mapToScene(item.source_point())) if isinstance(item, MagnifierItem) else None
+                tl = rot_pt(item.mapToScene(item.rect().topLeft()))
+                br = rot_pt(item.mapToScene(item.rect().bottomRight()))
+                item.setPos(QPointF(0, 0))
+                item.setRect(QRectF(tl, br).normalized())
+                if isinstance(item, MagnifierItem) and src_scene is not None:
+                    item.setSourcePoint(src_scene)
+            elif isinstance(item, CalloutItem):
+                tl = rot_pt(item.mapToScene(item.box_rect().topLeft()))
                 br = rot_pt(item.mapToScene(item.box_rect().bottomRight()))
                 tp = rot_pt(item.mapToScene(item.tip_point()))
                 item.setPos(QPointF(0, 0))
