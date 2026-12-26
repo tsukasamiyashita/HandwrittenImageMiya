@@ -4,6 +4,8 @@ import re
 import math
 import json
 import time
+import uuid
+import ctypes
 import tempfile
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QGraphicsView, QGraphicsScene,
@@ -27,7 +29,6 @@ from PyQt6.QtCore import (
     Qt, QPointF, QRectF, QLineF, QTimer, QBuffer, QByteArray, QIODevice,
     QSettings, pyqtSignal, QSize, QRect, QLockFile
 )
-from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
 _pymupdf_module = None
 
@@ -56,8 +57,14 @@ def _is_qt_alive(obj):
 APP_NAME = "HandwrittenImageMiya"
 APP_VERSION = "v2.2.0"
 PROJECT_FORMAT_VERSION = "2.1.0"
-SINGLE_INSTANCE_SERVER_NAME = f"{APP_NAME}_SingleInstance"
+SINGLE_INSTANCE_MUTEX_NAME = f"Local\\{APP_NAME}_SingleInstance_Mutex_v1"
 SINGLE_INSTANCE_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"{APP_NAME}_SingleInstance.lock")
+
+
+def _get_single_instance_inbox_dir():
+    """複数プロセス起動時のファイル受け渡し用ローカルinboxディレクトリを返す"""
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return os.path.join(base, APP_NAME, "inbox")
 
 
 def _natural_sort_key(file_path):
@@ -7144,9 +7151,12 @@ class AdvancedAnnotationApp(QMainWindow):
 
         # エクスプローラー等から連続して届く複数ファイルをまとめて自然順ソートして開くタイマー
         self._pending_external_files = []
+        self._pending_external_activate = False
+        self._is_opening_external_batch = False
+        self._external_batch_started_at = 0.0
         self._external_open_timer = QTimer(self)
         self._external_open_timer.setSingleShot(True)
-        self._external_open_timer.setInterval(180)
+        self._external_open_timer.setInterval(260)
         self._external_open_timer.timeout.connect(self._flush_external_files)
 
         self._init_core_actions()
@@ -10391,9 +10401,12 @@ class AdvancedAnnotationApp(QMainWindow):
             if cur_idx != target_idx and cur_idx >= 0:
                 bar.moveTab(cur_idx, target_idx)
 
-    def queue_external_files(self, file_paths):
+    def queue_external_files(self, file_paths, activate=True):
         """別プロセスから届いたファイルを短時間バッファリングして昇順で一括オープンする"""
+        if activate:
+            self._pending_external_activate = True
         existing_norm = {os.path.normcase(os.path.abspath(p)) for p in self._pending_external_files}
+        added_any = False
         for raw_path in file_paths:
             if not raw_path:
                 continue
@@ -10402,25 +10415,70 @@ class AdvancedAnnotationApp(QMainWindow):
             if norm not in existing_norm:
                 existing_norm.add(norm)
                 self._pending_external_files.append(abs_path)
-        self.bring_window_to_front()
-        if self._pending_external_files:
-            self._external_open_timer.start()
+                added_any = True
+
+        if not self._pending_external_files:
+            if self._pending_external_activate:
+                self._pending_external_activate = False
+                self.bring_window_to_front()
+            return
+
+        if self._is_opening_external_batch:
+            return
+
+        now = time.monotonic()
+        if not self._external_open_timer.isActive():
+            self._external_batch_started_at = now
+            self._external_open_timer.start(260)
+        elif added_any:
+            # 連続到着中は260ms延長（ただし初回到着から最大1.2秒で開き始める）
+            elapsed_ms = int((now - self._external_batch_started_at) * 1000.0)
+            if elapsed_ms < 1200:
+                remaining_cap = max(50, 1200 - elapsed_ms)
+                self._external_open_timer.start(min(260, remaining_cap))
 
     def _flush_external_files(self):
-        if self._is_closing or not self._pending_external_files:
+        if self._is_closing or self._is_opening_external_batch:
+            return
+        if not self._pending_external_files:
+            if self._pending_external_activate:
+                self._pending_external_activate = False
+                self.bring_window_to_front()
             return
         batch = self._pending_external_files
         self._pending_external_files = []
-        self.open_files_from_external(batch)
+        should_activate = self._pending_external_activate
+        self._pending_external_activate = False
+        self._is_opening_external_batch = True
+        try:
+            self.open_files_from_external(batch, activate=should_activate)
+        finally:
+            self._is_opening_external_batch = False
+            if (self._pending_external_files or self._pending_external_activate) and not self._is_closing:
+                self._external_batch_started_at = time.monotonic()
+                self._external_open_timer.start(120)
 
-    def open_files_from_external(self, file_paths):
+    def open_files_from_external(self, file_paths, activate=True):
         """別プロセス（エクスプローラー起動等）から渡されたファイルをファイル名昇順のタブで開く"""
-        self.bring_window_to_front()
+        if activate:
+            self.bring_window_to_front()
         ordered = sorted((p for p in file_paths if p and os.path.exists(p)), key=_natural_sort_key)
+        is_batch = len(ordered) > 1
         for raw_path in ordered:
+            if is_batch:
+                existing_idx, _ = self._find_tab_by_path(raw_path)
+                if existing_idx >= 0:
+                    continue
             self.open_file_path(raw_path, skip_confirm=True)
         if ordered:
             self.sort_tabs_by_filename()
+            # 複数ファイル同時オープン時は一番左（先頭のファイル名）のタブを表示しておくと分かりやすい
+            if is_batch:
+                first_idx, _ = self._find_tab_by_path(ordered[0])
+                if first_idx >= 0:
+                    self.doc_tabs.setCurrentIndex(first_idx)
+        if activate:
+            self.bring_window_to_front()
 
     def show_toast(self, text, duration_ms=2500):
         """操作をブロックせずに完了メッセージを表示する"""
@@ -10469,7 +10527,7 @@ def _collect_startup_files(raw_args):
     files = []
     seen = set()
     for raw_arg in raw_args:
-        candidate = raw_arg.strip()
+        candidate = raw_arg.strip().strip('"')
         if not candidate:
             continue
         if candidate.startswith("-") and not os.path.exists(candidate):
@@ -10483,131 +10541,239 @@ def _collect_startup_files(raw_args):
     return files
 
 
-def _try_send_to_existing_instance(server_name, file_paths, timeout_ms=400):
-    """既に起動中のインスタンスがあればファイルパスを送信し、成功したらTrueを返す"""
-    sock = QLocalSocket()
-    sock.connectToServer(server_name)
-    if not sock.waitForConnected(timeout_ms):
+class _SingleInstanceGuard:
+    """OSレベルの排他ロック（WindowsはカーネルNamed Mutex、他OSはQLockFile）を保持する"""
+    _WAIT_OBJECT_0 = 0x00000000
+    _WAIT_ABANDONED = 0x00000080
+
+    def __init__(self, mutex_name=SINGLE_INSTANCE_MUTEX_NAME, lock_path=SINGLE_INSTANCE_LOCK_PATH):
+        self._mutex_name = mutex_name
+        self._lock_path = lock_path
+        self._win_handle = None
+        self._qlock = None
+        self._acquired = False
+
+    def _try_acquire_windows(self):
+        from ctypes import wintypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        kernel32.ReleaseMutex.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.CreateMutexW(None, False, self._mutex_name)
+        if not handle:
+            return False
+        res = kernel32.WaitForSingleObject(handle, 0)
+        if res in (self._WAIT_OBJECT_0, self._WAIT_ABANDONED):
+            self._win_handle = handle
+            self._acquired = True
+            return True
+        kernel32.CloseHandle(handle)
         return False
-    payload = (json.dumps({"files": list(file_paths)}, ensure_ascii=False) + "\n").encode("utf-8")
-    sock.write(payload)
-    sock.flush()
-    sock.waitForBytesWritten(1000)
-    sock.disconnectFromServer()
-    return True
+
+    def _try_acquire_posix(self):
+        lock = QLockFile(self._lock_path)
+        lock.setStaleLockTime(30000)
+        if lock.tryLock(0):
+            self._qlock = lock
+            self._acquired = True
+            return True
+        return False
+
+    def try_acquire(self):
+        if self._acquired:
+            return True
+        if os.name == "nt":
+            try:
+                return self._try_acquire_windows()
+            except Exception:
+                return self._try_acquire_posix()
+        return self._try_acquire_posix()
+
+    def release(self):
+        if not self._acquired:
+            return
+        self._acquired = False
+        if self._win_handle is not None:
+            try:
+                from ctypes import wintypes
+                kernel32 = ctypes.windll.kernel32
+                kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+                kernel32.ReleaseMutex.restype = wintypes.BOOL
+                kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                kernel32.CloseHandle.restype = wintypes.BOOL
+                kernel32.ReleaseMutex(self._win_handle)
+                kernel32.CloseHandle(self._win_handle)
+            except Exception:
+                pass
+            self._win_handle = None
+        if self._qlock is not None:
+            try:
+                if self._qlock.isLocked():
+                    self._qlock.unlock()
+            except Exception:
+                pass
+            self._qlock = None
 
 
-def _acquire_single_instance_lock(lock_path, server_name, file_paths, wait_seconds=5.0):
-    """複数ファイル同時起動時のレースコンディションを防ぐOS排他ロックを取得する。
-    既に起動中の別インスタンスへ転送できたら None を返す。"""
-    lock = QLockFile(lock_path)
-    lock.setStaleLockTime(30000)
-    if lock.tryLock(0):
-        return lock
+def _write_inbox_ticket(inbox_dir, file_paths, activate=True):
+    """ファイルパス一覧をアトミックなJSONチケットとしてinboxディレクトリへ書き出す"""
+    os.makedirs(inbox_dir, exist_ok=True)
+    stem = f"{int(time.time() * 1000)}_{os.getpid()}_{uuid.uuid4().hex}"
+    tmp_path = os.path.join(inbox_dir, f"{stem}.tmp")
+    final_path = os.path.join(inbox_dir, f"{stem}.json")
+    payload = {
+        "files": list(file_paths),
+        "activate": bool(activate),
+        "created_at": time.time(),
+    }
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, final_path)
+    return final_path
 
+
+def _drain_inbox_tickets(inbox_dir, seen_tickets=None, max_age_seconds=60.0):
+    """inboxディレクトリ内の全チケットを回収・削除し、(file_paths, activate) を返す"""
+    if not os.path.isdir(inbox_dir):
+        return [], False
+    now = time.time()
+    collected_files = []
+    should_activate = False
+    try:
+        entries = list(os.scandir(inbox_dir))
+    except OSError:
+        return [], False
+
+    entries.sort(key=lambda e: e.name)
+    for entry in entries:
+        name = entry.name
+        full_path = entry.path
+        if name.endswith(".tmp"):
+            try:
+                if now - entry.stat().st_mtime > max_age_seconds:
+                    os.remove(full_path)
+            except OSError:
+                pass
+            continue
+        if not name.endswith(".json"):
+            continue
+        if seen_tickets is not None and name in seen_tickets:
+            try:
+                os.remove(full_path)
+                seen_tickets.discard(name)
+            except OSError:
+                pass
+            continue
+        try:
+            with open(full_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            # 読み取りに失敗した破損チケットのみ削除（古ければ破棄）
+            try:
+                if now - entry.stat().st_mtime > 5.0:
+                    os.remove(full_path)
+            except OSError:
+                pass
+            continue
+
+        if seen_tickets is not None:
+            seen_tickets.add(name)
+        try:
+            os.remove(full_path)
+            if seen_tickets is not None:
+                seen_tickets.discard(name)
+        except OSError:
+            pass
+
+        if not isinstance(data, dict):
+            continue
+        created_at = float(data.get("created_at", now))
+        if now - created_at > max_age_seconds:
+            continue
+        if data.get("activate", True):
+            should_activate = True
+        files = data.get("files", [])
+        if isinstance(files, list):
+            collected_files.extend(p for p in files if isinstance(p, str) and p)
+    return collected_files, should_activate
+
+
+def _forward_to_primary_or_acquire(guard, inbox_dir, file_paths, wait_seconds=2.5):
+    """セカンダリ時はチケットをinboxへアトミック配置し、プライマリ生存中は回収確認後に終了する。
+    プライマリがちょうど終了した直後などで未回収のままロック取得できた場合は True（プライマリ昇格）を返す。"""
+    ticket_path = _write_inbox_ticket(inbox_dir, file_paths, activate=True)
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
-        if _try_send_to_existing_instance(server_name, file_paths, timeout_ms=250):
-            return None
-        if lock.tryLock(0):
-            return lock
-        time.sleep(0.06)
-
-    # 一定時間接続できなければ異常終了残骸とみなして解除を試みる
-    lock.removeStaleLockFile()
-    if lock.tryLock(0):
-        return lock
-    if _try_send_to_existing_instance(server_name, file_paths, timeout_ms=400):
-        return None
-    return lock
+        if not os.path.exists(ticket_path):
+            # プライマリが確実にチケットを回収した
+            return False
+        if guard.try_acquire():
+            # プライマリ終了直後と競合した場合は自分がプライマリへ昇格し、自分のチケットも含めて開く
+            return True
+        time.sleep(0.05)
+    # 2.5秒以上経ってもプライマリが起動中（重い初期化中等）ならチケットを残したまま安全に終了
+    return bool(guard.try_acquire())
 
 
-def _setup_single_instance_server(server_name, window):
-    """エクスプローラーからの追加起動を受け取り、既存ウィンドウの新しいタブで開くサーバーを構築する"""
-    QLocalServer.removeServer(server_name)
-    server = QLocalServer(window)
+def _setup_inbox_watcher(inbox_dir, window, seen_tickets=None, interval_ms=100):
+    """inboxディレクトリを軽量ポーリングし、別プロセスから届いたファイルを確実に取り込む"""
+    os.makedirs(inbox_dir, exist_ok=True)
+    if seen_tickets is None:
+        seen_tickets = set()
+    timer = QTimer(window)
+    timer.setInterval(interval_ms)
 
-    def _on_new_connection():
-        while server.hasPendingConnections():
-            conn = server.nextPendingConnection()
-            if conn is None:
-                continue
-            buf = bytearray()
-            handled = [False]
+    def _poll():
+        if not _is_qt_alive(window) or window._is_closing:
+            return
+        files, activate = _drain_inbox_tickets(inbox_dir, seen_tickets=seen_tickets)
+        if files or activate:
+            window.queue_external_files(files, activate=activate)
 
-            def _process_payload(c=conn, b=buf, done=handled):
-                if done[0]:
-                    return
-                if _is_qt_alive(c) and c.bytesAvailable() > 0:
-                    b.extend(bytes(c.readAll()))
-                if b"\n" not in b and _is_qt_alive(c) and c.state() == QLocalSocket.LocalSocketState.ConnectedState:
-                    return
-                raw_text = bytes(b).decode("utf-8", errors="ignore").strip()
-                if not raw_text:
-                    return
-                done[0] = True
-                try:
-                    collected = []
-                    for line in raw_text.splitlines():
-                        line = line.strip()
-                        if not line:
-                            continue
-                        data = json.loads(line)
-                        files = data.get("files", []) if isinstance(data, dict) else []
-                        if isinstance(files, list):
-                            collected.extend(files)
-                    if collected or raw_text:
-                        window.queue_external_files(collected)
-                except Exception:
-                    pass
-                finally:
-                    if _is_qt_alive(c):
-                        c.disconnectFromServer()
-                        c.deleteLater()
-
-            def _on_disconnected(c=conn, b=buf, done=handled):
-                _process_payload(c, b, done)
-                if _is_qt_alive(c):
-                    c.deleteLater()
-
-            conn.readyRead.connect(_process_payload)
-            conn.disconnected.connect(_on_disconnected)
-            if conn.bytesAvailable() > 0:
-                _process_payload()
-
-    server.newConnection.connect(_on_new_connection)
-    server.listen(server_name)
-    return server
+    timer.timeout.connect(_poll)
+    timer.start()
+    return timer
 
 
 if __name__ == "__main__":
+    # QApplication生成前にOS排他ロックで複数ファイル同時起動の分裂・取りこぼしを完全に防止する
+    startup_files = _collect_startup_files(sys.argv[1:])
+    inbox_dir = _get_single_instance_inbox_dir()
+    instance_guard = _SingleInstanceGuard()
+
+    if not instance_guard.try_acquire():
+        promoted = _forward_to_primary_or_acquire(instance_guard, inbox_dir, startup_files)
+        if not promoted:
+            sys.exit(0)
+
     app = QApplication(sys.argv)
     apply_light_theme(app)
 
-    startup_files = _collect_startup_files(app.arguments()[1:])
-
-    # OS排他ロックで複数ファイル同時起動時の別ウィンドウ分裂を確実に防止する
-    instance_lock = _acquire_single_instance_lock(
-        SINGLE_INSTANCE_LOCK_PATH, SINGLE_INSTANCE_SERVER_NAME, startup_files
-    )
-    if instance_lock is None:
-        sys.exit(0)
-
+    seen_tickets = set()
     window = AdvancedAnnotationApp()
-    instance_server = _setup_single_instance_server(SINGLE_INSTANCE_SERVER_NAME, window)
+    inbox_timer = _setup_inbox_watcher(inbox_dir, window, seen_tickets=seen_tickets, interval_ms=100)
 
-    def _cleanup_instance_server():
-        if _is_qt_alive(instance_server):
-            instance_server.close()
-        QLocalServer.removeServer(SINGLE_INSTANCE_SERVER_NAME)
-        if instance_lock.isLocked():
-            instance_lock.unlock()
+    def _cleanup_instance():
+        if _is_qt_alive(inbox_timer):
+            inbox_timer.stop()
+        instance_guard.release()
 
-    app.aboutToQuit.connect(_cleanup_instance_server)
+    app.aboutToQuit.connect(_cleanup_instance)
     window.showMaximized()
 
-    # 初回起動時にエクスプローラー等から渡されたファイルをタブで読み込み
+    # 初回起動ファイルと同時起動セカンダリのチケットをまとめて自然順ソートで開く
     if startup_files:
-        QTimer.singleShot(0, lambda paths=startup_files: window.open_files_from_external(paths))
+        window.queue_external_files(startup_files, activate=True)
+    queued_files, queued_activate = _drain_inbox_tickets(inbox_dir, seen_tickets=seen_tickets)
+    if queued_files or queued_activate:
+        window.queue_external_files(queued_files, activate=queued_activate)
 
     sys.exit(app.exec())
