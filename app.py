@@ -3824,28 +3824,85 @@ class AnnotationScene(QGraphicsScene):
     def _capture_mosaic_region(self, scene_rect):
         return self._capture_effect_region(scene_rect, effect="mosaic")
 
+    def _build_text_item(self, text, want_bg=False):
+        """現在のスタイル設定からCustomTextItemを生成する共通ヘルパー"""
+        font = QFont(self.current_font_family)
+        font.setPointSizeF(max(4.0, self.current_font_size))
+        font.setBold(self.current_font_bold)
+        font.setItalic(self.current_font_italic)
+
+        if want_bg:
+            bg_color = QColor(self.current_brush_color)
+            if self.current_fill_mode == 2 and bg_color.alpha() == 255:
+                bg_color.setAlpha(95)
+            brush = QBrush(bg_color)
+            pen = QPen(self.current_pen_color)
+            pen.setWidthF(self.pen_width)
+            pen.setStyle(self.current_pen_style)
+        else:
+            brush = QBrush(Qt.BrushStyle.NoBrush)
+            pen = QPen(Qt.PenStyle.NoPen)
+
+        text_item = CustomTextItem(text)
+        text_item.setFont(font)
+        text_item.setDefaultTextColor(self.current_text_color)
+        text_item.setBrush(brush)
+        text_item.setPen(pen)
+        text_item.setZValue(self.get_next_z_value())
+        return text_item
+
     def mousePressEvent(self, event):
-        # プレビュー中のテキスト配置確定/キャンセル
-        if self.current_tool == "text" and self.pending_text_item is not None:
-            if event.button() == Qt.MouseButton.LeftButton:
-                self.pending_text_item.setPos(event.scenePos())
-                placed = self.pending_text_item
-                self.pending_text_item = None
-                self.has_unsaved_changes = True
-                self.save_state()
-                if hasattr(self.parent(), "set_tool"):
-                    self.parent().set_tool("select")
-                self.clearSelection()
-                placed.setSelected(True)
-                event.accept()
-                return
-            if event.button() == Qt.MouseButton.RightButton:
-                self.removeItem(self.pending_text_item)
-                self.pending_text_item = None
-                if hasattr(self.parent(), "set_tool"):
-                    self.parent().set_tool("select")
-                event.accept()
-                return
+        # プレビュー中のテキスト配置確定/キャンセル（確定後も文字ツールに留まり連続配置可能）
+        if self.current_tool == "text":
+            if self.pending_text_item is not None:
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self.pending_text_item.setPos(event.scenePos())
+                    self.pending_text_item = None
+                    self.temp_item = None
+                    self.start_point = None
+                    self.has_unsaved_changes = True
+                    self.save_state()
+                    self.clearSelection()
+                    self.invalidate_handles()
+                    event.accept()
+                    return
+                if event.button() == Qt.MouseButton.RightButton:
+                    self.removeItem(self.pending_text_item)
+                    self.pending_text_item = None
+                    if hasattr(self.parent(), "set_tool"):
+                        self.parent().set_tool("select")
+                    event.accept()
+                    return
+            else:
+                if event.button() == Qt.MouseButton.LeftButton:
+                    click_pos = event.scenePos()
+                    self.temp_item = None
+                    self.start_point = None
+                    dlg = QuickTextDialog(
+                        self.parent(),
+                        title="テキスト入力",
+                        prompt="クリック位置に配置する文字を入力してください (Ctrl+Enterで確定):",
+                        recent_texts=self.recent_texts,
+                        show_bg_option=True,
+                        initial_bg_checked=self.use_fill,
+                    )
+                    if dlg.exec() == QDialog.DialogCode.Accepted and dlg.get_text():
+                        text = dlg.get_text()
+                        self.remember_recent_text(text)
+                        text_item = self._build_text_item(text, want_bg=dlg.want_background())
+                        text_item.setPos(click_pos)
+                        self.addItem(text_item)
+                        self.has_unsaved_changes = True
+                        self.save_state()
+                        self.clearSelection()
+                        self.invalidate_handles()
+                    event.accept()
+                    return
+                if event.button() == Qt.MouseButton.RightButton:
+                    if hasattr(self.parent(), "set_tool"):
+                        self.parent().set_tool("select")
+                    event.accept()
+                    return
 
         if self.current_tool == "margin":
             super().mousePressEvent(event)
@@ -4675,10 +4732,7 @@ class AnnotationScene(QGraphicsScene):
                         )
                         self.has_unsaved_changes = True
                         self.save_state()
-                        if hasattr(self.parent(), "set_tool"):
-                            self.parent().set_tool("select")
                         self.clearSelection()
-                        finished_item.setSelected(True)
                         self.invalidate_handles()
                         return
                 self.removeItem(finished_item)
@@ -7498,8 +7552,8 @@ class AdvancedAnnotationApp(QMainWindow):
         "select": "クリックで選択・移動 / ダブルクリックで文字編集 / 複数選択→右クリックで整列 / 上部緑丸で回転",
         "line": "ドラッグで描画 / Shiftで水平・垂直・45°固定 / カーブ・折れ線矢印は選択後に中央オレンジ丸で変形",
         "shape": "ドラッグで描画（連番・定型スタンプはクリック配置）/ Shiftで正方形・正円 / ルーペは水色丸で引き出し拡大",
-        "text": "左クリックで文字を配置 / 右クリックまたはEscキーでキャンセル",
-        "callout": "指したい場所から吹き出しを置きたい場所へドラッグ → コメント入力で一発作成",
+        "text": "左クリックで文字を配置（そのままクリック位置に連続追加可 / 右クリックまたはEscキーで選択に戻る）",
+        "callout": "指したい場所から吹き出しを置きたい場所へドラッグ → コメント入力で連続作成（Escで選択に戻る）",
         "eraser": "左ドラッグで触れた注釈アイテムをまとめて消去（太さ変更で消しゴムサイズ調整 / Escで選択に戻る）",
         "crop": "残したい範囲をドラッグして選択 → Enterキーまたは下のボタンで切り抜き確定（Escでキャンセル）",
         "margin": "周囲の青いバーを外へドラッグで余白拡張・内へドラッグで余白削減（色は背景/塗色）",
@@ -9324,30 +9378,7 @@ class AdvancedAnnotationApp(QMainWindow):
             if dlg.exec() == QDialog.DialogCode.Accepted and dlg.get_text():
                 text = dlg.get_text()
                 self.scene.remember_recent_text(text)
-                want_bg = dlg.want_background()
-                font = QFont(self.scene.current_font_family)
-                font.setPointSizeF(max(4.0, self.scene.current_font_size))
-                font.setBold(self.scene.current_font_bold)
-                font.setItalic(self.scene.current_font_italic)
-
-                if want_bg:
-                    bg_color = QColor(self.scene.current_brush_color)
-                    if self.scene.current_fill_mode == 2 and bg_color.alpha() == 255:
-                        bg_color.setAlpha(95)
-                    brush = QBrush(bg_color)
-                    pen = QPen(self.scene.current_pen_color)
-                    pen.setWidthF(self.scene.pen_width)
-                    pen.setStyle(self.scene.current_pen_style)
-                else:
-                    brush = QBrush(Qt.BrushStyle.NoBrush)
-                    pen = QPen(Qt.PenStyle.NoPen)
-
-                text_item = CustomTextItem(text)
-                text_item.setFont(font)
-                text_item.setDefaultTextColor(self.scene.current_text_color)
-                text_item.setBrush(brush)
-                text_item.setPen(pen)
-                text_item.setZValue(self.scene.get_next_z_value())
+                text_item = self.scene._build_text_item(text, want_bg=dlg.want_background())
 
                 # 最初から現在のカーソル位置付近に表示して違和感をなくす
                 vp_pos = self.view.viewport().mapFromGlobal(QCursor.pos())
