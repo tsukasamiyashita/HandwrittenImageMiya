@@ -7033,7 +7033,7 @@ class HelpCenterDialog(QDialog):
             [
                 ("📸 画面撮影", "Ctrl+Shift+A", "画面上の好きな範囲をドラッグして撮影し、そのまま編集を始められます（Enterで全画面撮影）。"),
                 ("📋 画像コピー", "Ctrl+Shift+C", "完成した注釈画像をクリップボードにコピーします。Teams・Slack・メール・Wordへすぐ貼り付けできます。"),
-                ("📂 開く / タブ表示", "Ctrl+O / Ctrl+T", "PNG・JPG・BMP・GIF・WebP・PDF・プロジェクト(.hwi)をタブで複数同時に開けます。ウィンドウへのドラッグ＆ドロップや、タブの並べ替えにも対応しています。"),
+                ("📂 開く / タブ表示", "Ctrl+O / Ctrl+T", "PNG・JPG・BMP・GIF・WebP・PDF・プロジェクト(.hwi)をタブで複数同時に開けます。ウィンドウへのドラッグ＆ドロップや、タブのドラッグ並べ替えに加え、タブバー右上の「⇅」ボタン・タブ右クリック・「表示」メニューからファイル名・更新日時・種類・サイズ・フォルダ・ページ数（昇順/降順）や逆順で一括並べ替えできます。"),
                 ("🖼️ 画像挿入 / 連結", "Ctrl+ドロップ", "別の画像やPDFページを注釈として重ねて配置（右クリックで枠線・影表示も可）。編集メニューから2枚の画像を左右・上下に並べるBefore/After連結も可能です。"),
                 ("📄 新規 / 外周枠線・影", "Ctrl+N", "白紙キャンバスの作成に加え、編集メニューから白背景スクショが資料に埋もれない『外周の枠線・ドロップシャドウ』をワンクリックで追加できます。"),
             ],
@@ -7822,7 +7822,30 @@ class AdvancedAnnotationApp(QMainWindow):
         self.doc_tabs.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.doc_tabs.tabBar().customContextMenuRequested.connect(self._show_tab_context_menu)
 
-        add_tab_btn = QToolButton(self.doc_tabs)
+        self.tab_sort_menu = self._build_tab_sort_menu(self)
+
+        corner_widget = QWidget(self.doc_tabs)
+        corner_layout = QHBoxLayout(corner_widget)
+        corner_layout.setContentsMargins(0, 0, 2, 0)
+        corner_layout.setSpacing(1)
+
+        self.tab_sort_btn = QToolButton(corner_widget)
+        self.tab_sort_btn.setText("⇅")
+        self.tab_sort_btn.setToolTip("タブの順番を並べ替え（昇順・降順・更新日時・種類など）")
+        self.tab_sort_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tab_sort_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.tab_sort_btn.setMenu(self.tab_sort_menu)
+        self.tab_sort_btn.setEnabled(False)
+        self.tab_sort_btn.setStyleSheet(
+            "QToolButton { font-size: 10pt; font-weight: bold; padding: 2px 7px; "
+            "color: #163B65; border: none; border-radius: 3px; min-height: 20px; }"
+            "QToolButton:hover { background-color: #E3EEF9; color: #005FB8; }"
+            "QToolButton:disabled { color: #A6ABB2; background-color: transparent; }"
+            "QToolButton::menu-indicator { image: none; width: 0px; }"
+        )
+        corner_layout.addWidget(self.tab_sort_btn)
+
+        add_tab_btn = QToolButton(corner_widget)
         add_tab_btn.setText("＋")
         add_tab_btn.setToolTip("新しいタブを開く (Ctrl+T)")
         add_tab_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -7832,7 +7855,9 @@ class AdvancedAnnotationApp(QMainWindow):
             "QToolButton:hover { background-color: #E3EEF9; }"
         )
         add_tab_btn.clicked.connect(lambda: self.new_empty_tab(switch=True))
-        self.doc_tabs.setCornerWidget(add_tab_btn, Qt.Corner.TopRightCorner)
+        corner_layout.addWidget(add_tab_btn)
+
+        self.doc_tabs.setCornerWidget(corner_widget, Qt.Corner.TopRightCorner)
 
         workspace_layout.addWidget(self.doc_tabs, 1)
         central_layout.addWidget(workspace_row, 1)
@@ -8401,6 +8426,47 @@ class AdvancedAnnotationApp(QMainWindow):
         nxt = (self.doc_tabs.currentIndex() + delta) % count
         self.doc_tabs.setCurrentIndex(nxt)
 
+    def _build_tab_sort_menu(self, parent=None):
+        """複数タブの並べ替え条件（昇順・降順・更新日時・種類など）を選ぶ共通メニュー"""
+        menu = QMenu("⇅ タブを並べ替え", parent)
+        groups = [
+            [
+                ("ファイル名（昇順: A→Z / 1→10）", "name", False),
+                ("ファイル名（降順: Z→A / 10→1）", "name", True),
+            ],
+            [
+                ("更新日時（新しい順 / 降順）", "mtime", True),
+                ("更新日時（古い順 / 昇順）", "mtime", False),
+            ],
+            [
+                ("種類・拡張子（昇順）", "type", False),
+                ("種類・拡張子（降順）", "type", True),
+            ],
+            [
+                ("ファイルサイズ（大きい順 / 降順）", "size", True),
+                ("ファイルサイズ（小さい順 / 昇順）", "size", False),
+            ],
+            [
+                ("フォルダ順（昇順）", "folder", False),
+                ("フォルダ順（降順）", "folder", True),
+            ],
+            [
+                ("ページ数（多い順 / 降順）", "page_count", True),
+                ("ページ数（少ない順 / 昇順）", "page_count", False),
+            ],
+            [
+                ("現在の順番を逆にする", "reverse", False),
+            ],
+        ]
+        for g_idx, items in enumerate(groups):
+            if g_idx > 0:
+                menu.addSeparator()
+            for label, by, desc in items:
+                act = QAction(label, menu)
+                act.triggered.connect(lambda checked=False, b=by, d=desc: self.sort_tabs(by=b, descending=d, notify=True))
+                menu.addAction(act)
+        return menu
+
     def _show_tab_context_menu(self, pos):
         bar = self.doc_tabs.tabBar()
         idx = bar.tabAt(pos)
@@ -8410,6 +8476,9 @@ class AdvancedAnnotationApp(QMainWindow):
         close_act.setEnabled(idx >= 0)
         close_others_act = menu.addAction("他のタブをすべて閉じる")
         close_others_act.setEnabled(idx >= 0 and self.doc_tabs.count() > 1)
+        menu.addSeparator()
+        sort_menu_act = menu.addMenu(self.tab_sort_menu)
+        sort_menu_act.setEnabled(self.doc_tabs.count() > 1)
         menu.addSeparator()
         save_all_act = menu.addAction("📑 全タブをまとめて保存... (Ctrl+Shift+P)")
         save_all_act.setEnabled(bool(self._content_tabs()))
@@ -8918,6 +8987,9 @@ class AdvancedAnnotationApp(QMainWindow):
         prev_tab_act.setShortcut(QKeySequence("Ctrl+Shift+Tab"))
         prev_tab_act.triggered.connect(lambda: self.switch_tab_relative(-1))
         view_menu.addAction(prev_tab_act)
+
+        self.tab_sort_menu_action = view_menu.addMenu(self.tab_sort_menu)
+        self.tab_sort_menu_action.setEnabled(self.doc_tabs.count() > 1)
 
         # --- ヘルプメニュー ---
         help_menu = menubar.addMenu("ヘルプ")
@@ -9855,6 +9927,14 @@ class AdvancedAnnotationApp(QMainWindow):
                 self.thumbnail_panel.hide()
                 if not has_multi:
                     self.thumbnail_panel.clear_panel()
+
+        has_multi_tabs = self.doc_tabs.count() > 1
+        if hasattr(self, "tab_sort_btn"):
+            self.tab_sort_btn.setEnabled(has_multi_tabs)
+        if hasattr(self, "tab_sort_menu_action"):
+            self.tab_sort_menu_action.setEnabled(has_multi_tabs)
+        if hasattr(self, "tab_sort_menu"):
+            self.tab_sort_menu.setEnabled(has_multi_tabs)
 
         self.update_window_title()
 
@@ -11254,98 +11334,6 @@ class AdvancedAnnotationApp(QMainWindow):
             view_rect = self.view.viewport().rect()
             scene_pos = self.view.mapToScene(view_rect.center())
 
-        w = float(pixmap.width())
-        h = float(pixmap.height())
-        max_size = 320.0
-        if w > max_size or h > max_size:
-            ratio = min(max_size / w, max_size / h)
-            w *= ratio
-            h *= ratio
-
-        rect = QRectF(0.0, 0.0, w, h)
-        item = CustomPixmapItem(pixmap, rect)
-        item.setPos(scene_pos - QPointF(w * 0.5, h * 0.5))
-        item.setZValue(self.scene.get_next_z_value())
-        self.scene.addItem(item)
-
-        self.scene.clearSelection()
-        item.setSelected(True)
-        self.scene.has_unsaved_changes = True
-        self.scene.save_state()
-        self.set_tool("select")
-
-    def rotate_canvas(self, angle_deg):
-        """背景画像とすべての注釈を90度単位で回転する（Undo完全対応）"""
-        if self.scene.bg_item is None:
-            QMessageBox.information(self, "案内", "回転する画像が開かれていません。")
-            return
-        if not self._ensure_single_page_for_canvas_op("キャンバスを回転"):
-            return
-
-        bg = self.scene.bg_item.pixmap()
-        old_w = float(bg.width())
-        old_h = float(bg.height())
-        if old_w <= 0 or old_h <= 0:
-            return
-
-        t_img = QTransform().rotate(angle_deg)
-        new_bg = bg.transformed(t_img, Qt.TransformationMode.SmoothTransformation)
-
-        def rot_pt(p):
-            if angle_deg == 90:
-                return QPointF(old_h - p.y(), p.x())
-            if angle_deg == -90:
-                return QPointF(p.y(), old_w - p.x())
-            return QPointF(old_w - p.x(), old_h - p.y())
-
-        t_scene = QTransform()
-        if angle_deg == 90:
-            t_scene.translate(old_h, 0.0)
-            t_scene.rotate(90.0)
-        elif angle_deg == -90:
-            t_scene.translate(0.0, old_w)
-            t_scene.rotate(-90.0)
-        else:
-            t_scene.translate(old_w, old_h)
-            t_scene.rotate(180.0)
-
-        for item in self.scene.annotation_items():
-            if self.scene._is_rotatable_item(item) and abs(item.rotation()) > 1e-6:
-                self.scene._ensure_rotation_origin(item)
-                c = item.mapToScene(item.transformOriginPoint())
-                new_c = rot_pt(c)
-                if isinstance(item, CustomPixmapItem):
-                    new_c_delta = new_c - c
-                    item.moveBy(new_c_delta.x(), new_c_delta.y())
-                else:
-                    delta = new_c - c
-                    item.moveBy(delta.x(), delta.y())
-                new_rot = ((item.rotation() + angle_deg + 180.0) % 360.0) - 180.0
-                item.setRotation(new_rot)
-                continue
-            if isinstance(item, CustomLineItem):
-                p1 = rot_pt(item.mapToScene(item.line().p1()))
-                p2 = rot_pt(item.mapToScene(item.line().p2()))
-                item.setPos(QPointF(0, 0))
-                item.setLine(QLineF(p1, p2))
-            elif isinstance(item, CurvedArrowItem):
-                p1 = rot_pt(item.mapToScene(item.p1()))
-                p2 = rot_pt(item.mapToScene(item.p2()))
-                ctrl = rot_pt(item.mapToScene(item.ctrl()))
-                item.setPos(QPointF(0, 0))
-                item.setP1(p1)
-                item.setP2(p2)
-                item.setCtrl(ctrl)
-            elif isinstance(item, (CustomRectItem, CustomEllipseItem, SpotlightItem, MagnifierItem)):
-                src_scene = rot_pt(item.mapToScene(item.source_point())) if isinstance(item, MagnifierItem) else None
-                tl = rot_pt(item.mapToScene(item.rect().topLeft()))
-                br = rot_pt(item.mapToScene(item.rect().bottomRight()))
-                item.setPos(QPointF(0, 0))
-                item.setRect(QRectF(tl, br).normalized())
-                if isinstance(item, MagnifierItem) and src_scene is not None:
-                    item.setSourcePoint(src_scene)
-            elif isinstance(item, CalloutItem):
-                tl = rot_pt(item.mapToScene(item.box_rect().topLeft()))
                 br = rot_pt(item.mapToScene(item.box_rect().bottomRight()))
                 tp = rot_pt(item.mapToScene(item.tip_point()))
                 item.setPos(QPointF(0, 0))
@@ -12328,26 +12316,91 @@ class AdvancedAnnotationApp(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def sort_tabs_by_filename(self):
-        """ファイル付きタブをファイル名の昇順（自然順）に並べ替える"""
+    def sort_tabs(self, by="name", descending=False, notify=True):
+        """開いている複数タブを指定された条件（名前・更新日時・種類・サイズ・フォルダ・ページ数・逆順）で並べ替える"""
         count = self.doc_tabs.count()
         if count <= 1:
-            return
-        entries = []
-        for idx in range(count):
-            w = self.doc_tabs.widget(idx)
-            tab = self._tab_map.get(w)
-            if tab is not None and tab.current_file_path:
-                key = (0, _natural_sort_key(tab.current_file_path), idx)
+            return False
+
+        widgets = [self.doc_tabs.widget(idx) for idx in range(count)]
+        if by == "reverse":
+            desired = list(reversed(widgets))
+            label = "現在の順番を逆順"
+        else:
+            valid_items = []
+            missing_items = []
+            no_file_items = []
+
+            for idx, w in enumerate(widgets):
+                tab = self._tab_map.get(w)
+                path = tab.current_file_path if tab is not None else ""
+                if not path:
+                    no_file_items.append(w)
+                    continue
+                name_key = _natural_sort_key(path)
+                ext = os.path.splitext(path)[1].lower()
+                folder_key = os.path.normcase(os.path.dirname(os.path.abspath(path)))
+                page_count = max(1, tab.total_page_count()) if (tab is not None and tab.scene.bg_item is not None) else 0
+
+                if by in ("mtime", "size"):
+                    try:
+                        st = os.stat(path)
+                        metric = st.st_mtime if by == "mtime" else st.st_size
+                        valid_items.append((metric, name_key, idx, w))
+                    except OSError:
+                        missing_items.append((name_key, idx, w))
+                elif by == "type":
+                    valid_items.append((ext, name_key, idx, w))
+                elif by == "folder":
+                    valid_items.append((folder_key, name_key, idx, w))
+                elif by == "page_count":
+                    valid_items.append((page_count, name_key, idx, w))
+                else:
+                    valid_items.append((name_key, name_key, idx, w))
+
+            # 同値時は常にファイル名自然順の昇順になるよう先に安定ソートしておく
+            valid_items.sort(key=lambda item: (item[1], item[2]))
+            valid_items.sort(key=lambda item: item[0], reverse=bool(descending))
+            missing_items.sort(key=lambda item: (item[0], item[1]))
+            desired = (
+                [item[3] for item in valid_items]
+                + [item[2] for item in missing_items]
+                + no_file_items
+            )
+            labels = {
+                ("name", False): "ファイル名（昇順）",
+                ("name", True): "ファイル名（降順）",
+                ("mtime", True): "更新日時（新しい順）",
+                ("mtime", False): "更新日時（古い順）",
+                ("type", False): "種類・拡張子（昇順）",
+                ("type", True): "種類・拡張子（降順）",
+                ("size", True): "ファイルサイズ（大きい順）",
+                ("size", False): "ファイルサイズ（小さい順）",
+                ("folder", False): "フォルダ順（昇順）",
+                ("folder", True): "フォルダ順（降順）",
+                ("page_count", True): "ページ数（多い順）",
+                ("page_count", False): "ページ数（少ない順）",
+            }
+            label = labels.get((by, bool(descending)), "ファイル名（昇順）")
+
+        changed = desired != widgets
+        if changed:
+            bar = self.doc_tabs.tabBar()
+            for target_idx, widget in enumerate(desired):
+                cur_idx = self.doc_tabs.indexOf(widget)
+                if cur_idx != target_idx and cur_idx >= 0:
+                    bar.moveTab(cur_idx, target_idx)
+
+        if notify:
+            if changed:
+                self.show_toast(f"タブを並べ替えました: {label}", 2000)
             else:
-                key = (1, ([], ""), idx)
-            entries.append((key, w))
-        desired = [w for _, w in sorted(entries, key=lambda e: e[0])]
-        bar = self.doc_tabs.tabBar()
-        for target_idx, widget in enumerate(desired):
-            cur_idx = self.doc_tabs.indexOf(widget)
-            if cur_idx != target_idx and cur_idx >= 0:
-                bar.moveTab(cur_idx, target_idx)
+                self.show_toast(f"すでに {label} で並んでいます", 1600)
+        return changed
+
+    def sort_tabs_by_filename(self):
+        """ファイル付きタブをファイル名の昇順（自然順）に並べ替える"""
+        self.sort_tabs(by="name", descending=False, notify=False)
 
     def queue_external_files(self, file_paths, activate=True):
         """別プロセスから届いたファイルを短時間バッファリングして昇順で一括オープンする"""
