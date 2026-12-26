@@ -647,18 +647,16 @@ def apply_light_theme(app):
     # Qt 6.8以降ではカラースキームも明示的にLightへ固定
     hints = app.styleHints()
     if hasattr(hints, "setColorScheme") and hasattr(Qt, "ColorScheme"):
-        try:
+        with contextlib.suppress(Exception):
             hints.setColorScheme(Qt.ColorScheme.Light)
-        except Exception:
-            pass
 
     palette = QPalette()
-    window_bg = QColor("#F5F6F7")
+    window_bg = QColor("#F3F5F8")
     base_bg = QColor("#FFFFFF")
-    alt_bg = QColor("#F0F2F5")
-    text_fg = QColor("#222222")
-    disabled_fg = QColor("#9AA0A6")
-    disabled_bg = QColor("#EBEEF0")
+    alt_bg = QColor("#EEF2F6")
+    text_fg = QColor("#1B2430")
+    disabled_fg = QColor("#9AA3AE")
+    disabled_bg = QColor("#EBEEF2")
     highlight_bg = QColor("#005FB8")
     highlight_fg = QColor("#FFFFFF")
     button_bg = QColor("#FFFFFF")
@@ -668,7 +666,7 @@ def apply_light_theme(app):
         palette.setColor(group, QPalette.ColorRole.WindowText, text_fg)
         palette.setColor(group, QPalette.ColorRole.Base, base_bg)
         palette.setColor(group, QPalette.ColorRole.AlternateBase, alt_bg)
-        palette.setColor(group, QPalette.ColorRole.ToolTipBase, QColor("#FFFDF5"))
+        palette.setColor(group, QPalette.ColorRole.ToolTipBase, QColor("#FFFFFF"))
         palette.setColor(group, QPalette.ColorRole.ToolTipText, text_fg)
         palette.setColor(group, QPalette.ColorRole.Text, text_fg)
         palette.setColor(group, QPalette.ColorRole.Button, button_bg)
@@ -678,7 +676,7 @@ def apply_light_theme(app):
         palette.setColor(group, QPalette.ColorRole.Highlight, highlight_bg)
         palette.setColor(group, QPalette.ColorRole.HighlightedText, highlight_fg)
         if hasattr(QPalette.ColorRole, "PlaceholderText"):
-            palette.setColor(group, QPalette.ColorRole.PlaceholderText, QColor("#888888"))
+            palette.setColor(group, QPalette.ColorRole.PlaceholderText, QColor("#8592A3"))
 
     palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, window_bg)
     palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, disabled_fg)
@@ -691,17 +689,20 @@ def apply_light_theme(app):
 
     app.setPalette(palette)
 
-    bg_main = "#F5F6F7"
+    bg_main = "#F3F5F8"
     bg_toolbar = "#FFFFFF"
-    bg_view = "#D0D7DE"
-    text_main = "#222222"
-    text_muted = "#777777"
-    border_toolbar = "#D0D4DA"
+    bg_view = "#CBD4DF"
+    text_main = "#1B2430"
+    text_muted = "#5E6B7D"
+    border_toolbar = "#D4DCE5"
     selection_bg = "#005FB8"
+    selection_hover = "#004E98"
+    selection_pressed = "#003F7D"
     selection_text = "#FFFFFF"
-    hover_bg = "#E8EEF5"
+    hover_bg = "#E8F1FA"
+    pressed_bg = "#D6E6F7"
     combo_bg = "#FFFFFF"
-    dialog_bg = "#F5F6F7"
+    dialog_bg = "#F3F5F8"
 
     style = f"""
     QMainWindow {{
@@ -711,63 +712,77 @@ def apply_light_theme(app):
     QMenuBar {{
         background-color: {bg_toolbar};
         border-bottom: 1px solid {border_toolbar};
-        font-size: 10pt;
+        font-size: 9.5pt;
         color: {text_main};
+        padding: 1px 4px;
     }}
     QMenuBar::item {{
         background-color: transparent;
-        padding: 5px 12px;
+        padding: 5px 11px;
+        border-radius: 4px;
+        margin: 1px 1px;
     }}
     QMenuBar::item:selected {{
+        background-color: {hover_bg};
+        color: {selection_bg};
+    }}
+    QMenuBar::item:pressed {{
         background-color: {selection_bg};
         color: {selection_text};
     }}
     QMenu {{
         background-color: {bg_toolbar};
         color: {text_main};
-        border: 1px solid {border_toolbar};
-        font-size: 10pt;
-        padding: 4px 0px;
+        border: 1px solid #C6D1DE;
+        border-radius: 6px;
+        font-size: 9.5pt;
+        padding: 5px 4px;
     }}
     QMenu::item {{
-        padding: 6px 28px 6px 22px;
+        padding: 6px 26px 6px 20px;
+        border-radius: 4px;
+        margin: 1px 2px;
     }}
     QMenu::item:selected {{
         background-color: {selection_bg};
         color: {selection_text};
     }}
     QMenu::item:disabled {{
-        color: #A0A5AC;
+        color: #A0A8B3;
         background-color: transparent;
     }}
     QMenu::separator {{
         height: 1px;
-        background: #E2E5EA;
+        background: #E4E9EF;
         margin: 4px 8px;
     }}
     QToolBar {{
         background-color: {bg_toolbar};
         border-bottom: 1px solid {border_toolbar};
         spacing: 2px;
-        padding: 2px 4px;
+        padding: 3px 5px;
     }}
     QToolBar::separator {{
         width: 1px;
-        background-color: #DCDFE4;
-        margin: 4px 3px;
+        background-color: #DCE3EC;
+        margin: 4px 4px;
     }}
     QToolButton {{
         color: {text_main};
         font-size: 9pt;
         border: 1px solid transparent;
-        border-radius: 4px;
-        padding: 3px 5px;
+        border-radius: 5px;
+        padding: 3px 6px;
         min-height: 20px;
         background-color: transparent;
     }}
     QToolButton:hover {{
         background-color: {hover_bg};
-        border: 1px solid #B9C8DA;
+        border: 1px solid #B5CCE5;
+    }}
+    QToolButton:pressed {{
+        background-color: {pressed_bg};
+        border: 1px solid #96BCE3;
     }}
     QToolButton:checked {{
         background-color: {selection_bg};
@@ -775,22 +790,30 @@ def apply_light_theme(app):
         color: {selection_text};
         font-weight: bold;
     }}
+    QToolButton:checked:hover {{
+        background-color: {selection_hover};
+        border: 1px solid {selection_hover};
+    }}
     QToolButton:disabled {{
-        color: #A6ABB2;
+        color: #A6B0BC;
         background-color: transparent;
         border: 1px solid transparent;
     }}
     QComboBox {{
         border: 1px solid {border_toolbar};
-        border-radius: 4px;
-        padding: 2px 5px;
+        border-radius: 5px;
+        padding: 2px 6px;
         background-color: {combo_bg};
         color: {text_main};
         font-size: 9pt;
         min-height: 20px;
         min-width: 48px;
     }}
-    QComboBox:hover, QComboBox:focus {{
+    QComboBox:hover {{
+        border: 1px solid #8FB5DE;
+        background-color: #FAFCFF;
+    }}
+    QComboBox:focus {{
         border: 1px solid {selection_bg};
     }}
     QComboBox QAbstractItemView {{
@@ -798,11 +821,13 @@ def apply_light_theme(app):
         color: {text_main};
         selection-background-color: {selection_bg};
         selection-color: {selection_text};
-        border: 1px solid {border_toolbar};
+        border: 1px solid #C6D1DE;
+        border-radius: 4px;
+        padding: 2px;
         outline: none;
     }}
     QToolBar QLabel {{
-        color: {text_main};
+        color: #344356;
         font-weight: bold;
         padding-left: 3px;
         padding-right: 2px;
@@ -832,17 +857,38 @@ def apply_light_theme(app):
     }}
     QDialog QLabel, QMessageBox QLabel, QInputDialog QLabel {{
         color: {text_main};
-        font-size: 10pt;
+        font-size: 9.5pt;
         font-weight: normal;
+    }}
+    QGroupBox {{
+        background-color: {combo_bg};
+        border: 1px solid {border_toolbar};
+        border-radius: 6px;
+        margin-top: 10px;
+        padding: 12px 10px 10px 10px;
+        font-size: 9.5pt;
+        font-weight: bold;
+        color: #163B65;
+    }}
+    QGroupBox::title {{
+        subcontrol-origin: margin;
+        subcontrol-position: top left;
+        left: 10px;
+        padding: 0 5px;
+        background-color: {dialog_bg};
+        border-radius: 3px;
     }}
     QLineEdit, QSpinBox, QTextEdit, QTextBrowser {{
         background-color: {combo_bg};
         color: {text_main};
         border: 1px solid {border_toolbar};
-        border-radius: 4px;
-        padding: 4px 6px;
+        border-radius: 5px;
+        padding: 4px 7px;
         selection-background-color: {selection_bg};
         selection-color: {selection_text};
+    }}
+    QLineEdit:hover, QSpinBox:hover, QTextEdit:hover {{
+        border: 1px solid #9EBAD9;
     }}
     QLineEdit:focus, QSpinBox:focus, QTextEdit:focus {{
         border: 1px solid {selection_bg};
@@ -850,26 +896,46 @@ def apply_light_theme(app):
     QPushButton {{
         background-color: {combo_bg};
         color: {text_main};
-        border: 1px solid {border_toolbar};
-        border-radius: 4px;
-        padding: 6px 18px;
-        min-width: 64px;
-        font-size: 10pt;
+        border: 1px solid #C8D2DE;
+        border-radius: 5px;
+        padding: 6px 16px;
+        min-width: 68px;
+        font-size: 9.5pt;
     }}
     QPushButton:hover {{
+        background-color: {hover_bg};
+        color: {selection_bg};
+        border: 1px solid #8FB5DE;
+    }}
+    QPushButton:pressed {{
+        background-color: {pressed_bg};
+        border: 1px solid {selection_bg};
+    }}
+    QPushButton:default {{
         background-color: {selection_bg};
         color: {selection_text};
         border: 1px solid {selection_bg};
+        font-weight: bold;
     }}
-    QPushButton:pressed {{
-        background-color: #004B94;
-        color: {selection_text};
+    QPushButton:default:hover {{
+        background-color: {selection_hover};
+        border: 1px solid {selection_hover};
+    }}
+    QPushButton:default:pressed {{
+        background-color: {selection_pressed};
+        border: 1px solid {selection_pressed};
+    }}
+    QPushButton:disabled {{
+        background-color: #EBEEF2;
+        color: #9AA3AE;
+        border: 1px solid #DCE1E8;
     }}
     QToolTip {{
-        background-color: #FFFDF5;
+        background-color: #FFFFFF;
         color: {text_main};
-        border: 1px solid #C5C9CE;
-        padding: 4px 7px;
+        border: 1px solid #BFCBD9;
+        border-radius: 5px;
+        padding: 5px 8px;
         font-size: 9pt;
     }}
     QTabWidget::pane {{
@@ -878,62 +944,78 @@ def apply_light_theme(app):
         border-radius: 4px;
         top: -1px;
     }}
+    QTabBar {{
+        background-color: #EDF1F6;
+    }}
     QTabBar::tab {{
-        background-color: #EAEEF3;
-        color: #444444;
+        background-color: #E5EBF2;
+        color: #485668;
         border: 1px solid {border_toolbar};
         border-bottom: none;
-        border-top-left-radius: 5px;
-        border-top-right-radius: 5px;
-        padding: 7px 14px;
+        border-top-left-radius: 6px;
+        border-top-right-radius: 6px;
+        padding: 6px 13px;
         margin-right: 2px;
+        margin-top: 2px;
         font-size: 9pt;
     }}
     QTabBar::tab:hover {{
-        background-color: {hover_bg};
+        background-color: #EEF4FB;
         color: {text_main};
     }}
     QTabBar::tab:selected {{
         background-color: {combo_bg};
         color: {selection_bg};
         font-weight: bold;
-        border-bottom: 2px solid {combo_bg};
+        border-top: 2px solid {selection_bg};
+        border-bottom: 1px solid {combo_bg};
+        margin-top: 0px;
+        padding-top: 7px;
     }}
-    QCheckBox {{
+    QCheckBox, QRadioButton {{
         color: {text_main};
-        font-size: 9pt;
+        font-size: 9.5pt;
         spacing: 6px;
     }}
+    QCheckBox:disabled, QRadioButton:disabled {{
+        color: #9AA3AE;
+    }}
     QScrollBar:vertical {{
-        background: #EEF0F3;
-        width: 12px;
+        background: #EEF1F5;
+        width: 11px;
         margin: 0px;
     }}
     QScrollBar::handle:vertical {{
-        background: #BDC3CB;
+        background: #BEC7D2;
         min-height: 28px;
         border-radius: 4px;
         margin: 2px;
     }}
     QScrollBar::handle:vertical:hover {{
-        background: #98A1AD;
+        background: #92A0B2;
+    }}
+    QScrollBar::handle:vertical:pressed {{
+        background: #6F8299;
     }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
         height: 0px;
     }}
     QScrollBar:horizontal {{
-        background: #EEF0F3;
-        height: 12px;
+        background: #EEF1F5;
+        height: 11px;
         margin: 0px;
     }}
     QScrollBar::handle:horizontal {{
-        background: #BDC3CB;
+        background: #BEC7D2;
         min-width: 28px;
         border-radius: 4px;
         margin: 2px;
     }}
     QScrollBar::handle:horizontal:hover {{
-        background: #98A1AD;
+        background: #92A0B2;
+    }}
+    QScrollBar::handle:horizontal:pressed {{
+        background: #6F8299;
     }}
     QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
         width: 0px;
@@ -1195,7 +1277,18 @@ class ArrowItem(CustomLineItem):
     """矢印（片矢印・両矢印）を描画するカスタムアイテム"""
     def __init__(self, line, pen, double_ended=False):
         self._double_ended = bool(double_ended)
+        self._cached_head_polys = None
+        self._cached_head_pen = None
         super().__init__(line, pen)
+
+    def setLine(self, *args):
+        self._cached_head_polys = None
+        super().setLine(*args)
+
+    def setPen(self, pen):
+        self._cached_head_polys = None
+        self._cached_head_pen = None
+        super().setPen(pen)
 
     def is_double_ended(self):
         return self._double_ended
@@ -1204,6 +1297,7 @@ class ArrowItem(CustomLineItem):
         self.prepareGeometryChange()
         self._double_ended = bool(value)
         self._cached_shape = None
+        self._cached_head_polys = None
         self.update()
 
     def _arrow_size(self):
@@ -1219,6 +1313,20 @@ class ArrowItem(CustomLineItem):
         p2 = tip - QPointF(math.sin(angle + math.pi - math.pi / 3.0) * arrow_size,
                            math.cos(angle + math.pi - math.pi / 3.0) * arrow_size)
         return p1, p2
+
+    def _head_polygons(self):
+        if self._cached_head_polys is None:
+            line = self.line()
+            if line.length() == 0:
+                self._cached_head_polys = ()
+            else:
+                p1, p2 = self._arrow_head_points(line.p2(), line.p1())
+                polys = [QPolygonF([p1, line.p2(), p2])]
+                if self._double_ended:
+                    q1, q2 = self._arrow_head_points(line.p1(), line.p2())
+                    polys.append(QPolygonF([q1, line.p1(), q2]))
+                self._cached_head_polys = tuple(polys)
+        return self._cached_head_polys
 
     def boundingRect(self):
         extra = self._arrow_size() + self.pen().widthF() + 4.0
@@ -1247,21 +1355,17 @@ class ArrowItem(CustomLineItem):
 
     def paint(self, painter, option, widget=None):
         super().paint(painter, option, widget)
-        line = self.line()
-        if line.length() == 0:
+        polys = self._head_polygons()
+        if not polys:
             return
-
-        head_pen = QPen(self.pen())
-        head_pen.setStyle(Qt.PenStyle.SolidLine)
-        painter.setPen(head_pen)
+        if self._cached_head_pen is None:
+            hp = QPen(self.pen())
+            hp.setStyle(Qt.PenStyle.SolidLine)
+            self._cached_head_pen = hp
+        painter.setPen(self._cached_head_pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        p1, p2 = self._arrow_head_points(line.p2(), line.p1())
-        painter.drawPolyline(QPolygonF([p1, line.p2(), p2]))
-
-        if self._double_ended:
-            q1, q2 = self._arrow_head_points(line.p1(), line.p2())
-            painter.drawPolyline(QPolygonF([q1, line.p1(), q2]))
+        for poly in polys:
+            painter.drawPolyline(poly)
 
 
 class CustomPathItem(QGraphicsPathItem):
@@ -1566,12 +1670,19 @@ class CustomPixmapItem(QGraphicsItem):
 
 class NumberStampItem(QGraphicsItem):
     """手順書や資料レビューに便利な連番丸数字スタンプアイテム"""
+    _SELECT_PEN = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
+
     def __init__(self, number, radius=20.0, bg_color=None, text_color=None, parent=None):
         super().__init__(parent)
         self.number = int(number)
         self._radius = max(8.0, float(radius))
         self._bg_color = QColor(bg_color) if bg_color is not None else QColor("#E53935")
         self._text_color = QColor(text_color) if text_color is not None else QColor("#FFFFFF")
+        self._cached_shape = None
+        self._cached_font = None
+        self._cached_border_pen = QPen(QColor("#FFFFFF"), max(1.5, self._radius * 0.12))
+        self._cached_bg_brush = QBrush(self._bg_color)
+        self._cached_text_pen = QPen(self._text_color)
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -1583,6 +1694,9 @@ class NumberStampItem(QGraphicsItem):
     def setRadius(self, radius):
         self.prepareGeometryChange()
         self._radius = max(8.0, float(radius))
+        self._cached_shape = None
+        self._cached_font = None
+        self._cached_border_pen = QPen(QColor("#FFFFFF"), max(1.5, self._radius * 0.12))
         self.update()
 
     def bg_color(self):
@@ -1590,6 +1704,7 @@ class NumberStampItem(QGraphicsItem):
 
     def setBgColor(self, color):
         self._bg_color = QColor(color)
+        self._cached_bg_brush = QBrush(self._bg_color)
         self.update()
 
     def text_color(self):
@@ -1597,10 +1712,12 @@ class NumberStampItem(QGraphicsItem):
 
     def setTextColor(self, color):
         self._text_color = QColor(color)
+        self._cached_text_pen = QPen(self._text_color)
         self.update()
 
     def setNumber(self, number):
         self.number = int(number)
+        self._cached_font = None
         self.update()
 
     def boundingRect(self):
@@ -1609,34 +1726,39 @@ class NumberStampItem(QGraphicsItem):
         return QRectF(-r, -r, r * 2.0, r * 2.0)
 
     def shape(self):
-        path = QPainterPath()
-        r = self._radius + 4.0
-        path.addEllipse(QRectF(-r, -r, r * 2.0, r * 2.0))
-        return path
+        if self._cached_shape is None:
+            path = QPainterPath()
+            r = self._radius + 4.0
+            path.addEllipse(QRectF(-r, -r, r * 2.0, r * 2.0))
+            self._cached_shape = path
+        return self._cached_shape
 
     def paint(self, painter, option, widget=None):
+        painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         circle_rect = QRectF(-self._radius, -self._radius, self._radius * 2.0, self._radius * 2.0)
 
-        border_pen = QPen(QColor("#FFFFFF"), max(1.5, self._radius * 0.12))
-        painter.setPen(border_pen)
-        painter.setBrush(QBrush(self._bg_color))
+        painter.setPen(self._cached_border_pen)
+        painter.setBrush(self._cached_bg_brush)
         painter.drawEllipse(circle_rect)
 
         label = str(self.number)
-        font = QFont(DEFAULT_FONT_FAMILY)
-        font.setBold(True)
-        scale_factor = 0.95 if len(label) <= 1 else (0.78 if len(label) == 2 else 0.62)
-        font.setPixelSize(max(8, int(self._radius * scale_factor * 1.15)))
-        painter.setFont(font)
-        painter.setPen(QPen(self._text_color))
+        if self._cached_font is None:
+            font = QFont(DEFAULT_FONT_FAMILY)
+            font.setBold(True)
+            scale_factor = 0.95 if len(label) <= 1 else (0.78 if len(label) == 2 else 0.62)
+            font.setPixelSize(max(8, int(self._radius * scale_factor * 1.15)))
+            self._cached_font = font
+        painter.setFont(self._cached_font)
+        painter.setPen(self._cached_text_pen)
         painter.drawText(circle_rect, Qt.AlignmentFlag.AlignCenter, label)
 
         if self.isSelected():
-            sel_pen = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
-            painter.setPen(sel_pen)
+            painter.setPen(self._SELECT_PEN)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(circle_rect)
+        painter.restore()
 
     def mouseDoubleClickEvent(self, event):
         scene = self.scene()
@@ -1649,6 +1771,8 @@ class NumberStampItem(QGraphicsItem):
 
 class CalloutItem(QGraphicsItem):
     """矢印しっぽ付きの吹き出し（コールアウト）注釈アイテム"""
+    _SELECT_PEN = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
+
     def __init__(self, box_rect, tip_point, text, font, text_color, pen, brush, parent=None, manual_box_size=False):
         super().__init__(parent)
         self._box_rect = QRectF(box_rect).normalized()
@@ -1656,6 +1780,7 @@ class CalloutItem(QGraphicsItem):
         self._text = str(text)
         self._font = QFont(font)
         self._text_color = QColor(text_color)
+        self._text_pen = QPen(self._text_color)
         self._pen = QPen(pen)
         self._brush = QBrush(brush)
         self._manual_box_size = bool(manual_box_size)
@@ -1718,6 +1843,7 @@ class CalloutItem(QGraphicsItem):
 
     def setDefaultTextColor(self, color):
         self._text_color = QColor(color)
+        self._text_pen = QPen(self._text_color)
         self.update()
 
     def pen(self):
@@ -1804,7 +1930,7 @@ class CalloutItem(QGraphicsItem):
         if self._text:
             text_rect = self._box_rect.adjusted(10.0, 6.0, -10.0, -6.0)
             painter.setFont(self._font)
-            painter.setPen(QPen(self._text_color))
+            painter.setPen(self._text_pen)
             painter.drawText(
                 text_rect,
                 int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
@@ -1812,8 +1938,7 @@ class CalloutItem(QGraphicsItem):
             )
 
         if self.isSelected():
-            sel_pen = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
-            painter.setPen(sel_pen)
+            painter.setPen(self._SELECT_PEN)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(self._box_rect)
         painter.restore()
@@ -1959,6 +2084,8 @@ class SpotlightItem(QGraphicsItem):
 
 class CurvedArrowItem(QGraphicsItem):
     """障害物を避けて視線を誘導できるカーブ矢印・折れ線(L字/クランク)矢印アイテム"""
+    _SELECT_PEN = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
+
     def __init__(self, p1, p2, ctrl=None, pen=None, elbow=False, double_ended=False, parent=None):
         super().__init__(parent)
         self._p1 = QPointF(p1)
@@ -1971,6 +2098,8 @@ class CurvedArrowItem(QGraphicsItem):
         self._ctrl = QPointF(ctrl) if ctrl is not None else self.default_ctrl(self._p1, self._p2, self._elbow)
         self._cached_path = None
         self._cached_shape = None
+        self._cached_head_polys = None
+        self._cached_head_pen = None
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -2000,6 +2129,8 @@ class CurvedArrowItem(QGraphicsItem):
     def _invalidate(self):
         self._cached_path = None
         self._cached_shape = None
+        self._cached_head_polys = None
+        self._cached_head_pen = None
 
     def p1(self):
         return QPointF(self._p1)
@@ -2189,6 +2320,20 @@ class CurvedArrowItem(QGraphicsItem):
             self._cached_shape = stroker.createStroke(full)
         return self._cached_shape
 
+    def _head_polygons(self):
+        if self._cached_head_polys is None:
+            if math.hypot(self._p2.x() - self._p1.x(), self._p2.y() - self._p1.y()) <= 1.0:
+                self._cached_head_polys = ()
+            else:
+                start_from, end_from = self._tip_tangents()
+                a1, a2 = self._arrow_head_points(self._p2, end_from)
+                polys = [QPolygonF([a1, self._p2, a2])]
+                if self._double_ended:
+                    b1, b2 = self._arrow_head_points(self._p1, start_from)
+                    polys.append(QPolygonF([b1, self._p1, b2]))
+                self._cached_head_polys = tuple(polys)
+        return self._cached_head_polys
+
     def paint(self, painter, option, widget=None):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -2197,26 +2342,27 @@ class CurvedArrowItem(QGraphicsItem):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
 
-        if math.hypot(self._p2.x() - self._p1.x(), self._p2.y() - self._p1.y()) > 1.0:
-            head_pen = QPen(self._pen)
-            head_pen.setStyle(Qt.PenStyle.SolidLine)
-            painter.setPen(head_pen)
-            start_from, end_from = self._tip_tangents()
-            a1, a2 = self._arrow_head_points(self._p2, end_from)
-            painter.drawPolyline(QPolygonF([a1, self._p2, a2]))
-            if self._double_ended:
-                b1, b2 = self._arrow_head_points(self._p1, start_from)
-                painter.drawPolyline(QPolygonF([b1, self._p1, b2]))
+        polys = self._head_polygons()
+        if polys:
+            if self._cached_head_pen is None:
+                hp = QPen(self._pen)
+                hp.setStyle(Qt.PenStyle.SolidLine)
+                self._cached_head_pen = hp
+            painter.setPen(self._cached_head_pen)
+            for poly in polys:
+                painter.drawPolyline(poly)
 
         if self.isSelected():
-            sel_pen = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
-            painter.setPen(sel_pen)
+            painter.setPen(self._SELECT_PEN)
             painter.drawPath(path)
         painter.restore()
 
 
 class LabelStampItem(QGraphicsItem):
     """ワンクリックで『重要』『確認』『OK』『NG』などを素早く押せる定型ラベルスタンプアイテム"""
+    _SHADOW_BRUSH = QBrush(QColor(15, 23, 42, 55))
+    _SELECT_PEN = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
+
     def __init__(self, label="重要", bg_color="#D32F2F", text_color="#FFFFFF", scale_factor=1.0, parent=None):
         super().__init__(parent)
         self._label = str(label) if str(label).strip() else "重要"
@@ -2224,6 +2370,11 @@ class LabelStampItem(QGraphicsItem):
         self._text_color = QColor(text_color)
         self._scale_factor = max(0.45, min(4.5, float(scale_factor)))
         self._cached_rect = None
+        self._cached_font = None
+        self._cached_shape = None
+        self._cached_border_pen = QPen(QColor("#FFFFFF"), max(2.0, 2.4 * self._scale_factor))
+        self._cached_bg_brush = QBrush(self._bg_color)
+        self._cached_text_pen = QPen(self._text_color)
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -2238,6 +2389,7 @@ class LabelStampItem(QGraphicsItem):
             self.prepareGeometryChange()
             self._label = cleaned
             self._cached_rect = None
+            self._cached_shape = None
             self.update()
 
     def bg_color(self):
@@ -2245,6 +2397,7 @@ class LabelStampItem(QGraphicsItem):
 
     def setBgColor(self, color):
         self._bg_color = QColor(color)
+        self._cached_bg_brush = QBrush(self._bg_color)
         self.update()
 
     def text_color(self):
@@ -2252,6 +2405,7 @@ class LabelStampItem(QGraphicsItem):
 
     def setTextColor(self, color):
         self._text_color = QColor(color)
+        self._cached_text_pen = QPen(self._text_color)
         self.update()
 
     def scale_factor(self):
@@ -2261,13 +2415,18 @@ class LabelStampItem(QGraphicsItem):
         self.prepareGeometryChange()
         self._scale_factor = max(0.45, min(4.5, float(factor)))
         self._cached_rect = None
+        self._cached_font = None
+        self._cached_shape = None
+        self._cached_border_pen = QPen(QColor("#FFFFFF"), max(2.0, 2.4 * self._scale_factor))
         self.update()
 
     def _font(self):
-        font = QFont(DEFAULT_FONT_FAMILY)
-        font.setBold(True)
-        font.setPixelSize(max(10, int(round(20.0 * self._scale_factor))))
-        return font
+        if self._cached_font is None:
+            font = QFont(DEFAULT_FONT_FAMILY)
+            font.setBold(True)
+            font.setPixelSize(max(10, round(20.0 * self._scale_factor)))
+            self._cached_font = font
+        return self._cached_font
 
     def box_rect(self):
         if self._cached_rect is None:
@@ -2286,11 +2445,13 @@ class LabelStampItem(QGraphicsItem):
         return self.box_rect().adjusted(-pad, -pad, pad, pad)
 
     def shape(self):
-        path = QPainterPath()
-        r = self.box_rect().adjusted(-3.0, -3.0, 3.0, 3.0)
-        rad = min(10.0 * self._scale_factor, r.height() * 0.38)
-        path.addRoundedRect(r, rad, rad)
-        return path
+        if self._cached_shape is None:
+            path = QPainterPath()
+            r = self.box_rect().adjusted(-3.0, -3.0, 3.0, 3.0)
+            rad = min(10.0 * self._scale_factor, r.height() * 0.38)
+            path.addRoundedRect(r, rad, rad)
+            self._cached_shape = path
+        return self._cached_shape
 
     def paint(self, painter, option, widget=None):
         painter.save()
@@ -2302,21 +2463,19 @@ class LabelStampItem(QGraphicsItem):
         # どんな背景上でも視認性が高い軽いドロップシャドウ＋白縁取りバッジ
         shadow_rect = r.translated(1.5, 2.5)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(QColor(15, 23, 42, 55)))
+        painter.setBrush(self._SHADOW_BRUSH)
         painter.drawRoundedRect(shadow_rect, rad, rad)
 
-        border_w = max(2.0, 2.4 * self._scale_factor)
-        painter.setPen(QPen(QColor("#FFFFFF"), border_w))
-        painter.setBrush(QBrush(self._bg_color))
+        painter.setPen(self._cached_border_pen)
+        painter.setBrush(self._cached_bg_brush)
         painter.drawRoundedRect(r, rad, rad)
 
         painter.setFont(self._font())
-        painter.setPen(QPen(self._text_color))
+        painter.setPen(self._cached_text_pen)
         painter.drawText(r, int(Qt.AlignmentFlag.AlignCenter), self._label)
 
         if self.isSelected():
-            sel_pen = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
-            painter.setPen(sel_pen)
+            painter.setPen(self._SELECT_PEN)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(r)
         painter.restore()
@@ -3248,10 +3407,19 @@ class AnnotationScene(QGraphicsScene):
             return self.continuous_page_bg_items[idx]
         return self.bg_item
 
-    _CONT_BG_COLOR = QColor("#D0D7DE")
+    _CONT_BG_COLOR = QColor("#CBD4DF")
     _CONT_SHADOW_COLOR = QColor(15, 23, 42, 42)
     _CONT_BORDER_PEN = QPen(QColor("#B8C2CC"), 1.0)
     _CONT_WHITE = QColor("#FFFFFF")
+    _HANDLE_ORANGE_BRUSH = QBrush(QColor(255, 140, 0))
+    _HANDLE_CYAN_BRUSH = QBrush(QColor("#00ACC1"))
+    _HANDLE_GREEN_BRUSH = QBrush(QColor("#2E7D32"))
+    _HANDLE_BLUE_BRUSH = QBrush(QColor(0, 120, 255))
+    _CROP_DIM_BRUSH = QBrush(QColor(0, 0, 0, 120))
+    _CROP_BADGE_BRUSH = QBrush(QColor(0, 95, 184, 220))
+    _ERASER_FILL_BRUSH = QBrush(QColor(229, 57, 53, 35))
+    _ROTATE_BADGE_BRUSH = QBrush(QColor(46, 125, 50, 230))
+    _EYE_BG_BRUSH = QBrush(QColor(255, 255, 255, 240))
 
     def drawBackground(self, painter, rect):
         """連続スクロール表示時は可視ページ範囲のみPDFビューアー風の影付き白紙を描画する"""
@@ -3827,7 +3995,7 @@ class AnnotationScene(QGraphicsScene):
                 dim.addRect(sr)
                 dim.addRect(cr)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(0, 0, 0, 120))
+                painter.setBrush(self._CROP_DIM_BRUSH)
                 painter.drawPath(dim)
 
                 painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -3838,13 +4006,13 @@ class AnnotationScene(QGraphicsScene):
 
                 hs = 10.0 / scale
                 half = hs * 0.5
-                painter.setBrush(QColor(0, 120, 255))
+                painter.setBrush(self._HANDLE_BLUE_BRUSH)
                 painter.setPen(QPen(Qt.GlobalColor.white, 1.5 / scale))
                 for pt in (cr.topLeft(), cr.topRight(), cr.bottomLeft(), cr.bottomRight()):
                     painter.drawRect(QRectF(pt.x() - half, pt.y() - half, hs, hs))
 
                 # 選択サイズバッジ
-                size_text = f"{int(round(cr.width()))} × {int(round(cr.height()))} px"
+                size_text = f"{round(cr.width())} × {round(cr.height())} px"
                 font, fm = self._get_badge_font(max(6.0, 10.0 / scale))
                 painter.setFont(font)
                 tw = fm.horizontalAdvance(size_text) + 12.0 / scale
@@ -3855,7 +4023,7 @@ class AnnotationScene(QGraphicsScene):
                     by = cr.top() + 4.0 / scale
                 badge = QRectF(bx, by, tw, th)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(0, 95, 184, 220))
+                painter.setBrush(self._CROP_BADGE_BRUSH)
                 painter.drawRoundedRect(badge, 3.0 / scale, 3.0 / scale)
                 painter.setPen(QPen(Qt.GlobalColor.white))
                 painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, size_text)
@@ -3871,7 +4039,7 @@ class AnnotationScene(QGraphicsScene):
             box_h = 28.0 / scale
             box = QRectF(p.x() + off, p.y() - box_h - 6.0 / scale, box_w, box_h)
             painter.save()
-            painter.setBrush(QColor(255, 255, 255, 240))
+            painter.setBrush(self._EYE_BG_BRUSH)
             painter.setPen(QPen(QColor("#555555"), 1.0 / scale))
             painter.drawRoundedRect(box, 4.0 / scale, 4.0 / scale)
             sw = 18.0 / scale
@@ -3892,7 +4060,7 @@ class AnnotationScene(QGraphicsScene):
             p = self._eraser_hover_pos
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setBrush(QBrush(QColor(229, 57, 53, 35)))
+            painter.setBrush(self._ERASER_FILL_BRUSH)
             painter.setPen(QPen(QColor("#FFFFFF"), 2.5 / scale))
             painter.drawEllipse(p, rad, rad)
             painter.setPen(QPen(QColor("#E53935"), 1.5 / scale, Qt.PenStyle.DashLine))
@@ -3911,9 +4079,11 @@ class AnnotationScene(QGraphicsScene):
         scale = self.get_view_scale()
         handle_size = 10.0 / scale
         half = handle_size * 0.5
+        white_pen = QPen(Qt.GlobalColor.white, 1.5 / scale)
+        rot_line_pen = QPen(QColor("#2E7D32"), 1.5 / scale)
 
         painter.save()
-        painter.setPen(QPen(Qt.GlobalColor.white, 1.5 / scale))
+        painter.setPen(white_pen)
 
         for item in selected:
             if item is self.bg_item or item is self.pending_text_item or isinstance(item, MarginHandleItem):
@@ -3923,40 +4093,40 @@ class AnnotationScene(QGraphicsScene):
                 rot_points = self._get_rotation_handle_points(item)
                 p_anchor = item.mapToScene(rot_points[0])
                 p_rot = item.mapToScene(rot_points[1])
-                painter.setPen(QPen(QColor("#2E7D32"), 1.5 / scale))
+                painter.setPen(rot_line_pen)
                 painter.drawLine(p_anchor, p_rot)
-            painter.setPen(QPen(Qt.GlobalColor.white, 1.5 / scale))
+            painter.setPen(white_pen)
             for mode, local_pt, _ in self._get_item_handles(item, rot_points=rot_points):
                 pt = item.mapToScene(local_pt)
                 if mode in ("callout_tip", "curve_ctrl"):
-                    painter.setBrush(QColor(255, 140, 0))
+                    painter.setBrush(self._HANDLE_ORANGE_BRUSH)
                     painter.drawEllipse(QRectF(pt.x() - half * 1.15, pt.y() - half * 1.15, handle_size * 1.15, handle_size * 1.15))
                 elif mode == "magnifier_src":
-                    painter.setBrush(QColor("#00ACC1"))
+                    painter.setBrush(self._HANDLE_CYAN_BRUSH)
                     painter.drawEllipse(QRectF(pt.x() - half * 1.2, pt.y() - half * 1.2, handle_size * 1.2, handle_size * 1.2))
                 elif mode == "rotate":
                     r_size = handle_size * 1.2
                     r_half = r_size * 0.5
-                    painter.setBrush(QColor("#2E7D32"))
+                    painter.setBrush(self._HANDLE_GREEN_BRUSH)
                     painter.drawEllipse(QRectF(pt.x() - r_half, pt.y() - r_half, r_size, r_size))
                     if self.resizing_item is item and self.resize_mode == "rotate":
                         ang = item.rotation() % 360.0
                         if ang > 180.0:
                             ang -= 360.0
-                        angle_text = f"{int(round(ang))}°"
+                        angle_text = f"{round(ang)}°"
                         font, fm = self._get_badge_font(max(6.0, 9.0 / scale))
                         painter.setFont(font)
                         tw = fm.horizontalAdvance(angle_text) + 10.0 / scale
                         th = fm.height() + 4.0 / scale
                         badge = QRectF(pt.x() + 10.0 / scale, pt.y() - th * 0.5, tw, th)
                         painter.setPen(Qt.PenStyle.NoPen)
-                        painter.setBrush(QColor(46, 125, 50, 230))
+                        painter.setBrush(self._ROTATE_BADGE_BRUSH)
                         painter.drawRoundedRect(badge, 3.0 / scale, 3.0 / scale)
                         painter.setPen(QPen(Qt.GlobalColor.white))
                         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, angle_text)
-                        painter.setPen(QPen(Qt.GlobalColor.white, 1.5 / scale))
+                        painter.setPen(white_pen)
                 else:
-                    painter.setBrush(QColor(0, 120, 255))
+                    painter.setBrush(self._HANDLE_BLUE_BRUSH)
                     painter.drawRect(QRectF(pt.x() - half, pt.y() - half, handle_size, handle_size))
         painter.restore()
 
@@ -4526,7 +4696,7 @@ class AnnotationScene(QGraphicsScene):
                 self.invalidate(dirty, QGraphicsScene.SceneLayer.ForegroundLayer)
                 event.accept()
                 return
-            elif self.crop_rect is not None and self.views():
+            if self.crop_rect is not None and self.views():
                 pos = event.scenePos()
                 handle_area = 16.0 / self.get_view_scale()
                 cr = self.crop_rect
@@ -4545,12 +4715,16 @@ class AnnotationScene(QGraphicsScene):
         if self.current_tool == "select":
             if event.buttons() == Qt.MouseButton.NoButton:
                 pos = event.scenePos()
-                handle_area = 16.0 / self.get_view_scale()
+                view_scale = self.get_view_scale()
+                handle_area = 16.0 / view_scale
+                coarse_pad = max(handle_area, 40.0 / view_scale)
                 on_handle = False
                 cursor_shape = Qt.CursorShape.ArrowCursor
 
                 for item in self.selectedItems():
-                    if item == self.bg_item or isinstance(item, MarginHandleItem):
+                    if item is self.bg_item or isinstance(item, MarginHandleItem):
+                        continue
+                    if not item.sceneBoundingRect().adjusted(-coarse_pad, -coarse_pad, coarse_pad, coarse_pad).contains(pos):
                         continue
                     for _, local_pt, cursor in self._get_item_handles(item):
                         pt = item.mapToScene(local_pt)
@@ -5001,22 +5175,39 @@ class AnnotationScene(QGraphicsScene):
             self.save_state()
 
     def delete_selected_items(self):
-        """選択されているアイテムを削除する"""
-        deleted = False
-        for item in list(self.selectedItems()):
-            if item != self.bg_item and not isinstance(item, MarginHandleItem):
-                self.removeItem(item)
-                deleted = True
-        if deleted:
-            self.has_unsaved_changes = True
-            self.save_state()
-            self.invalidate_handles()
+        """選択されているアイテムを一括削除する（シグナル連発を抑止して高速化）"""
+        targets = [
+            item for item in self.selectedItems()
+            if item is not self.bg_item and item.zValue() >= 0 and not isinstance(item, MarginHandleItem)
+        ]
+        if not targets:
+            return
+        prev_blocked = self.signalsBlocked()
+        self.blockSignals(True)
+        try:
+            for item in targets:
+                if item.scene() is self:
+                    self.removeItem(item)
+        finally:
+            self.blockSignals(prev_blocked)
+        self.has_unsaved_changes = True
+        self.save_state()
+        self.invalidate_handles()
 
     def select_all_items(self):
-        """背景以外の全注釈を選択する"""
-        for item in self.annotation_items():
-            item.setSelected(True)
+        """背景以外の全注釈を一括選択する（シグナル連発を抑止して高速化）"""
+        items = self.annotation_items()
+        if not items:
+            return
+        prev_blocked = self.signalsBlocked()
+        self.blockSignals(True)
+        try:
+            for item in items:
+                item.setSelected(True)
+        finally:
+            self.blockSignals(prev_blocked)
         self.invalidate_handles()
+        self.selectionChanged.emit()
 
     def keyPressEvent(self, event):
         key = event.key()
@@ -5033,13 +5224,18 @@ class AnnotationScene(QGraphicsScene):
             event.accept()
             return
 
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if self.current_tool == "crop" and self.crop_rect is not None and self.crop_rect.width() >= 10 and self.crop_rect.height() >= 10:
-                main_win = self.parent()
-                if hasattr(main_win, "confirm_crop"):
-                    main_win.confirm_crop()
-                event.accept()
-                return
+        if (
+            key in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and self.current_tool == "crop"
+            and self.crop_rect is not None
+            and self.crop_rect.width() >= 10
+            and self.crop_rect.height() >= 10
+        ):
+            main_win = self.parent()
+            if hasattr(main_win, "confirm_crop"):
+                main_win.confirm_crop()
+            event.accept()
+            return
 
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.delete_selected_items()
@@ -5050,7 +5246,7 @@ class AnnotationScene(QGraphicsScene):
         if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
             selected = [
                 it for it in self.selectedItems()
-                if it != self.bg_item and not isinstance(it, MarginHandleItem)
+                if it is not self.bg_item and not isinstance(it, MarginHandleItem)
             ]
             if selected:
                 step = 10.0 if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 1.0
@@ -5067,10 +5263,13 @@ class AnnotationScene(QGraphicsScene):
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
-        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
-            if not event.isAutoRepeat() and self._arrow_key_moved:
-                self._arrow_key_moved = False
-                self.save_state()
+        if (
+            event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down)
+            and not event.isAutoRepeat()
+            and self._arrow_key_moved
+        ):
+            self._arrow_key_moved = False
+            self.save_state()
         super().keyReleaseEvent(event)
 
     def contextMenuEvent(self, event):
@@ -5545,10 +5744,15 @@ class AnnotationScene(QGraphicsScene):
         if not self.copy_selected_items(fallback_item=fallback_item):
             return False
         deleted = False
-        for item in targets:
-            if item.scene() is self and item != self.bg_item and not isinstance(item, MarginHandleItem):
-                self.removeItem(item)
-                deleted = True
+        prev_blocked = self.signalsBlocked()
+        self.blockSignals(True)
+        try:
+            for item in targets:
+                if item.scene() is self and item is not self.bg_item and item.zValue() >= 0 and not isinstance(item, MarginHandleItem):
+                    self.removeItem(item)
+                    deleted = True
+        finally:
+            self.blockSignals(prev_blocked)
         if deleted:
             self.has_unsaved_changes = True
             self.save_state()
@@ -5607,19 +5811,27 @@ class AnnotationScene(QGraphicsScene):
                     offset = QPointF(shift, shift)
 
         pasted = []
-        for data in items:
-            new_item = self._create_item_from_dict(data)
-            if new_item is not None:
-                new_item.moveBy(offset.x(), offset.y())
-                new_item.setZValue(self.get_next_z_value())
-                self.addItem(new_item)
-                new_item.setSelected(True)
-                pasted.append(new_item)
+        base_z = self.get_next_z_value()
+        prev_blocked = self.signalsBlocked()
+        self.blockSignals(True)
+        try:
+            self.clearSelection()
+            for idx_p, data in enumerate(items):
+                new_item = self._create_item_from_dict(data)
+                if new_item is not None:
+                    new_item.moveBy(offset.x(), offset.y())
+                    new_item.setZValue(base_z + float(idx_p))
+                    self.addItem(new_item)
+                    new_item.setSelected(True)
+                    pasted.append(new_item)
+        finally:
+            self.blockSignals(prev_blocked)
 
         if pasted:
             self.has_unsaved_changes = True
             self.save_state()
             self.invalidate_handles()
+            self.selectionChanged.emit()
             return True
         return False
 
@@ -6503,10 +6715,10 @@ class ColorSwatchButton(QToolButton):
             "左クリック: 線/枠色（文字選択中は文字色）\n"
             "Shift+左クリック: 文字色 / 右クリック: 背景/塗色"
         )
-        border = "#888888" if hex_color.upper() == "#FFFFFF" else "#555555"
+        border = "#9AA6B5" if hex_color.upper() == "#FFFFFF" else "#4C5866"
         self.setStyleSheet(
             f"QToolButton {{ background-color: {hex_color}; border: 1px solid {border}; "
-            f"border-radius: 3px; padding: 0px; min-height: 0px; }}"
+            f"border-radius: 4px; padding: 0px; min-height: 0px; }}"
             f"QToolButton:hover {{ border: 2px solid #005FB8; }}"
         )
 
@@ -6531,25 +6743,27 @@ class CropActionBar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet(
-            "QFrame { background-color: #FFFFFF; border: 1px solid #005FB8; border-radius: 6px; }"
+            "QFrame { background-color: #FFFFFF; border: 1px solid #005FB8; border-radius: 8px; }"
         )
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(8, 5, 8, 5)
-        layout.setSpacing(6)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(8)
 
         ok_btn = QPushButton("✓ 切り抜き実行 (Enter)", self)
+        ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         ok_btn.setStyleSheet(
             "QPushButton { background-color: #005FB8; color: #FFFFFF; border: none; "
-            "border-radius: 4px; padding: 4px 12px; font-weight: bold; font-size: 9pt; min-width: 0px; }"
-            "QPushButton:hover { background-color: #004B94; }"
+            "border-radius: 5px; padding: 5px 14px; font-weight: bold; font-size: 9pt; min-width: 0px; }"
+            "QPushButton:hover { background-color: #004E98; }"
         )
         ok_btn.clicked.connect(self.confirmClicked.emit)
 
         cancel_btn = QPushButton("✕ キャンセル (Esc)", self)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.setStyleSheet(
-            "QPushButton { background-color: #F0F2F5; color: #333333; border: 1px solid #C8CDD4; "
-            "border-radius: 4px; padding: 4px 10px; font-size: 9pt; min-width: 0px; }"
-            "QPushButton:hover { background-color: #E2E6EC; }"
+            "QPushButton { background-color: #F3F5F8; color: #2B3645; border: 1px solid #C8D2DE; "
+            "border-radius: 5px; padding: 5px 12px; font-size: 9pt; min-width: 0px; }"
+            "QPushButton:hover { background-color: #E5ECF4; }"
         )
         cancel_btn.clicked.connect(self.cancelClicked.emit)
 
@@ -6562,8 +6776,9 @@ class CropActionBar(QFrame):
         parent = self.parentWidget()
         if parent is not None:
             self.adjustSize()
+            bottom_offset = 40 if (hasattr(parent.window(), "quick_hint_bar") and parent.window().quick_hint_bar.isVisible()) else 16
             x = max(12, (parent.width() - self.width()) // 2)
-            y = max(12, parent.height() - self.height() - 16)
+            y = max(12, parent.height() - self.height() - bottom_offset)
             self.move(x, y)
 
 
@@ -6749,6 +6964,12 @@ class ScreenCaptureOverlay(QWidget):
         self._start_pos = None
         self._current_rect = QRect()
         self._done = False
+        self._badge_font = QFont(DEFAULT_FONT_FAMILY, 9)
+        self._badge_font.setBold(True)
+        self._badge_fm = QFontMetricsF(self._badge_font)
+        self._banner_font = QFont(DEFAULT_FONT_FAMILY, 10)
+        self._banner_font.setBold(True)
+        self._banner_fm = QFontMetricsF(self._banner_font)
         self._activate_screen(initial_index)
 
     def _activate_screen(self, index):
@@ -6766,10 +6987,8 @@ class ScreenCaptureOverlay(QWidget):
         self.create()
         wh = self.windowHandle()
         if wh is not None:
-            try:
+            with contextlib.suppress(Exception):
                 wh.setScreen(scr)
-            except Exception:
-                pass
         self.setGeometry(scr.geometry())
         self.update()
 
@@ -6801,12 +7020,9 @@ class ScreenCaptureOverlay(QWidget):
             pw = int(round(self._current_rect.width() * rx))
             ph = int(round(self._current_rect.height() * ry))
             label = f"{pw} × {ph} px"
-            font = QFont(DEFAULT_FONT_FAMILY, 9)
-            font.setBold(True)
-            painter.setFont(font)
-            fm = QFontMetricsF(font)
-            bw = int(fm.horizontalAdvance(label)) + 16
-            bh = int(fm.height()) + 8
+            painter.setFont(self._badge_font)
+            bw = int(self._badge_fm.horizontalAdvance(label)) + 16
+            bh = int(self._badge_fm.height()) + 8
             bx = self._current_rect.left()
             by = self._current_rect.top() - bh - 6
             if by < 8:
@@ -6819,12 +7035,9 @@ class ScreenCaptureOverlay(QWidget):
             painter.fillRect(self.rect(), QColor(0, 0, 0, 95))
             multi_hint = f" / Tab: 別モニター切替 ({self._screen_index + 1}/{len(self._screens)})" if len(self._screens) > 1 else ""
             banner_text = f"ドラッグして撮影範囲を選択（Enter: 全画面撮影{multi_hint} / Esc・右クリック: キャンセル）"
-            font = QFont(DEFAULT_FONT_FAMILY, 10)
-            font.setBold(True)
-            painter.setFont(font)
-            fm = QFontMetricsF(font)
-            bw = int(fm.horizontalAdvance(banner_text)) + 32
-            bh = int(fm.height()) + 16
+            painter.setFont(self._banner_font)
+            bw = int(self._banner_fm.horizontalAdvance(banner_text)) + 32
+            bh = int(self._banner_fm.height()) + 16
             bx = (self.width() - bw) // 2
             badge = QRect(bx, 24, bw, bh)
             painter.setBrush(QColor(255, 255, 255, 240))
@@ -6886,11 +7099,12 @@ class ToastBanner(QLabel):
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setStyleSheet(
             "QLabel {"
-            "  background-color: #1F4E79;"
+            "  background-color: #1A4B7C;"
             "  color: #FFFFFF;"
-            "  border-radius: 6px;"
+            "  border: 1px solid #10355B;"
+            "  border-radius: 8px;"
             "  padding: 8px 18px;"
-            "  font-size: 10pt;"
+            "  font-size: 9.5pt;"
             "  font-weight: bold;"
             "}"
         )
@@ -6910,9 +7124,11 @@ class ToastBanner(QLabel):
     def _reposition(self):
         parent = self.parentWidget()
         if parent is not None:
-            margin = 18
-            x = max(margin, parent.width() - self.width() - margin)
-            y = max(margin, parent.height() - self.height() - margin)
+            margin_x = 18
+            win = parent.window()
+            margin_y = 40 if (hasattr(win, "quick_hint_bar") and win.quick_hint_bar.isVisible()) else 18
+            x = max(margin_x, parent.width() - self.width() - margin_x)
+            y = max(12, parent.height() - self.height() - margin_y)
             self.move(x, y)
 
     def mousePressEvent(self, event):
@@ -7793,6 +8009,10 @@ class AdvancedAnnotationApp(QMainWindow):
         self.pdf_nav_thumbnails = bool(self._app_settings["pdf_nav_thumbnails"])
         self.pdf_nav_page_keys = bool(self._app_settings["pdf_nav_page_keys"])
         self._continuous_scroll_syncing = False
+        self._continuous_render_timer = QTimer(self)
+        self._continuous_render_timer.setSingleShot(True)
+        self._continuous_render_timer.setInterval(45)
+        self._continuous_render_timer.timeout.connect(self._flush_continuous_visible_render)
 
         central_container = QWidget(self)
         central_layout = QVBoxLayout(central_container)
@@ -8072,10 +8292,8 @@ class AdvancedAnnotationApp(QMainWindow):
 
     @staticmethod
     def _safe_disconnect_signal(sig):
-        try:
+        with contextlib.suppress(Exception):
             sig.disconnect()
-        except Exception:
-            pass
 
     def _disconnect_tab_signals(self, tab):
         """タブ破棄・アプリ終了時にシーン/ビューからのシグナル発火によるRuntimeErrorを防止する"""
@@ -8136,14 +8354,22 @@ class AdvancedAnnotationApp(QMainWindow):
             return
         self.change_page(delta)
 
+    def _flush_continuous_visible_render(self):
+        tab = self._active_doc_tab
+        if self._is_closing or tab is None or not tab.is_continuous_active:
+            return
+        self._ensure_continuous_visible_pages(tab)
+
     def _on_tab_vertical_scroll(self, tab):
         if self._is_closing or tab is not self._active_doc_tab or not tab.is_continuous_active:
             return
         if not _is_qt_alive(tab.view) or not _is_qt_alive(tab.scene):
             return
-        self._ensure_continuous_visible_pages(tab)
         if not self._continuous_scroll_syncing:
             self._update_current_page_from_scroll(tab)
+        # 未読込PDFページがあるときのみ軽量デバウンスで高精細レンダリング（高速スクロール時の引っかかりを防止）
+        if tab.current_pdf_doc is not None and len(tab.continuous_loaded_pages) < len(tab.continuous_page_rects):
+            self._continuous_render_timer.start()
 
     def _tab_index_of(self, tab):
         return self.doc_tabs.indexOf(tab.view) if tab is not None else -1
@@ -8282,10 +8508,14 @@ class AdvancedAnnotationApp(QMainWindow):
         self._sync_overlays_to_active_view()
         self._sync_toolbar_from_active_scene()
 
-        if hasattr(self, "status_coords_label") and new_tab.scene.bg_item is None:
-            if self._last_coords_text != "X: -, Y: -":
-                self._last_coords_text = "X: -, Y: -"
-                self.status_coords_label.setText("X: -, Y: -")
+        if (
+            hasattr(self, "status_coords_label")
+            and new_tab.scene.bg_item is None
+            and self._last_coords_text != "X: -, Y: -"
+        ):
+            self._last_coords_pair = None
+            self._last_coords_text = "X: -, Y: -"
+            self.status_coords_label.setText("X: -, Y: -")
 
         if hasattr(self, "status_zoom_label"):
             pct = int(round(new_tab.view.current_zoom() * 100.0))
@@ -8327,17 +8557,18 @@ class AdvancedAnnotationApp(QMainWindow):
         for i in range(self.doc_tabs.count()):
             w = self.doc_tabs.widget(i)
             tab = self._tab_map.get(w)
-            if tab is not None and tab.current_file_path:
-                if os.path.normcase(os.path.abspath(tab.current_file_path)) == norm:
-                    return i, tab
+            if (
+                tab is not None
+                and tab.current_file_path
+                and os.path.normcase(os.path.abspath(tab.current_file_path)) == norm
+            ):
+                return i, tab
         return -1, None
 
     def _close_tab_pdf(self, tab):
         if tab is not None and tab.current_pdf_doc is not None:
-            try:
+            with contextlib.suppress(Exception):
                 tab.current_pdf_doc.close()
-            except Exception:
-                pass
             tab.current_pdf_doc = None
         if tab is not None:
             tab.current_pdf_page = 0
@@ -8353,7 +8584,7 @@ class AdvancedAnnotationApp(QMainWindow):
         if tab is self._active_doc_tab:
             self._commit_pending_property_state()
         if tab.has_any_unsaved_changes():
-            name = os.path.basename(tab.current_file_path) if tab.current_file_path else "無題キャンバス"
+            name = tab.base_display_name()
             reply = QMessageBox.question(
                 self, "確認",
                 f"「{name}」に保存されていない変更があります。\n変更を破棄して閉じてもよろしいですか？",
@@ -8403,7 +8634,11 @@ class AdvancedAnnotationApp(QMainWindow):
 
         new_idx = self.doc_tabs.currentIndex()
         if new_idx >= 0:
-            self._on_tab_changed(new_idx)
+            cur_w = self.doc_tabs.widget(new_idx)
+            if self._tab_map.get(cur_w) is not self._active_doc_tab:
+                self._on_tab_changed(new_idx)
+            else:
+                self.update_ui_state()
         return True
 
     def close_other_tabs(self, keep_index):
@@ -8414,9 +8649,8 @@ class AdvancedAnnotationApp(QMainWindow):
         targets = [self.doc_tabs.widget(i) for i in range(self.doc_tabs.count()) if self.doc_tabs.widget(i) is not keep_widget]
         for w in targets:
             idx = self.doc_tabs.indexOf(w)
-            if idx >= 0:
-                if not self.close_tab(idx):
-                    break
+            if idx >= 0 and not self.close_tab(idx):
+                break
 
     def switch_tab_relative(self, delta):
         """次のタブ / 前のタブへ循環切替する"""
@@ -8766,7 +9000,7 @@ class AdvancedAnnotationApp(QMainWindow):
 
         close_tab_act = QAction("現在のタブを閉じる", self)
         close_tab_act.setShortcut(QKeySequence("Ctrl+W"))
-        close_tab_act.triggered.connect(lambda: self.close_tab())
+        close_tab_act.triggered.connect(lambda _checked=False: self.close_tab())
         file_menu.addAction(close_tab_act)
 
         file_menu.addAction(self.open_action)
@@ -9311,8 +9545,8 @@ class AdvancedAnnotationApp(QMainWindow):
         bar.setObjectName("quickHintBar")
         bar.setStyleSheet(
             "QFrame#quickHintBar {"
-            "  background-color: #F6F8FA;"
-            "  border-top: 1px solid #DCE1E8;"
+            "  background-color: #F6F8FB;"
+            "  border-top: 1px solid #D4DCE5;"
             "}"
         )
         layout = QHBoxLayout(bar)
@@ -10213,7 +10447,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 scale_y = (vp_rect.height() - 24.0) / pr.height()
                 target_zoom = max(
                     CustomGraphicsView.MIN_ZOOM,
-                    min(CustomGraphicsView.MAX_ZOOM, min(scale_x, scale_y)),
+                    min(CustomGraphicsView.MAX_ZOOM, scale_x, scale_y),
                 )
                 self.view.resetTransform()
                 self.view.scale(target_zoom, target_zoom)
@@ -10239,59 +10473,22 @@ class AdvancedAnnotationApp(QMainWindow):
         self.width_combo.blockSignals(True)
         self.font_size_combo.blockSignals(True)
         self.fill_combo.blockSignals(True)
-
-        if isinstance(
-            item,
-            (
-                CustomLineItem,
-                ArrowItem,
-                CurvedArrowItem,
-                CustomRectItem,
-                CustomEllipseItem,
-                CustomPolygonItem,
-                CustomPathItem,
-                SpotlightItem,
-                MagnifierItem,
-            ),
-        ):
-            pen = item.pen()
-            self.scene.current_pen_color = pen.color()
-            self.scene.pen_width = max(0.5, pen.widthF())
-            self.scene.current_pen_style = pen.style()
-            if pen.style() in self.pen_style_actions:
-                self.pen_style_actions[pen.style()].setChecked(True)
-            self.width_combo.setCurrentText(str(round(self.scene.pen_width, 1)))
-
-            if hasattr(item, "brush"):
-                brush = item.brush()
-                if brush.style() != Qt.BrushStyle.NoBrush:
-                    bc = QColor(brush.color())
-                    if bc.alpha() < 255:
-                        self.scene.current_fill_mode = 2
-                        self.fill_combo.setCurrentIndex(2)
-                        bc.setAlpha(255)
-                    else:
-                        self.scene.current_fill_mode = 1
-                        self.fill_combo.setCurrentIndex(1)
-                    self.scene.current_brush_color = bc
-                else:
-                    self.scene.current_fill_mode = 0
-                    self.fill_combo.setCurrentIndex(0)
-
-        elif isinstance(item, (CustomTextItem, CalloutItem)):
-            self.scene.current_text_color = item.defaultTextColor()
-            font = item.font()
-            self.scene.current_font_family = font.family()
-            if font.pointSizeF() > 0:
-                self.scene.current_font_size = font.pointSizeF()
-            self.scene.current_font_bold = font.bold()
-            self.scene.current_font_italic = font.italic()
-            self.bold_action.setChecked(font.bold())
-            self.italic_action.setChecked(font.italic())
-            self.font_size_combo.setCurrentText(str(round(self.scene.current_font_size, 1)))
-
-            pen = item.pen()
-            if pen.style() != Qt.PenStyle.NoPen:
+        try:
+            if isinstance(
+                item,
+                (
+                    CustomLineItem,
+                    ArrowItem,
+                    CurvedArrowItem,
+                    CustomRectItem,
+                    CustomEllipseItem,
+                    CustomPolygonItem,
+                    CustomPathItem,
+                    SpotlightItem,
+                    MagnifierItem,
+                ),
+            ):
+                pen = item.pen()
                 self.scene.current_pen_color = pen.color()
                 self.scene.pen_width = max(0.5, pen.widthF())
                 self.scene.current_pen_style = pen.style()
@@ -10299,21 +10496,58 @@ class AdvancedAnnotationApp(QMainWindow):
                     self.pen_style_actions[pen.style()].setChecked(True)
                 self.width_combo.setCurrentText(str(round(self.scene.pen_width, 1)))
 
-            brush = item.brush()
-            if brush.style() != Qt.BrushStyle.NoBrush:
-                bc = QColor(brush.color())
-                if bc.alpha() < 255:
-                    bc.setAlpha(255)
-                self.scene.current_brush_color = bc
-            # テキスト・吹き出し選択時はメインウィンドウの塗りつぶしモードを変更しない
+                if hasattr(item, "brush"):
+                    brush = item.brush()
+                    if brush.style() != Qt.BrushStyle.NoBrush:
+                        bc = QColor(brush.color())
+                        if bc.alpha() < 255:
+                            self.scene.current_fill_mode = 2
+                            self.fill_combo.setCurrentIndex(2)
+                            bc.setAlpha(255)
+                        else:
+                            self.scene.current_fill_mode = 1
+                            self.fill_combo.setCurrentIndex(1)
+                        self.scene.current_brush_color = bc
+                    else:
+                        self.scene.current_fill_mode = 0
+                        self.fill_combo.setCurrentIndex(0)
 
-        elif isinstance(item, (NumberStampItem, LabelStampItem)):
-            self.scene.current_pen_color = QColor(item.bg_color())
-            self.scene.current_text_color = QColor(item.text_color())
+            elif isinstance(item, (CustomTextItem, CalloutItem)):
+                self.scene.current_text_color = item.defaultTextColor()
+                font = item.font()
+                self.scene.current_font_family = font.family()
+                if font.pointSizeF() > 0:
+                    self.scene.current_font_size = font.pointSizeF()
+                self.scene.current_font_bold = font.bold()
+                self.scene.current_font_italic = font.italic()
+                self.bold_action.setChecked(font.bold())
+                self.italic_action.setChecked(font.italic())
+                self.font_size_combo.setCurrentText(str(round(self.scene.current_font_size, 1)))
 
-        self.width_combo.blockSignals(False)
-        self.font_size_combo.blockSignals(False)
-        self.fill_combo.blockSignals(False)
+                pen = item.pen()
+                if pen.style() != Qt.PenStyle.NoPen:
+                    self.scene.current_pen_color = pen.color()
+                    self.scene.pen_width = max(0.5, pen.widthF())
+                    self.scene.current_pen_style = pen.style()
+                    if pen.style() in self.pen_style_actions:
+                        self.pen_style_actions[pen.style()].setChecked(True)
+                    self.width_combo.setCurrentText(str(round(self.scene.pen_width, 1)))
+
+                brush = item.brush()
+                if brush.style() != Qt.BrushStyle.NoBrush:
+                    bc = QColor(brush.color())
+                    if bc.alpha() < 255:
+                        bc.setAlpha(255)
+                    self.scene.current_brush_color = bc
+                # テキスト・吹き出し選択時はメインウィンドウの塗りつぶしモードを変更しない
+
+            elif isinstance(item, (NumberStampItem, LabelStampItem)):
+                self.scene.current_pen_color = QColor(item.bg_color())
+                self.scene.current_text_color = QColor(item.text_color())
+        finally:
+            self.width_combo.blockSignals(False)
+            self.font_size_combo.blockSignals(False)
+            self.fill_combo.blockSignals(False)
         self.update_color_icons()
 
     def _apply_quick_color_left(self, color, shift_held):
@@ -10403,10 +10637,12 @@ class AdvancedAnnotationApp(QMainWindow):
         self.update_color_icons()
         changed = False
         for item in self.scene.selectedItems():
-            if isinstance(item, (CustomRectItem, CustomEllipseItem, CustomPolygonItem, CustomPathItem, CustomTextItem, CalloutItem)):
-                if item.brush().style() != Qt.BrushStyle.NoBrush or self.scene.use_fill:
-                    item.setBrush(self.scene.get_current_brush())
-                    changed = True
+            if (
+                isinstance(item, (CustomRectItem, CustomEllipseItem, CustomPolygonItem, CustomPathItem, CustomTextItem, CalloutItem))
+                and (item.brush().style() != Qt.BrushStyle.NoBrush or self.scene.use_fill)
+            ):
+                item.setBrush(self.scene.get_current_brush())
+                changed = True
         if changed:
             self.scene.has_unsaved_changes = True
             self.scene.save_state()
@@ -10557,10 +10793,8 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def _close_current_pdf(self):
         if self.current_pdf_doc is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self.current_pdf_doc.close()
-            except Exception:
-                pass
             self.current_pdf_doc = None
         self.current_pdf_page = 0
         self.virtual_page_count = 0
@@ -10655,74 +10889,78 @@ class AdvancedAnnotationApp(QMainWindow):
 
         try:
             if ext == ".hwi":
-                with open(file_path, encoding="utf-8") as f:
-                    project_data = json.load(f)
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    with open(file_path, encoding="utf-8") as f:
+                        project_data = json.load(f)
 
-                if isinstance(project_data, dict) and project_data.get("type") == "workspace_tabs":
-                    restored_tabs, active_rel_idx = deserialize_workspace_tabs(project_data)
-                    created_widgets = []
-                    base_dir = os.path.dirname(file_path)
-                    for i, tdata in enumerate(restored_tabs):
-                        if i == 0:
-                            tab = target_tab
-                        else:
-                            tab = self._create_document_tab(switch=True)
-                            created_widgets.append(tab.view)
-                        self._close_tab_pdf(tab)
-                        tab.view.reset_zoom()
-                        states = tdata["states"]
-                        cur_pg = tdata["current_page"]
-                        tab.scene.load_state_as_clean(states[cur_pg], is_modified=False)
-                        if len(states) > 1:
-                            tab.virtual_page_count = len(states)
-                            tab.current_pdf_page = cur_pg
-                            tab.pdf_page_states = dict(enumerate(states))
-                            tab.pdf_modified_pages.clear()
-                        tab.current_file_path = ""
-                        tab.current_dir = base_dir
-                        tab.current_filename = tdata["filename"]
-                        tab.current_ext = tdata["ext"]
-                        tab.custom_title = tdata["title"] or (tdata["filename"] + tdata["ext"] if tdata["filename"] else "")
-                        tab.confirm_overwrite_original = False
-                        tab.view.fit_scene_in_view()
-                        self._update_tab_title(tab)
-                    if created_widgets or target_tab is not None:
-                        all_restored_views = [target_tab.view, *created_widgets]
-                        target_view = all_restored_views[active_rel_idx]
-                        target_idx = self.doc_tabs.indexOf(target_view)
-                        if target_idx >= 0:
-                            self.doc_tabs.setCurrentIndex(target_idx)
-                    if self.pdf_nav_wheel_mode == "continuous":
-                        for v in [target_tab.view, *created_widgets]:
-                            rt = self._tab_map.get(v)
-                            if rt is not None and rt.total_page_count() > 1:
-                                self._enter_continuous_mode(rt)
+                    if isinstance(project_data, dict) and project_data.get("type") == "workspace_tabs":
+                        restored_tabs, active_rel_idx = deserialize_workspace_tabs(project_data)
+                        created_widgets = []
+                        base_dir = os.path.dirname(file_path)
+                        for i, tdata in enumerate(restored_tabs):
+                            if i == 0:
+                                tab = target_tab
+                            else:
+                                tab = self._create_document_tab(switch=True)
+                                created_widgets.append(tab.view)
+                            self._close_tab_pdf(tab)
+                            tab.view.reset_zoom()
+                            states = tdata["states"]
+                            cur_pg = tdata["current_page"]
+                            tab.scene.load_state_as_clean(states[cur_pg], is_modified=False)
+                            if len(states) > 1:
+                                tab.virtual_page_count = len(states)
+                                tab.current_pdf_page = cur_pg
+                                tab.pdf_page_states = dict(enumerate(states))
+                                tab.pdf_modified_pages.clear()
+                            tab.current_file_path = ""
+                            tab.current_dir = base_dir
+                            tab.current_filename = tdata["filename"]
+                            tab.current_ext = tdata["ext"]
+                            tab.custom_title = tdata["title"] or (tdata["filename"] + tdata["ext"] if tdata["filename"] else "")
+                            tab.confirm_overwrite_original = False
+                            tab.view.fit_scene_in_view()
+                            self._update_tab_title(tab)
+                        if created_widgets or target_tab is not None:
+                            all_restored_views = [target_tab.view, *created_widgets]
+                            target_view = all_restored_views[active_rel_idx]
+                            target_idx = self.doc_tabs.indexOf(target_view)
+                            if target_idx >= 0:
+                                self.doc_tabs.setCurrentIndex(target_idx)
+                        if self.pdf_nav_wheel_mode == "continuous":
+                            for v in [target_tab.view, *created_widgets]:
+                                rt = self._tab_map.get(v)
+                                if rt is not None and rt.total_page_count() > 1:
+                                    self._enter_continuous_mode(rt)
+                        self._add_recent_file(file_path)
+                        self.update_ui_state()
+                        self.show_toast(f"{len(restored_tabs)}個のタブを復元しました")
+                        return
+
+                    self._close_current_pdf()
+                    self.zoom_reset()
+                    states, cur_idx = deserialize_project(project_data, self.scene)
+                    if len(states) > 1:
+                        self.virtual_page_count = len(states)
+                        self.current_pdf_page = cur_idx
+                        self.pdf_page_states = dict(enumerate(states))
+                        self.pdf_modified_pages.clear()
+                    self.current_file_path = file_path
+                    self.current_dir = os.path.dirname(file_path)
+                    self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
+                    self.current_ext = ".hwi"
+                    if self._active_doc_tab is not None:
+                        self._active_doc_tab.custom_title = ""
+                    self._confirm_overwrite_original = False
+                    if len(states) > 1 and self.pdf_nav_wheel_mode == "continuous":
+                        self._enter_continuous_mode(self._active_doc_tab)
+                    else:
+                        self.fit_to_view()
                     self._add_recent_file(file_path)
                     self.update_ui_state()
-                    self.show_toast(f"{len(restored_tabs)}個のタブを復元しました")
-                    return
-
-                self._close_current_pdf()
-                self.zoom_reset()
-                states, cur_idx = deserialize_project(project_data, self.scene)
-                if len(states) > 1:
-                    self.virtual_page_count = len(states)
-                    self.current_pdf_page = cur_idx
-                    self.pdf_page_states = dict(enumerate(states))
-                    self.pdf_modified_pages.clear()
-                self.current_file_path = file_path
-                self.current_dir = os.path.dirname(file_path)
-                self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
-                self.current_ext = ".hwi"
-                if self._active_doc_tab is not None:
-                    self._active_doc_tab.custom_title = ""
-                self._confirm_overwrite_original = False
-                if len(states) > 1 and self.pdf_nav_wheel_mode == "continuous":
-                    self._enter_continuous_mode(self._active_doc_tab)
-                else:
-                    self.fit_to_view()
-                self._add_recent_file(file_path)
-                self.update_ui_state()
+                finally:
+                    QApplication.restoreOverrideCursor()
 
             elif ext == ".pdf":
                 doc = _get_pymupdf().open(file_path)
@@ -10743,18 +10981,22 @@ class AdvancedAnnotationApp(QMainWindow):
                     self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
                     return
 
-                self._close_current_pdf()
-                self.current_pdf_doc = doc
-                self.current_pdf_page = 0
-                self.current_file_path = file_path
-                self.current_dir = os.path.dirname(file_path)
-                self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
-                self.current_ext = ".pdf"
-                self._confirm_overwrite_original = True
-                self.zoom_reset()
-                self.load_pdf_page()
-                self._add_recent_file(file_path)
-                self.update_ui_state()
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    self._close_current_pdf()
+                    self.current_pdf_doc = doc
+                    self.current_pdf_page = 0
+                    self.current_file_path = file_path
+                    self.current_dir = os.path.dirname(file_path)
+                    self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
+                    self.current_ext = ".pdf"
+                    self._confirm_overwrite_original = True
+                    self.zoom_reset()
+                    self.load_pdf_page()
+                    self._add_recent_file(file_path)
+                    self.update_ui_state()
+                finally:
+                    QApplication.restoreOverrideCursor()
 
             else:
                 reader = QImageReader(file_path)
@@ -11121,219 +11363,6 @@ class AdvancedAnnotationApp(QMainWindow):
             state = self.pdf_page_states[self.current_pdf_page]
             self.scene.load_state_as_clean(state, is_modified=(self.current_pdf_page in self.pdf_modified_pages))
         elif self.current_pdf_doc is not None:
-            page = self.current_pdf_doc.load_page(self.current_pdf_page)
-            pixmap = render_pdf_page_to_pixmap(page)
-            self.scene.set_background(pixmap, reset_stamp_counter=False)
-        self.fit_to_view()
-        self.update_ui_state()
-
-    def _build_page_nav_menu(self, parent=None):
-        """複数ページPDFの移動方法を選択できる共通メニューを構築する"""
-        menu = QMenu("複数ページの移動方法", parent)
-        self.page_wheel_group = QActionGroup(self)
-        self.page_wheel_group.setExclusive(True)
-        self.page_wheel_actions = {}
-        wheel_options = [
-            ("continuous", "連続スクロール（縦に並べて表示）"),
-            ("none", "ボタン / 番号指定のみ（1ページ表示）"),
-            ("edge", "スクロール端でホイール移動（1ページ表示）"),
-            ("alt", "Alt + ホイールでページ移動（1ページ表示）"),
-            ("always", "ホイールで常にページ移動（1ページ表示）"),
-        ]
-        for mode_id, label in wheel_options:
-            act = QAction(label, menu)
-            act.setCheckable(True)
-            act.setChecked(self.pdf_nav_wheel_mode == mode_id)
-            act.triggered.connect(lambda checked=False, m=mode_id: self.set_pdf_nav_wheel_mode(m))
-            self.page_wheel_group.addAction(act)
-            menu.addAction(act)
-            self.page_wheel_actions[mode_id] = act
-
-        menu.addSeparator()
-
-        self.pdf_thumbnails_action = QAction("左側にサムネイル一覧を表示", menu)
-        self.pdf_thumbnails_action.setCheckable(True)
-        self.pdf_thumbnails_action.setChecked(self.pdf_nav_thumbnails)
-        self.pdf_thumbnails_action.triggered.connect(self.set_pdf_nav_thumbnails)
-        menu.addAction(self.pdf_thumbnails_action)
-
-        self.pdf_page_keys_action = QAction("PageUp / PageDown キーで移動", menu)
-        self.pdf_page_keys_action.setCheckable(True)
-        self.pdf_page_keys_action.setChecked(self.pdf_nav_page_keys)
-        self.pdf_page_keys_action.triggered.connect(self.set_pdf_nav_page_keys)
-        menu.addAction(self.pdf_page_keys_action)
-
-        if hasattr(self, "save_settings_action"):
-            menu.addSeparator()
-            menu.addAction(self.save_settings_action)
-        return menu
-
-    def set_pdf_nav_wheel_mode(self, mode, persist=True):
-        if mode not in ALLOWED_PDF_NAV_WHEEL_MODES:
-            mode = "continuous"
-        prev_mode = self.pdf_nav_wheel_mode
-        self.pdf_nav_wheel_mode = mode
-        if persist:
-            self._update_app_settings({"pdf_nav_wheel_mode": mode})
-        if hasattr(self, "page_wheel_actions"):
-            for m, act in self.page_wheel_actions.items():
-                act.blockSignals(True)
-                act.setChecked(m == mode)
-                act.blockSignals(False)
-
-        # 開いている全複数ページタブを連続モード <-> 単ページモードへ安全に同期
-        if (prev_mode == "continuous") != (mode == "continuous"):
-            for i in range(self.doc_tabs.count()):
-                w = self.doc_tabs.widget(i)
-                tab = self._tab_map.get(w)
-                if tab is None or tab.total_page_count() <= 1:
-                    continue
-                if mode == "continuous" and not tab.is_continuous_active:
-                    self._enter_continuous_mode(tab)
-                elif mode != "continuous" and tab.is_continuous_active:
-                    self._exit_continuous_mode(tab)
-
-        self.update_ui_state()
-        labels = {
-            "continuous": "連続スクロール（縦に並べて表示）",
-            "none": "ボタン / 番号指定のみ",
-            "edge": "スクロール端でホイール移動",
-            "alt": "Alt + ホイールでページ移動",
-            "always": "ホイールで常にページ移動",
-        }
-        self.show_toast(f"ページ移動方法: {labels[mode]}", 1800)
-
-    def set_pdf_nav_thumbnails(self, enabled):
-        val = bool(enabled)
-        self.pdf_nav_thumbnails = val
-        self._update_app_settings({"pdf_nav_thumbnails": val})
-        if hasattr(self, "pdf_thumbnails_action"):
-            self.pdf_thumbnails_action.blockSignals(True)
-            self.pdf_thumbnails_action.setChecked(val)
-            self.pdf_thumbnails_action.blockSignals(False)
-        self.update_ui_state()
-        msg = "サムネイル一覧を表示しました" if val else "サムネイル一覧を隠しました"
-        self.show_toast(msg, 1500)
-
-    def set_pdf_nav_page_keys(self, enabled):
-        val = bool(enabled)
-        self.pdf_nav_page_keys = val
-        self._update_app_settings({"pdf_nav_page_keys": val})
-        if hasattr(self, "pdf_page_keys_action"):
-            self.pdf_page_keys_action.blockSignals(True)
-            self.pdf_page_keys_action.setChecked(val)
-            self.pdf_page_keys_action.blockSignals(False)
-        msg = "PageUp / PageDown でのページ移動を有効にしました" if val else "PageUp / PageDown でのページ移動を無効にしました"
-        self.show_toast(msg, 1500)
-
-    def go_to_page(self, page_index):
-        """指定された0始まりページ番号へ移動する"""
-        total = self._total_page_count()
-        if total <= 0:
-            return
-        target = max(0, min(total - 1, int(page_index)))
-        tab = self._active_doc_tab
-        if tab is not None and tab.is_continuous_active:
-            tab.current_pdf_page = target
-            self._scroll_to_continuous_page(tab, target)
-            self.update_ui_state()
-            return
-        if target != self.current_pdf_page:
-            self._stash_current_pdf_page_state()
-            self.current_pdf_page = target
-            self.load_pdf_page()
-
-    def change_page(self, delta):
-        total = self._total_page_count()
-        if total <= 0:
-            return
-        new_page = self.current_pdf_page + delta
-        if 0 <= new_page < total:
-            tab = self._active_doc_tab
-            if tab is not None and tab.is_continuous_active:
-                tab.current_pdf_page = new_page
-                self._scroll_to_continuous_page(tab, new_page)
-                self.update_ui_state()
-                return
-            self._stash_current_pdf_page_state()
-            self.current_pdf_page = new_page
-            self.load_pdf_page()
-            v_bar = self.view.verticalScrollBar() if _is_qt_alive(self.view) else None
-            if v_bar is not None:
-                v_bar.setValue(v_bar.minimum() if delta > 0 else v_bar.maximum())
-
-    def jump_to_pdf_page(self):
-        total = self._total_page_count()
-        if total <= 1:
-            return
-        val, ok = QInputDialog.getInt(
-            self, "ページ移動", f"移動先のページ番号を入力してください (1〜{total}):",
-            self.current_pdf_page + 1, 1, total, 1
-        )
-        if ok and (val - 1) != self.current_pdf_page:
-            self.go_to_page(val - 1)
-
-    def insert_image(self):
-        """外部画像またはPDFページを注釈としてキャンバスの中に挿入する"""
-        default_dir = self.current_dir if self.current_dir else os.path.expanduser("~")
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "挿入する画像またはPDFを選択", default_dir,
-            "Images/PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf)"
-        )
-        if file_path:
-            self._insert_image_from_path(file_path)
-
-    def _insert_image_from_path(self, file_path):
-        ext = os.path.splitext(file_path)[1].lower()
-        pixmap = None
-
-        try:
-            if ext == ".pdf":
-                doc = _get_pymupdf().open(file_path)
-                try:
-                    if doc.needs_pass:
-                        pw, ok = QInputDialog.getText(
-                            self, "パスワード保護されたPDF", "PDFのパスワードを入力してください:",
-                            QLineEdit.EchoMode.Password
-                        )
-                        if not ok or not doc.authenticate(pw):
-                            if ok:
-                                QMessageBox.warning(self, "エラー", "パスワードが正しくありません。")
-                            return
-                    if len(doc) > 0:
-                        page_num = 0
-                        if len(doc) > 1:
-                            val, ok = QInputDialog.getInt(
-                                self, "ページ選択", f"挿入するPDFのページ番号を入力してください (1-{len(doc)}):",
-                                1, 1, len(doc), 1
-                            )
-                            if ok:
-                                page_num = val - 1
-                            else:
-                                return
-                        page = doc.load_page(page_num)
-                        pixmap = render_pdf_page_to_pixmap(page)
-                finally:
-                    doc.close()
-            else:
-                reader = QImageReader(file_path)
-                reader.setAutoTransform(True)
-                image = reader.read()
-                if not image.isNull():
-                    pixmap = QPixmap.fromImage(image)
-
-            if pixmap and not pixmap.isNull():
-                self._insert_pixmap_annotation(pixmap)
-            else:
-                QMessageBox.warning(self, "エラー", "ファイルの読み込みに失敗しました。")
-        except Exception as e:
-            QMessageBox.critical(self, "エラー", f"画像の挿入中にエラーが発生しました。\n{e}")
-
-    def _insert_pixmap_annotation(self, pixmap, scene_pos=None):
-        if scene_pos is None:
-            view_rect = self.view.viewport().rect()
-            scene_pos = self.view.mapToScene(view_rect.center())
-
         w = float(pixmap.width())
         h = float(pixmap.height())
         max_size = 320.0
@@ -12168,11 +12197,9 @@ class AdvancedAnnotationApp(QMainWindow):
                             t.current_pdf_doc = pdf_mod.open(file_path)
                             t.current_pdf_page = min(kp, len(t.current_pdf_doc) - 1)
                     except Exception:
-                        if os.path.exists(tmp_path):
-                            try:
+                        with contextlib.suppress(OSError):
+                            if os.path.exists(tmp_path):
                                 os.remove(tmp_path)
-                            except OSError:
-                                pass
                         for t, _ in saved_pages:
                             if t.current_pdf_doc is None and os.path.exists(file_path):
                                 t.current_pdf_doc = pdf_mod.open(file_path)
@@ -12266,11 +12293,9 @@ class AdvancedAnnotationApp(QMainWindow):
                     self.current_pdf_doc = pdf_mod.open(file_path)
                     self.current_pdf_page = min(keep_page, len(self.current_pdf_doc) - 1)
                 except Exception:
-                    if os.path.exists(tmp_path):
-                        try:
+                    with contextlib.suppress(OSError):
+                        if os.path.exists(tmp_path):
                             os.remove(tmp_path)
-                        except OSError:
-                            pass
                     if self.current_pdf_doc is None and os.path.exists(file_path):
                         self.current_pdf_doc = pdf_mod.open(file_path)
                     raise
@@ -12589,11 +12614,11 @@ class AdvancedAnnotationApp(QMainWindow):
 
         if unsaved_tabs:
             if len(unsaved_tabs) == 1:
-                name = os.path.basename(unsaved_tabs[0].current_file_path) if unsaved_tabs[0].current_file_path else "無題キャンバス"
+                name = unsaved_tabs[0].base_display_name()
                 msg = f"「{name}」に保存されていない変更があります。\n変更を破棄して終了してもよろしいですか？"
             else:
                 names = "\n".join(
-                    f"・{os.path.basename(t.current_file_path) if t.current_file_path else '無題キャンバス'}"
+                    f"・{t.base_display_name()}"
                     for t in unsaved_tabs[:8]
                 )
                 if len(unsaved_tabs) > 8:
@@ -12608,6 +12633,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 event.ignore()
                 return
 
+        self._continuous_render_timer.stop()
         self._is_closing = True
         self.thumbnail_panel.clear_panel()
         for tab in list(self._tab_map.values()):
