@@ -1,7 +1,9 @@
 import sys
 import os
+import re
 import math
 import json
+import time
 import tempfile
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QGraphicsView, QGraphicsScene,
@@ -23,7 +25,7 @@ from PyQt6.QtGui import (
 from PyQt6 import sip
 from PyQt6.QtCore import (
     Qt, QPointF, QRectF, QLineF, QTimer, QBuffer, QByteArray, QIODevice,
-    QSettings, pyqtSignal, QSize, QRect
+    QSettings, pyqtSignal, QSize, QRect, QLockFile
 )
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
@@ -55,6 +57,14 @@ APP_NAME = "HandwrittenImageMiya"
 APP_VERSION = "v2.2.0"
 PROJECT_FORMAT_VERSION = "2.1.0"
 SINGLE_INSTANCE_SERVER_NAME = f"{APP_NAME}_SingleInstance"
+SINGLE_INSTANCE_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"{APP_NAME}_SingleInstance.lock")
+
+
+def _natural_sort_key(file_path):
+    """ファイル名を大文字・小文字を区別せず自然順（例: 1, 2, 10）で並べるソートキーを返す"""
+    base = os.path.basename(file_path).lower()
+    parts = [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", base)]
+    return (parts, file_path.lower())
 DEFAULT_FONT_FAMILY = "Meiryo UI"
 SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
 SUPPORTED_OPEN_EXTS = SUPPORTED_IMAGE_EXTS | {".pdf", ".hwi"}
@@ -7132,6 +7142,13 @@ class AdvancedAnnotationApp(QMainWindow):
         self._pen_width_save_timer.timeout.connect(self._commit_pending_property_state)
         self._pending_property_commit = False
 
+        # エクスプローラー等から連続して届く複数ファイルをまとめて自然順ソートして開くタイマー
+        self._pending_external_files = []
+        self._external_open_timer = QTimer(self)
+        self._external_open_timer.setSingleShot(True)
+        self._external_open_timer.setInterval(180)
+        self._external_open_timer.timeout.connect(self._flush_external_files)
+
         self._init_core_actions()
         self.init_menubar()
         self.init_toolbar()
@@ -8524,11 +8541,16 @@ class AdvancedAnnotationApp(QMainWindow):
         self._on_files_dropped([file_path], insert_as_annotation)
 
     def _on_files_dropped(self, file_paths, insert_as_annotation):
-        for file_path in file_paths:
+        ordered = sorted(file_paths, key=_natural_sort_key)
+        opened_any = False
+        for file_path in ordered:
             if insert_as_annotation and self.scene.bg_item is not None and os.path.splitext(file_path)[1].lower() != ".hwi":
                 self._insert_image_from_path(file_path)
             else:
                 self.open_file_path(file_path)
+                opened_any = True
+        if opened_any:
+            self.sort_tabs_by_filename()
 
     def update_color_icons(self):
         """ツールバーの色ボタンに現在の選択色をリアルタイム反映する"""
@@ -9283,8 +9305,10 @@ class AdvancedAnnotationApp(QMainWindow):
             "Images/PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf);;"
             "HandwrittenImage Projects (*.hwi)"
         )
-        for file_path in file_paths:
-            self.open_file_path(file_path, skip_confirm=True)
+        if file_paths:
+            for file_path in sorted(file_paths, key=_natural_sort_key):
+                self.open_file_path(file_path, skip_confirm=True)
+            self.sort_tabs_by_filename()
 
     def _rollback_failed_new_tab(self, created_new_tab, target_tab, prev_tab):
         """ファイル読み込み失敗時に新規作成した空タブを閉じ、元のタブへ正確に戻す"""
@@ -10346,12 +10370,57 @@ class AdvancedAnnotationApp(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def open_files_from_external(self, file_paths):
-        """別プロセス（エクスプローラー起動等）から渡されたファイルをタブで開く"""
-        self.bring_window_to_front()
+    def sort_tabs_by_filename(self):
+        """ファイル付きタブをファイル名の昇順（自然順）に並べ替える"""
+        count = self.doc_tabs.count()
+        if count <= 1:
+            return
+        entries = []
+        for idx in range(count):
+            w = self.doc_tabs.widget(idx)
+            tab = self._tab_map.get(w)
+            if tab is not None and tab.current_file_path:
+                key = (0, _natural_sort_key(tab.current_file_path), idx)
+            else:
+                key = (1, ([], ""), idx)
+            entries.append((key, w))
+        desired = [w for _, w in sorted(entries, key=lambda e: e[0])]
+        bar = self.doc_tabs.tabBar()
+        for target_idx, widget in enumerate(desired):
+            cur_idx = self.doc_tabs.indexOf(widget)
+            if cur_idx != target_idx and cur_idx >= 0:
+                bar.moveTab(cur_idx, target_idx)
+
+    def queue_external_files(self, file_paths):
+        """別プロセスから届いたファイルを短時間バッファリングして昇順で一括オープンする"""
+        existing_norm = {os.path.normcase(os.path.abspath(p)) for p in self._pending_external_files}
         for raw_path in file_paths:
-            if raw_path and os.path.exists(raw_path):
-                self.open_file_path(raw_path, skip_confirm=True)
+            if not raw_path:
+                continue
+            abs_path = os.path.abspath(raw_path)
+            norm = os.path.normcase(abs_path)
+            if norm not in existing_norm:
+                existing_norm.add(norm)
+                self._pending_external_files.append(abs_path)
+        self.bring_window_to_front()
+        if self._pending_external_files:
+            self._external_open_timer.start()
+
+    def _flush_external_files(self):
+        if self._is_closing or not self._pending_external_files:
+            return
+        batch = self._pending_external_files
+        self._pending_external_files = []
+        self.open_files_from_external(batch)
+
+    def open_files_from_external(self, file_paths):
+        """別プロセス（エクスプローラー起動等）から渡されたファイルをファイル名昇順のタブで開く"""
+        self.bring_window_to_front()
+        ordered = sorted((p for p in file_paths if p and os.path.exists(p)), key=_natural_sort_key)
+        for raw_path in ordered:
+            self.open_file_path(raw_path, skip_confirm=True)
+        if ordered:
+            self.sort_tabs_by_filename()
 
     def show_toast(self, text, duration_ms=2500):
         """操作をブロックせずに完了メッセージを表示する"""
@@ -10396,15 +10465,21 @@ class AdvancedAnnotationApp(QMainWindow):
 
 
 def _collect_startup_files(raw_args):
-    """コマンドライン引数から開くべきファイルパス一覧（絶対パス）を抽出する"""
+    """コマンドライン引数から開くべきファイルパス一覧（絶対パス）を昇順で抽出する"""
     files = []
+    seen = set()
     for raw_arg in raw_args:
         candidate = raw_arg.strip()
         if not candidate:
             continue
         if candidate.startswith("-") and not os.path.exists(candidate):
             continue
-        files.append(os.path.abspath(candidate))
+        abs_path = os.path.abspath(candidate)
+        norm = os.path.normcase(abs_path)
+        if norm not in seen:
+            seen.add(norm)
+            files.append(abs_path)
+    files.sort(key=_natural_sort_key)
     return files
 
 
@@ -10420,6 +10495,31 @@ def _try_send_to_existing_instance(server_name, file_paths, timeout_ms=400):
     sock.waitForBytesWritten(1000)
     sock.disconnectFromServer()
     return True
+
+
+def _acquire_single_instance_lock(lock_path, server_name, file_paths, wait_seconds=5.0):
+    """複数ファイル同時起動時のレースコンディションを防ぐOS排他ロックを取得する。
+    既に起動中の別インスタンスへ転送できたら None を返す。"""
+    lock = QLockFile(lock_path)
+    lock.setStaleLockTime(30000)
+    if lock.tryLock(0):
+        return lock
+
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        if _try_send_to_existing_instance(server_name, file_paths, timeout_ms=250):
+            return None
+        if lock.tryLock(0):
+            return lock
+        time.sleep(0.06)
+
+    # 一定時間接続できなければ異常終了残骸とみなして解除を試みる
+    lock.removeStaleLockFile()
+    if lock.tryLock(0):
+        return lock
+    if _try_send_to_existing_instance(server_name, file_paths, timeout_ms=400):
+        return None
+    return lock
 
 
 def _setup_single_instance_server(server_name, window):
@@ -10447,6 +10547,7 @@ def _setup_single_instance_server(server_name, window):
                     return
                 done[0] = True
                 try:
+                    collected = []
                     for line in raw_text.splitlines():
                         line = line.strip()
                         if not line:
@@ -10454,7 +10555,9 @@ def _setup_single_instance_server(server_name, window):
                         data = json.loads(line)
                         files = data.get("files", []) if isinstance(data, dict) else []
                         if isinstance(files, list):
-                            window.open_files_from_external(files)
+                            collected.extend(files)
+                    if collected or raw_text:
+                        window.queue_external_files(collected)
                 except Exception:
                     pass
                 finally:
@@ -10483,8 +10586,11 @@ if __name__ == "__main__":
 
     startup_files = _collect_startup_files(app.arguments()[1:])
 
-    # 既に起動しているインスタンスがあれば、新しいタブで開くよう依頼して終了する
-    if _try_send_to_existing_instance(SINGLE_INSTANCE_SERVER_NAME, startup_files):
+    # OS排他ロックで複数ファイル同時起動時の別ウィンドウ分裂を確実に防止する
+    instance_lock = _acquire_single_instance_lock(
+        SINGLE_INSTANCE_LOCK_PATH, SINGLE_INSTANCE_SERVER_NAME, startup_files
+    )
+    if instance_lock is None:
         sys.exit(0)
 
     window = AdvancedAnnotationApp()
@@ -10494,6 +10600,8 @@ if __name__ == "__main__":
         if _is_qt_alive(instance_server):
             instance_server.close()
         QLocalServer.removeServer(SINGLE_INSTANCE_SERVER_NAME)
+        if instance_lock.isLocked():
+            instance_lock.unlock()
 
     app.aboutToQuit.connect(_cleanup_instance_server)
     window.showMaximized()
