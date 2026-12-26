@@ -6942,7 +6942,7 @@ class HelpCenterDialog(QDialog):
             "#6A1B9A",
             [
                 ("📑 複数ページPDF", "移動方法 ▾", "複数ページPDFは初期状態で全ページを縦に並べた連続スクロール表示で滑らかに移動・注釈できます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、連続スクロール・ボタン/番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べます。設定を次回も使う場合は「⚙️ 設定保存」ボタンを押してください。"),
-                ("⚙️ 設定の保存", "ステータスバー / メニュー", "設定は自動保存されません。ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイルや、線色・文字色・塗色・太さ・フォント等の描画初期設定を次回以降も引き継ぎたい場合は、画面右下の「⚙️ 設定保存」ボタン、「ファイル」→「⚙️ 設定を保存」、または「移動方法 ▾」→「⚙️ 設定を保存」をクリックしてください（アプリと同じフォルダの HandwrittenImageMiya_settings.json に保存されます）。"),
+                ("⚙️ 設定の保存", "ツールバー / ステータスバー / メニュー", "設定は自動保存されません。ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイルや、線色・文字色・塗色・太さ・フォント等の描画初期設定を次回以降も引き継ぎたい場合は、ツールバー右端または画面右下の「⚙️ 設定保存」ボタン、「ファイル」→「⚙️ 設定を保存」、または「移動方法 ▾」→「⚙️ 設定を保存」をクリックしてください（アプリと同じフォルダの HandwrittenImageMiya_settings.json に保存されます）。"),
                 ("💾 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "JPG・PNG・PDFで保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
                 ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
                 ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
@@ -8923,6 +8923,14 @@ class AdvancedAnnotationApp(QMainWindow):
         self.page_nav_btn_action = toolbar1.addWidget(self.page_nav_btn)
         self.page_nav_btn_action.setVisible(False)
 
+        toolbar1.addSeparator()
+
+        self.toolbar_save_settings_btn = QToolButton(self)
+        self.toolbar_save_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toolbar_save_settings_btn.clicked.connect(lambda: self.save_app_settings(notify=True))
+        self._update_save_settings_button_ui()
+        toolbar1.addWidget(self.toolbar_save_settings_btn)
+
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
 
         # ＝＝＝ 2段目のツールバー（描画ツール、色、太さ・サイズ） ＝＝＝
@@ -9370,28 +9378,39 @@ class AdvancedAnnotationApp(QMainWindow):
             return False
 
     def _update_save_settings_button_ui(self):
-        """未保存の設定変更があるかどうかに応じて設定保存ボタンの表示を更新する"""
-        btn = getattr(self, "status_save_settings_btn", None)
-        if not _is_qt_alive(btn):
-            return
+        """未保存の設定変更があるかどうかに応じて設定保存ボタン・メニューの表示を同期更新する"""
         base_tip = f"現在の表示・移動方法・履歴・描画初期設定をアプリと同じ場所へ保存します\n{get_settings_file_path()}"
         if self._settings_dirty:
-            btn.setText("⚙️ 設定保存 ●")
-            btn.setToolTip(f"{base_tip}\n（未保存の設定変更があります）")
-            btn.setStyleSheet(
+            btn_text = "⚙️ 設定保存 ●"
+            act_text = "⚙️ 設定を保存 ●"
+            tip = f"{base_tip}\n（未保存の設定変更があります）"
+            style = (
                 "QToolButton { background-color: #EBF4FC; border: 1px solid #005FB8; "
                 "border-radius: 3px; color: #005FB8; font-size: 8.5pt; font-weight: bold; "
                 "padding: 1px 7px; min-height: 18px; }"
                 "QToolButton:hover { background-color: #DCEBFA; border-color: #004A94; color: #004A94; }"
             )
         else:
-            btn.setText("⚙️ 設定保存")
-            btn.setToolTip(base_tip)
-            btn.setStyleSheet(
+            btn_text = "⚙️ 設定保存"
+            act_text = "⚙️ 設定を保存"
+            tip = base_tip
+            style = (
                 "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; "
                 "border-radius: 3px; color: #163B65; font-size: 8.5pt; padding: 1px 7px; min-height: 18px; }"
                 "QToolButton:hover { background-color: #E3EEF9; border-color: #005FB8; color: #005FB8; }"
             )
+
+        for attr in ("toolbar_save_settings_btn", "status_save_settings_btn"):
+            btn = getattr(self, attr, None)
+            if _is_qt_alive(btn):
+                btn.setText(btn_text)
+                btn.setToolTip(tip)
+                btn.setStyleSheet(style)
+
+        act = getattr(self, "save_settings_action", None)
+        if _is_qt_alive(act):
+            act.setText(act_text)
+            act.setToolTip(tip)
 
     def _update_app_settings(self, updates):
         """メモリ上の設定のみ更新し、実際のファイル保存は保存ボタン押下時のみ行う"""
