@@ -11363,6 +11363,219 @@ class AdvancedAnnotationApp(QMainWindow):
             state = self.pdf_page_states[self.current_pdf_page]
             self.scene.load_state_as_clean(state, is_modified=(self.current_pdf_page in self.pdf_modified_pages))
         elif self.current_pdf_doc is not None:
+            page = self.current_pdf_doc.load_page(self.current_pdf_page)
+            pixmap = render_pdf_page_to_pixmap(page)
+            self.scene.set_background(pixmap, reset_stamp_counter=False)
+        self.fit_to_view()
+        self.update_ui_state()
+
+    def _build_page_nav_menu(self, parent=None):
+        """複数ページPDFの移動方法を選択できる共通メニューを構築する"""
+        menu = QMenu("複数ページの移動方法", parent)
+        self.page_wheel_group = QActionGroup(self)
+        self.page_wheel_group.setExclusive(True)
+        self.page_wheel_actions = {}
+        wheel_options = [
+            ("continuous", "連続スクロール（縦に並べて表示）"),
+            ("none", "ボタン / 番号指定のみ（1ページ表示）"),
+            ("edge", "スクロール端でホイール移動（1ページ表示）"),
+            ("alt", "Alt + ホイールでページ移動（1ページ表示）"),
+            ("always", "ホイールで常にページ移動（1ページ表示）"),
+        ]
+        for mode_id, label in wheel_options:
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(self.pdf_nav_wheel_mode == mode_id)
+            act.triggered.connect(lambda checked=False, m=mode_id: self.set_pdf_nav_wheel_mode(m))
+            self.page_wheel_group.addAction(act)
+            menu.addAction(act)
+            self.page_wheel_actions[mode_id] = act
+
+        menu.addSeparator()
+
+        self.pdf_thumbnails_action = QAction("左側にサムネイル一覧を表示", menu)
+        self.pdf_thumbnails_action.setCheckable(True)
+        self.pdf_thumbnails_action.setChecked(self.pdf_nav_thumbnails)
+        self.pdf_thumbnails_action.triggered.connect(self.set_pdf_nav_thumbnails)
+        menu.addAction(self.pdf_thumbnails_action)
+
+        self.pdf_page_keys_action = QAction("PageUp / PageDown キーで移動", menu)
+        self.pdf_page_keys_action.setCheckable(True)
+        self.pdf_page_keys_action.setChecked(self.pdf_nav_page_keys)
+        self.pdf_page_keys_action.triggered.connect(self.set_pdf_nav_page_keys)
+        menu.addAction(self.pdf_page_keys_action)
+
+        if hasattr(self, "save_settings_action"):
+            menu.addSeparator()
+            menu.addAction(self.save_settings_action)
+        return menu
+
+    def set_pdf_nav_wheel_mode(self, mode, persist=True):
+        if mode not in ALLOWED_PDF_NAV_WHEEL_MODES:
+            mode = "continuous"
+        prev_mode = self.pdf_nav_wheel_mode
+        self.pdf_nav_wheel_mode = mode
+        if persist:
+            self._update_app_settings({"pdf_nav_wheel_mode": mode})
+        if hasattr(self, "page_wheel_actions"):
+            for m, act in self.page_wheel_actions.items():
+                act.blockSignals(True)
+                act.setChecked(m == mode)
+                act.blockSignals(False)
+
+        # 開いている全複数ページタブを連続モード <-> 単ページモードへ安全に同期
+        if (prev_mode == "continuous") != (mode == "continuous"):
+            for i in range(self.doc_tabs.count()):
+                w = self.doc_tabs.widget(i)
+                tab = self._tab_map.get(w)
+                if tab is None or tab.total_page_count() <= 1:
+                    continue
+                if mode == "continuous" and not tab.is_continuous_active:
+                    self._enter_continuous_mode(tab)
+                elif mode != "continuous" and tab.is_continuous_active:
+                    self._exit_continuous_mode(tab)
+
+        self.update_ui_state()
+        labels = {
+            "continuous": "連続スクロール（縦に並べて表示）",
+            "none": "ボタン / 番号指定のみ",
+            "edge": "スクロール端でホイール移動",
+            "alt": "Alt + ホイールでページ移動",
+            "always": "ホイールで常にページ移動",
+        }
+        self.show_toast(f"ページ移動方法: {labels[mode]}", 1800)
+
+    def set_pdf_nav_thumbnails(self, enabled):
+        val = bool(enabled)
+        self.pdf_nav_thumbnails = val
+        self._update_app_settings({"pdf_nav_thumbnails": val})
+        if hasattr(self, "pdf_thumbnails_action"):
+            self.pdf_thumbnails_action.blockSignals(True)
+            self.pdf_thumbnails_action.setChecked(val)
+            self.pdf_thumbnails_action.blockSignals(False)
+        self.update_ui_state()
+        msg = "サムネイル一覧を表示しました" if val else "サムネイル一覧を隠しました"
+        self.show_toast(msg, 1500)
+
+    def set_pdf_nav_page_keys(self, enabled):
+        val = bool(enabled)
+        self.pdf_nav_page_keys = val
+        self._update_app_settings({"pdf_nav_page_keys": val})
+        if hasattr(self, "pdf_page_keys_action"):
+            self.pdf_page_keys_action.blockSignals(True)
+            self.pdf_page_keys_action.setChecked(val)
+            self.pdf_page_keys_action.blockSignals(False)
+        msg = "PageUp / PageDown でのページ移動を有効にしました" if val else "PageUp / PageDown でのページ移動を無効にしました"
+        self.show_toast(msg, 1500)
+
+    def go_to_page(self, page_index):
+        """指定された0始まりページ番号へ移動する"""
+        total = self._total_page_count()
+        if total <= 0:
+            return
+        target = max(0, min(total - 1, int(page_index)))
+        tab = self._active_doc_tab
+        if tab is not None and tab.is_continuous_active:
+            tab.current_pdf_page = target
+            self._scroll_to_continuous_page(tab, target)
+            self.update_ui_state()
+            return
+        if target != self.current_pdf_page:
+            self._stash_current_pdf_page_state()
+            self.current_pdf_page = target
+            self.load_pdf_page()
+
+    def change_page(self, delta):
+        total = self._total_page_count()
+        if total <= 0:
+            return
+        new_page = self.current_pdf_page + delta
+        if 0 <= new_page < total:
+            tab = self._active_doc_tab
+            if tab is not None and tab.is_continuous_active:
+                tab.current_pdf_page = new_page
+                self._scroll_to_continuous_page(tab, new_page)
+                self.update_ui_state()
+                return
+            self._stash_current_pdf_page_state()
+            self.current_pdf_page = new_page
+            self.load_pdf_page()
+            v_bar = self.view.verticalScrollBar() if _is_qt_alive(self.view) else None
+            if v_bar is not None:
+                v_bar.setValue(v_bar.minimum() if delta > 0 else v_bar.maximum())
+
+    def jump_to_pdf_page(self):
+        total = self._total_page_count()
+        if total <= 1:
+            return
+        val, ok = QInputDialog.getInt(
+            self, "ページ移動", f"移動先のページ番号を入力してください (1〜{total}):",
+            self.current_pdf_page + 1, 1, total, 1
+        )
+        if ok and (val - 1) != self.current_pdf_page:
+            self.go_to_page(val - 1)
+
+    def insert_image(self):
+        """外部画像またはPDFページを注釈としてキャンバスの中に挿入する"""
+        default_dir = self.current_dir if self.current_dir else os.path.expanduser("~")
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "挿入する画像またはPDFを選択", default_dir,
+            "Images/PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf)"
+        )
+        if file_path:
+            self._insert_image_from_path(file_path)
+
+    def _insert_image_from_path(self, file_path):
+        ext = os.path.splitext(file_path)[1].lower()
+        pixmap = None
+
+        try:
+            if ext == ".pdf":
+                doc = _get_pymupdf().open(file_path)
+                try:
+                    if doc.needs_pass:
+                        pw, ok = QInputDialog.getText(
+                            self, "パスワード保護されたPDF", "PDFのパスワードを入力してください:",
+                            QLineEdit.EchoMode.Password
+                        )
+                        if not ok or not doc.authenticate(pw):
+                            if ok:
+                                QMessageBox.warning(self, "エラー", "パスワードが正しくありません。")
+                            return
+                    if len(doc) > 0:
+                        page_num = 0
+                        if len(doc) > 1:
+                            val, ok = QInputDialog.getInt(
+                                self, "ページ選択", f"挿入するPDFのページ番号を入力してください (1-{len(doc)}):",
+                                1, 1, len(doc), 1
+                            )
+                            if ok:
+                                page_num = val - 1
+                            else:
+                                return
+                        page = doc.load_page(page_num)
+                        pixmap = render_pdf_page_to_pixmap(page)
+                finally:
+                    doc.close()
+            else:
+                reader = QImageReader(file_path)
+                reader.setAutoTransform(True)
+                image = reader.read()
+                if not image.isNull():
+                    pixmap = QPixmap.fromImage(image)
+
+            if pixmap and not pixmap.isNull():
+                self._insert_pixmap_annotation(pixmap)
+            else:
+                QMessageBox.warning(self, "エラー", "ファイルの読み込みに失敗しました。")
+        except Exception as e:
+            QMessageBox.critical(self, "エラー", f"画像の挿入中にエラーが発生しました。\n{e}")
+
+    def _insert_pixmap_annotation(self, pixmap, scene_pos=None):
+        if scene_pos is None:
+            view_rect = self.view.viewport().rect()
+            scene_pos = self.view.mapToScene(view_rect.center())
+
         w = float(pixmap.width())
         h = float(pixmap.height())
         max_size = 320.0
