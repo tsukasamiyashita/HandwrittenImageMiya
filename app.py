@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
     QComboBox, QWidget, QSizePolicy, QDialog, QVBoxLayout, QTextBrowser,
     QPushButton, QHBoxLayout, QStatusBar, QFormLayout, QSpinBox,
     QDialogButtonBox, QLineEdit, QTextEdit, QCheckBox, QToolButton, QFrame,
-    QTabWidget, QRadioButton, QGroupBox
+    QTabWidget, QRadioButton, QGroupBox, QListWidget, QListWidgetItem, QListView
 )
 from PyQt6.QtGui import (
     QPixmap, QImage, QPainter, QPen, QColor, QPolygonF, QFont, QAction,
@@ -869,6 +869,7 @@ class CustomGraphicsView(QGraphicsView):
     zoomChanged = pyqtSignal(float)
     fileDropped = pyqtSignal(str, bool)  # (path, insert_as_annotation)
     filesDropped = pyqtSignal(list, bool)  # (paths, insert_as_annotation)
+    pageWheelRequested = pyqtSignal(int)  # (-1: 前ページ, +1: 次ページ)
 
     MIN_ZOOM = 0.05
     MAX_ZOOM = 20.0
@@ -893,6 +894,13 @@ class CustomGraphicsView(QGraphicsView):
         self._pan_start_pos = None
         self._saved_drag_mode = QGraphicsView.DragMode.NoDrag
         self._saved_cursor = Qt.CursorShape.ArrowCursor
+        self._wheel_nav_mode = "none"  # none / edge / alt / always
+        self._has_multi_pages = False
+        self._last_page_wheel_time = 0.0
+
+    def set_page_wheel_config(self, mode, has_multi_pages):
+        self._wheel_nav_mode = mode if mode in ("none", "edge", "alt", "always") else "none"
+        self._has_multi_pages = bool(has_multi_pages)
 
     def current_zoom(self):
         t = self.transform()
@@ -933,6 +941,40 @@ class CustomGraphicsView(QGraphicsView):
             if h_bar:
                 h_bar.setValue(h_bar.value() - angle)
             event.accept()
+
+        # Alt + ホイール、または常時ホイールモードでのページ移動
+        elif self._has_multi_pages and (
+            (self._wheel_nav_mode == "alt" and (modifiers & Qt.KeyboardModifier.AltModifier))
+            or self._wheel_nav_mode == "always"
+        ):
+            angle = event.angleDelta().y()
+            if angle != 0:
+                now = time.monotonic()
+                if now - self._last_page_wheel_time >= 0.18:
+                    self._last_page_wheel_time = now
+                    self.pageWheelRequested.emit(-1 if angle > 0 else 1)
+            event.accept()
+
+        # スクロール端到達時のホイールで自動ページ移動
+        elif self._has_multi_pages and self._wheel_nav_mode == "edge":
+            angle = event.angleDelta().y()
+            v_bar = self.verticalScrollBar()
+            at_top = (v_bar is None) or (v_bar.maximum() <= v_bar.minimum()) or (v_bar.value() <= v_bar.minimum())
+            at_bottom = (v_bar is None) or (v_bar.maximum() <= v_bar.minimum()) or (v_bar.value() >= v_bar.maximum())
+            if angle > 0 and at_top:
+                now = time.monotonic()
+                if now - self._last_page_wheel_time >= 0.22:
+                    self._last_page_wheel_time = now
+                    self.pageWheelRequested.emit(-1)
+                event.accept()
+            elif angle < 0 and at_bottom:
+                now = time.monotonic()
+                if now - self._last_page_wheel_time >= 0.22:
+                    self._last_page_wheel_time = now
+                    self.pageWheelRequested.emit(1)
+                event.accept()
+            else:
+                super().wheelEvent(event)
 
         else:
             super().wheelEvent(event)
@@ -6663,7 +6705,7 @@ class HelpCenterDialog(QDialog):
             "#F5EFFA",
             "#6A1B9A",
             [
-                ("📑 複数ページPDF", "前/次ページ", "ページを切り替えても各ページの注釈が保持されます。ページ番号表示をクリックすると指定ページへ直接ジャンプできます。"),
+                ("📑 複数ページPDF", "移動方法 ▾", "ページを切り替えても各ページの注釈が保持されます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、ボタン・番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べます。"),
                 ("💾 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "JPG・PNG・PDFで保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
                 ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
                 ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
@@ -6726,6 +6768,7 @@ class HelpCenterDialog(QDialog):
                 ("Ctrl + + / Ctrl + -", "拡大 / 縮小"),
                 ("Ctrl + 0 / Ctrl + 9", "100%表示 / 画面サイズに合わせる"),
                 ("Ctrl + G", "位置合わせ用の補助グリッド表示を切り替え"),
+                ("PageUp / PageDown", "複数ページPDF / プロジェクトの前・次ページへ移動（表示メニューでON/OFF可）"),
                 ("Shift + ドラッグ描画", "線・矢印を水平/垂直/45°固定、図形を正方形/正円に固定"),
                 ("ダブルクリック", "文字・吹き出し・連番スタンプの内容をその場で編集"),
                 ("Ctrl + ファイルドロップ", "ドロップした画像を注釈として既存キャンバス内へ挿入"),
@@ -7062,6 +7105,194 @@ class HelpCenterDialog(QDialog):
         return guide_hits, sc_hits, tips_hits
 
 
+class PageThumbnailPanel(QFrame):
+    """複数ページPDF / プロジェクトのページ一覧サムネイルパネル（遅延描画・キャッシュ付き）"""
+    pageSelected = pyqtSignal(int)
+    closeRequested = pyqtSignal()
+
+    THUMB_W = 92
+    THUMB_H = 118
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(138)
+        self.setStyleSheet(
+            "PageThumbnailPanel { background-color: #F7F9FC; border-right: 1px solid #D0D4DA; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        header = QFrame(self)
+        header.setStyleSheet(
+            "QFrame { background-color: #FFFFFF; border-bottom: 1px solid #E0E4EA; }"
+        )
+        h_layout = QHBoxLayout(header)
+        h_layout.setContentsMargins(8, 4, 4, 4)
+        self.title_label = QLabel("ページ", header)
+        self.title_label.setStyleSheet("border: none; font-size: 9pt; font-weight: bold; color: #163B65;")
+        close_btn = QToolButton(header)
+        close_btn.setText("×")
+        close_btn.setToolTip("サムネイル一覧を隠す")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            "QToolButton { border: none; color: #666666; font-size: 10pt; font-weight: bold; padding: 0px 4px; min-height: 16px; }"
+            "QToolButton:hover { background-color: #E2E6EC; color: #222222; border-radius: 3px; }"
+        )
+        close_btn.clicked.connect(self.closeRequested.emit)
+        h_layout.addWidget(self.title_label, 1)
+        h_layout.addWidget(close_btn)
+        layout.addWidget(header)
+
+        self.list_widget = QListWidget(self)
+        self.list_widget.setViewMode(QListView.ViewMode.IconMode)
+        self.list_widget.setFlow(QListView.Flow.TopToBottom)
+        self.list_widget.setWrapping(False)
+        self.list_widget.setMovement(QListView.Movement.Static)
+        self.list_widget.setResizeMode(QListView.ResizeMode.Adjust)
+        self.list_widget.setIconSize(QSize(self.THUMB_W, self.THUMB_H))
+        self.list_widget.setSpacing(6)
+        self.list_widget.setUniformItemSizes(False)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.setStyleSheet(
+            "QListWidget { background-color: #F7F9FC; border: none; outline: none; padding: 4px; }"
+            "QListWidget::item { background-color: #FFFFFF; border: 1px solid #D5DBE2; border-radius: 4px; "
+            "  padding: 4px; color: #222222; font-size: 8pt; }"
+            "QListWidget::item:hover { background-color: #EEF4FB; border-color: #7AAEE0; }"
+            "QListWidget::item:selected { background-color: #DCEBFA; border: 2px solid #005FB8; color: #00458A; font-weight: bold; }"
+        )
+        self.list_widget.currentRowChanged.connect(self._on_row_changed)
+        layout.addWidget(self.list_widget, 1)
+
+        placeholder_pix = QPixmap(self.THUMB_W, int(self.THUMB_H * 0.72))
+        placeholder_pix.fill(QColor("#F1F4F8"))
+        self._placeholder_icon = QIcon(placeholder_pix)
+
+        self._tab = None
+        self._syncing = False
+        self._pending_pages = []
+        self._render_timer = QTimer(self)
+        self._render_timer.setInterval(25)
+        self._render_timer.timeout.connect(self._render_next_batch)
+
+    def _on_row_changed(self, row):
+        if self._syncing or row < 0:
+            return
+        self.pageSelected.emit(row)
+
+    def clear_panel(self):
+        self._render_timer.stop()
+        self._tab = None
+        self._pending_pages.clear()
+        self._syncing = True
+        self.list_widget.clear()
+        self._syncing = False
+
+    def _page_label(self, idx, modified_pages):
+        return f"{idx + 1} ●" if idx in modified_pages else str(idx + 1)
+
+    def _make_thumb_icon(self, pixmap):
+        if pixmap is None or pixmap.isNull():
+            return self._placeholder_icon
+        scaled = pixmap.scaled(
+            self.THUMB_W,
+            self.THUMB_H,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        return QIcon(scaled)
+
+    def _render_single_page_icon(self, tab, idx):
+        cache = tab.pdf_thumbnail_cache
+        if idx in cache:
+            return cache[idx]
+        icon = None
+        if idx in tab.pdf_page_states:
+            bg = tab.pdf_page_states[idx].get("bg_pixmap")
+            if isinstance(bg, QPixmap) and not bg.isNull():
+                icon = self._make_thumb_icon(bg)
+        elif tab.current_pdf_doc is not None and 0 <= idx < len(tab.current_pdf_doc):
+            try:
+                page = tab.current_pdf_doc.load_page(idx)
+                pix = render_pdf_page_to_pixmap(page, target_dpi=36.0, max_dim=260)
+                icon = self._make_thumb_icon(pix)
+            except Exception:
+                icon = self._placeholder_icon
+        if icon is None:
+            icon = self._placeholder_icon
+        else:
+            cache[idx] = icon
+        return icon
+
+    def _render_next_batch(self):
+        tab = self._tab
+        if tab is None or not _is_qt_alive(tab.scene) or not self._pending_pages:
+            self._render_timer.stop()
+            return
+        for _ in range(2):
+            if not self._pending_pages:
+                break
+            idx = self._pending_pages.pop(0)
+            if idx < 0 or idx >= self.list_widget.count():
+                continue
+            item = self.list_widget.item(idx)
+            if item is not None:
+                icon = self._render_single_page_icon(tab, idx)
+                item.setIcon(icon)
+        if not self._pending_pages:
+            self._render_timer.stop()
+
+    def sync_tab(self, tab):
+        """現在のアクティブタブとサムネイル一覧を高速同期する"""
+        if tab is None or not _is_qt_alive(tab.scene):
+            self.clear_panel()
+            return
+        total = tab.total_page_count()
+        if total <= 1:
+            self.clear_panel()
+            return
+
+        need_rebuild = (self._tab is not tab) or (self.list_widget.count() != total)
+        self._tab = tab
+        self.title_label.setText(f"ページ ({total})")
+
+        self._syncing = True
+        try:
+            if need_rebuild:
+                self._render_timer.stop()
+                self.list_widget.clear()
+                self._pending_pages.clear()
+                cache = tab.pdf_thumbnail_cache
+                for i in range(total):
+                    icon = cache.get(i, self._placeholder_icon)
+                    it = QListWidgetItem(icon, self._page_label(i, tab.pdf_modified_pages))
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.list_widget.addItem(it)
+                    if i not in cache:
+                        self._pending_pages.append(i)
+                # 現在表示中のページ周辺を最優先で描画する
+                cur = max(0, min(total - 1, tab.current_pdf_page))
+                self._pending_pages.sort(key=lambda idx: abs(idx - cur))
+                if self._pending_pages:
+                    self._render_timer.start()
+            else:
+                for i in range(total):
+                    it = self.list_widget.item(i)
+                    if it is not None:
+                        lbl = self._page_label(i, tab.pdf_modified_pages)
+                        if it.text() != lbl:
+                            it.setText(lbl)
+
+            cur = max(0, min(total - 1, tab.current_pdf_page))
+            if self.list_widget.currentRow() != cur:
+                self.list_widget.setCurrentRow(cur)
+                cur_item = self.list_widget.item(cur)
+                if cur_item is not None:
+                    self.list_widget.scrollToItem(cur_item)
+        finally:
+            self._syncing = False
+
+
 class DocumentTab:
     """1つのタブごとに独立したキャンバス・注釈・PDF・保存状態を保持する管理クラス"""
     def __init__(self, scene, view):
@@ -7072,6 +7303,7 @@ class DocumentTab:
         self.virtual_page_count = 0
         self.pdf_page_states = {}
         self.pdf_modified_pages = set()
+        self.pdf_thumbnail_cache = {}
         self.current_filename = ""
         self.current_dir = ""
         self.current_ext = ""
@@ -7159,13 +7391,31 @@ class AdvancedAnnotationApp(QMainWindow):
         self._last_canvas_text = None
         self._last_window_title = None
 
+        self.pdf_nav_wheel_mode = self.settings.value("pdf_nav_wheel_mode", "none", type=str)
+        if self.pdf_nav_wheel_mode not in ("none", "edge", "alt", "always"):
+            self.pdf_nav_wheel_mode = "none"
+        self.pdf_nav_thumbnails = self.settings.value("pdf_nav_thumbnails", False, type=bool)
+        self.pdf_nav_page_keys = self.settings.value("pdf_nav_page_keys", True, type=bool)
+
         central_container = QWidget(self)
         central_layout = QVBoxLayout(central_container)
         central_layout.setContentsMargins(0, 0, 0, 0)
         central_layout.setSpacing(0)
 
+        workspace_row = QWidget(central_container)
+        workspace_layout = QHBoxLayout(workspace_row)
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(0)
+
+        # 複数ページPDF用サムネイル一覧パネル（設定ONかつ複数ページ時のみ表示）
+        self.thumbnail_panel = PageThumbnailPanel(workspace_row)
+        self.thumbnail_panel.pageSelected.connect(self.go_to_page)
+        self.thumbnail_panel.closeRequested.connect(lambda: self.set_pdf_nav_thumbnails(False))
+        self.thumbnail_panel.hide()
+        workspace_layout.addWidget(self.thumbnail_panel)
+
         # 複数ファイル用タブウィジェット
-        self.doc_tabs = QTabWidget(central_container)
+        self.doc_tabs = QTabWidget(workspace_row)
         self.doc_tabs.setDocumentMode(True)
         self.doc_tabs.setTabsClosable(True)
         self.doc_tabs.setMovable(True)
@@ -7187,7 +7437,8 @@ class AdvancedAnnotationApp(QMainWindow):
         add_tab_btn.clicked.connect(lambda: self.new_empty_tab(switch=True))
         self.doc_tabs.setCornerWidget(add_tab_btn, Qt.Corner.TopRightCorner)
 
-        central_layout.addWidget(self.doc_tabs, 1)
+        workspace_layout.addWidget(self.doc_tabs, 1)
+        central_layout.addWidget(workspace_row, 1)
 
         self.quick_hint_bar = self._build_quick_hint_bar(central_container)
         central_layout.addWidget(self.quick_hint_bar)
@@ -7382,6 +7633,7 @@ class AdvancedAnnotationApp(QMainWindow):
         new_scene.cropSelectionChanged.connect(lambda has_v, t=tab: self._on_tab_crop_selection_changed(t, has_v))
         new_view.zoomChanged.connect(lambda z, t=tab: self._on_tab_zoom_changed(t, z))
         new_view.filesDropped.connect(self._on_files_dropped)
+        new_view.pageWheelRequested.connect(lambda d, t=tab: self._on_tab_page_wheel(t, d))
 
         idx = self.doc_tabs.addTab(new_view, self._escape_tab_label(tab.display_title()))
         if self._active_doc_tab is None or switch:
@@ -7413,7 +7665,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 self._safe_disconnect_signal(sig)
         vw = tab.view
         if _is_qt_alive(vw):
-            for sig in (vw.zoomChanged, vw.fileDropped, vw.filesDropped):
+            for sig in (vw.zoomChanged, vw.fileDropped, vw.filesDropped, vw.pageWheelRequested):
                 self._safe_disconnect_signal(sig)
 
     def _on_tab_selection_changed(self, tab):
@@ -7447,6 +7699,11 @@ class AdvancedAnnotationApp(QMainWindow):
         if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.view):
             return
         self._on_zoom_changed(zoom_factor)
+
+    def _on_tab_page_wheel(self, tab, delta):
+        if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.scene):
+            return
+        self.change_page(delta)
 
     def _tab_index_of(self, tab):
         return self.doc_tabs.indexOf(tab.view) if tab is not None else -1
@@ -7647,6 +7904,7 @@ class AdvancedAnnotationApp(QMainWindow):
             tab.virtual_page_count = 0
             tab.pdf_page_states.clear()
             tab.pdf_modified_pages.clear()
+            tab.pdf_thumbnail_cache.clear()
 
     def _confirm_discard_tab(self, tab):
         if tab is None:
@@ -7677,6 +7935,7 @@ class AdvancedAnnotationApp(QMainWindow):
         if not self._confirm_discard_tab(tab):
             return False
 
+        self.thumbnail_panel.clear_panel()
         self._close_tab_pdf(tab)
         self._disconnect_tab_signals(tab)
         old_scene = tab.scene
@@ -7857,6 +8116,15 @@ class AdvancedAnnotationApp(QMainWindow):
                     self._step_pen_width(1)
                     event.accept()
                     return
+                if self.pdf_nav_page_keys and self._total_page_count() > 1:
+                    if key == Qt.Key.Key_PageUp:
+                        self.change_page(-1)
+                        event.accept()
+                        return
+                    if key == Qt.Key.Key_PageDown:
+                        self.change_page(1)
+                        event.accept()
+                        return
         super().keyPressEvent(event)
 
     def _select_line_combo_type(self, line_type):
@@ -8214,6 +8482,10 @@ class AdvancedAnnotationApp(QMainWindow):
         self.hint_bar_action.triggered.connect(self.toggle_quick_hint_bar)
         view_menu.addAction(self.hint_bar_action)
 
+        # 複数ページPDFのページ移動方法サブメニュー（ツールバーのボタンと同一メニューを共有）
+        self.page_nav_menu = self._build_page_nav_menu(self)
+        view_menu.addMenu(self.page_nav_menu)
+
         view_menu.addSeparator()
 
         next_tab_act = QAction("次のタブへ切り替え", self)
@@ -8370,6 +8642,14 @@ class AdvancedAnnotationApp(QMainWindow):
         self.next_page_action.triggered.connect(lambda: self.change_page(1))
         self.next_page_action.setEnabled(False)
         toolbar1.addAction(self.next_page_action)
+
+        self.page_nav_btn = QToolButton(self)
+        self.page_nav_btn.setText("移動方法 ▾")
+        self.page_nav_btn.setToolTip("複数ページの移動方法（サムネイル・ホイール・キー）を選択")
+        self.page_nav_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.page_nav_btn.setMenu(self.page_nav_menu)
+        self.page_nav_btn_action = toolbar1.addWidget(self.page_nav_btn)
+        self.page_nav_btn_action.setVisible(False)
 
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
 
@@ -8732,6 +9012,7 @@ class AdvancedAnnotationApp(QMainWindow):
             self.save_all_tabs_action.setEnabled(has_any_content)
 
         total = self._total_page_count()
+        has_multi = total > 1
         if total > 0:
             self.prev_page_action.setEnabled(self.current_pdf_page > 0)
             self.next_page_action.setEnabled(self.current_pdf_page < total - 1)
@@ -8741,6 +9022,20 @@ class AdvancedAnnotationApp(QMainWindow):
             self.prev_page_action.setEnabled(False)
             self.next_page_action.setEnabled(False)
             self.page_jump_action.setVisible(False)
+
+        if hasattr(self, "page_nav_btn_action"):
+            self.page_nav_btn_action.setVisible(has_multi)
+        if _is_qt_alive(self.view):
+            self.view.set_page_wheel_config(self.pdf_nav_wheel_mode, has_multi)
+        if hasattr(self, "thumbnail_panel") and _is_qt_alive(self.thumbnail_panel):
+            if self.pdf_nav_thumbnails and has_multi:
+                self.thumbnail_panel.sync_tab(self._active_doc_tab)
+                if not self.thumbnail_panel.isVisible():
+                    self.thumbnail_panel.show()
+            else:
+                self.thumbnail_panel.hide()
+                if not has_multi:
+                    self.thumbnail_panel.clear_panel()
 
         self.update_window_title()
 
@@ -9603,6 +9898,93 @@ class AdvancedAnnotationApp(QMainWindow):
         self.fit_to_view()
         self.update_ui_state()
 
+    def _build_page_nav_menu(self, parent=None):
+        """複数ページPDFの移動方法を選択できる共通メニューを構築する"""
+        menu = QMenu("複数ページの移動方法", parent)
+        self.page_wheel_group = QActionGroup(self)
+        self.page_wheel_group.setExclusive(True)
+        self.page_wheel_actions = {}
+        wheel_options = [
+            ("none", "ボタン / 番号指定のみ（標準）"),
+            ("edge", "スクロール端でホイール移動"),
+            ("alt", "Alt + ホイールでページ移動"),
+            ("always", "ホイールで常にページ移動"),
+        ]
+        for mode_id, label in wheel_options:
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(self.pdf_nav_wheel_mode == mode_id)
+            act.triggered.connect(lambda checked=False, m=mode_id: self.set_pdf_nav_wheel_mode(m))
+            self.page_wheel_group.addAction(act)
+            menu.addAction(act)
+            self.page_wheel_actions[mode_id] = act
+
+        menu.addSeparator()
+
+        self.pdf_thumbnails_action = QAction("左側にサムネイル一覧を表示", menu)
+        self.pdf_thumbnails_action.setCheckable(True)
+        self.pdf_thumbnails_action.setChecked(self.pdf_nav_thumbnails)
+        self.pdf_thumbnails_action.triggered.connect(self.set_pdf_nav_thumbnails)
+        menu.addAction(self.pdf_thumbnails_action)
+
+        self.pdf_page_keys_action = QAction("PageUp / PageDown キーで移動", menu)
+        self.pdf_page_keys_action.setCheckable(True)
+        self.pdf_page_keys_action.setChecked(self.pdf_nav_page_keys)
+        self.pdf_page_keys_action.triggered.connect(self.set_pdf_nav_page_keys)
+        menu.addAction(self.pdf_page_keys_action)
+        return menu
+
+    def set_pdf_nav_wheel_mode(self, mode):
+        if mode not in ("none", "edge", "alt", "always"):
+            mode = "none"
+        self.pdf_nav_wheel_mode = mode
+        self.settings.setValue("pdf_nav_wheel_mode", mode)
+        if hasattr(self, "page_wheel_actions"):
+            for m, act in self.page_wheel_actions.items():
+                act.setChecked(m == mode)
+        self.update_ui_state()
+        labels = {
+            "none": "ボタン / 番号指定のみ",
+            "edge": "スクロール端でホイール移動",
+            "alt": "Alt + ホイールでページ移動",
+            "always": "ホイールで常にページ移動",
+        }
+        self.show_toast(f"ページ移動方法: {labels[mode]}", 1800)
+
+    def set_pdf_nav_thumbnails(self, enabled):
+        val = bool(enabled)
+        self.pdf_nav_thumbnails = val
+        self.settings.setValue("pdf_nav_thumbnails", val)
+        if hasattr(self, "pdf_thumbnails_action"):
+            self.pdf_thumbnails_action.blockSignals(True)
+            self.pdf_thumbnails_action.setChecked(val)
+            self.pdf_thumbnails_action.blockSignals(False)
+        self.update_ui_state()
+        msg = "サムネイル一覧を表示しました" if val else "サムネイル一覧を隠しました"
+        self.show_toast(msg, 1500)
+
+    def set_pdf_nav_page_keys(self, enabled):
+        val = bool(enabled)
+        self.pdf_nav_page_keys = val
+        self.settings.setValue("pdf_nav_page_keys", val)
+        if hasattr(self, "pdf_page_keys_action"):
+            self.pdf_page_keys_action.blockSignals(True)
+            self.pdf_page_keys_action.setChecked(val)
+            self.pdf_page_keys_action.blockSignals(False)
+        msg = "PageUp / PageDown でのページ移動を有効にしました" if val else "PageUp / PageDown でのページ移動を無効にしました"
+        self.show_toast(msg, 1500)
+
+    def go_to_page(self, page_index):
+        """指定された0始まりページ番号へ移動する"""
+        total = self._total_page_count()
+        if total <= 0:
+            return
+        target = max(0, min(total - 1, int(page_index)))
+        if target != self.current_pdf_page:
+            self._stash_current_pdf_page_state()
+            self.current_pdf_page = target
+            self.load_pdf_page()
+
     def change_page(self, delta):
         total = self._total_page_count()
         if total <= 0:
@@ -9612,6 +9994,9 @@ class AdvancedAnnotationApp(QMainWindow):
             self._stash_current_pdf_page_state()
             self.current_pdf_page = new_page
             self.load_pdf_page()
+            v_bar = self.view.verticalScrollBar() if _is_qt_alive(self.view) else None
+            if v_bar is not None:
+                v_bar.setValue(v_bar.minimum() if delta > 0 else v_bar.maximum())
 
     def jump_to_pdf_page(self):
         total = self._total_page_count()
@@ -9622,9 +10007,7 @@ class AdvancedAnnotationApp(QMainWindow):
             self.current_pdf_page + 1, 1, total, 1
         )
         if ok and (val - 1) != self.current_pdf_page:
-            self._stash_current_pdf_page_state()
-            self.current_pdf_page = val - 1
-            self.load_pdf_page()
+            self.go_to_page(val - 1)
 
     def insert_image(self):
         """外部画像またはPDFページを注釈としてキャンバスの中に挿入する"""
@@ -10901,6 +11284,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 return
 
         self._is_closing = True
+        self.thumbnail_panel.clear_panel()
         for tab in list(self._tab_map.values()):
             self._disconnect_tab_signals(tab)
             self._close_tab_pdf(tab)
