@@ -6941,8 +6941,8 @@ class HelpCenterDialog(QDialog):
             "#F5EFFA",
             "#6A1B9A",
             [
-                ("📑 複数ページPDF", "移動方法 ▾", "複数ページPDFは初期状態で全ページを縦に並べた連続スクロール表示で滑らかに移動・注釈できます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、連続スクロール・ボタン/番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べ、設定はアプリと同じ場所の HandwrittenImageMiya_settings.json に自動保存されます。"),
-                ("⚙️ 設定の保存", "ステータスバー / ファイル", "ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイルは変更時にアプリと同じフォルダの HandwrittenImageMiya_settings.json へ自動保存されます。ステータスバー右端の「⚙️ 設定保存」または「ファイル」→「⚙️ 設定を保存」を押すと、現在の線色・文字色・塗色・太さ・フォント等の描画初期設定もまとめて保存できます。"),
+                ("📑 複数ページPDF", "移動方法 ▾", "複数ページPDFは初期状態で全ページを縦に並べた連続スクロール表示で滑らかに移動・注釈できます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、連続スクロール・ボタン/番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べます。設定を次回も使う場合は「⚙️ 設定保存」ボタンを押してください。"),
+                ("⚙️ 設定の保存", "ステータスバー / メニュー", "設定は自動保存されません。ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイルや、線色・文字色・塗色・太さ・フォント等の描画初期設定を次回以降も引き継ぎたい場合は、画面右下の「⚙️ 設定保存」ボタン、「ファイル」→「⚙️ 設定を保存」、または「移動方法 ▾」→「⚙️ 設定を保存」をクリックしてください（アプリと同じフォルダの HandwrittenImageMiya_settings.json に保存されます）。"),
                 ("💾 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "JPG・PNG・PDFで保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
                 ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
                 ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
@@ -8443,7 +8443,7 @@ class AdvancedAnnotationApp(QMainWindow):
         updated = [p for p in self.recent_files if os.path.normcase(p) != os.path.normcase(norm)]
         updated.insert(0, norm)
         self.recent_files = _normalize_recent_files(updated)
-        self._update_app_settings({"recent_files": list(self.recent_files)}, persist=True)
+        self._update_app_settings({"recent_files": list(self.recent_files)})
         self._rebuild_recent_menu()
 
     def _rebuild_recent_menu(self):
@@ -8464,7 +8464,7 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def _clear_recent_files(self):
         self.recent_files.clear()
-        self._update_app_settings({"recent_files": []}, persist=True)
+        self._update_app_settings({"recent_files": []})
         self._rebuild_recent_menu()
 
     def _init_core_actions(self):
@@ -9356,6 +9356,7 @@ class AdvancedAnnotationApp(QMainWindow):
 
             if file_path is None:
                 self._settings_dirty = False
+                self._update_save_settings_button_ui()
             if notify:
                 self.show_toast(f"設定を保存しました: {os.path.basename(target)}", 2500)
             return True
@@ -9368,15 +9369,38 @@ class AdvancedAnnotationApp(QMainWindow):
                 )
             return False
 
-    def _update_app_settings(self, updates, persist=True):
-        """メモリ上の永続設定を更新し、必要に応じて専用JSONファイルへ自動保存する"""
+    def _update_save_settings_button_ui(self):
+        """未保存の設定変更があるかどうかに応じて設定保存ボタンの表示を更新する"""
+        btn = getattr(self, "status_save_settings_btn", None)
+        if not _is_qt_alive(btn):
+            return
+        base_tip = f"現在の表示・移動方法・履歴・描画初期設定をアプリと同じ場所へ保存します\n{get_settings_file_path()}"
+        if self._settings_dirty:
+            btn.setText("⚙️ 設定保存 ●")
+            btn.setToolTip(f"{base_tip}\n（未保存の設定変更があります）")
+            btn.setStyleSheet(
+                "QToolButton { background-color: #EBF4FC; border: 1px solid #005FB8; "
+                "border-radius: 3px; color: #005FB8; font-size: 8.5pt; font-weight: bold; "
+                "padding: 1px 7px; min-height: 18px; }"
+                "QToolButton:hover { background-color: #DCEBFA; border-color: #004A94; color: #004A94; }"
+            )
+        else:
+            btn.setText("⚙️ 設定保存")
+            btn.setToolTip(base_tip)
+            btn.setStyleSheet(
+                "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; "
+                "border-radius: 3px; color: #163B65; font-size: 8.5pt; padding: 1px 7px; min-height: 18px; }"
+                "QToolButton:hover { background-color: #E3EEF9; border-color: #005FB8; color: #005FB8; }"
+            )
+
+    def _update_app_settings(self, updates):
+        """メモリ上の設定のみ更新し、実際のファイル保存は保存ボタン押下時のみ行う"""
         if not hasattr(self, "_app_settings") or not isinstance(self._app_settings, dict):
             self._app_settings = self._default_app_settings_dict()
         self._app_settings.update(updates)
-        self._settings_dirty = True
-        if persist and not self._is_loading_settings:
-            return self._write_app_settings_file(self._app_settings, notify=False)
-        return False
+        if not self._is_loading_settings:
+            self._settings_dirty = True
+            self._update_save_settings_button_ui()
 
     def _apply_quick_hint_bar_ui(self, visible):
         visible = bool(visible)
@@ -9389,7 +9413,7 @@ class AdvancedAnnotationApp(QMainWindow):
     def toggle_quick_hint_bar(self, checked):
         visible = bool(checked)
         self._apply_quick_hint_bar_ui(visible)
-        self._update_app_settings({"show_quick_hint_bar": visible}, persist=True)
+        self._update_app_settings({"show_quick_hint_bar": visible})
 
     def _collect_app_settings_dict(self):
         """現在の表示・PDF移動・履歴・描画設定を保存用辞書へまとめる"""
@@ -9522,17 +9546,9 @@ class AdvancedAnnotationApp(QMainWindow):
         sb.addPermanentWidget(self.status_fit_btn)
 
         self.status_save_settings_btn = QToolButton(sb)
-        self.status_save_settings_btn.setText("⚙️ 設定保存")
-        self.status_save_settings_btn.setToolTip(
-            f"現在の表示・移動方法・描画初期設定をアプリと同じ場所へ保存します\n{get_settings_file_path()}"
-        )
         self.status_save_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.status_save_settings_btn.setStyleSheet(
-            "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; "
-            "border-radius: 3px; color: #163B65; font-size: 8.5pt; padding: 1px 7px; min-height: 18px; }"
-            "QToolButton:hover { background-color: #E3EEF9; border-color: #005FB8; color: #005FB8; }"
-        )
         self.status_save_settings_btn.clicked.connect(lambda: self.save_app_settings(notify=True))
+        self._update_save_settings_button_ui()
         sb.addPermanentWidget(self.status_save_settings_btn)
 
     def _update_cursor_coords(self, scene_pos):
@@ -9918,7 +9934,7 @@ class AdvancedAnnotationApp(QMainWindow):
         enabled = bool(checked)
         self.scene.show_grid = enabled
         self.scene.invalidate(self.scene.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
-        self._update_app_settings({"show_grid": enabled}, persist=True)
+        self._update_app_settings({"show_grid": enabled})
 
     def configure_next_stamp_number(self):
         val, ok = QInputDialog.getInt(
@@ -10375,7 +10391,7 @@ class AdvancedAnnotationApp(QMainWindow):
         if not os.path.exists(file_path):
             QMessageBox.warning(self, "エラー", f"ファイルが見つかりませんでした。\n{file_path}")
             self.recent_files = [p for p in self.recent_files if os.path.normcase(p) != os.path.normcase(file_path)]
-            self._update_app_settings({"recent_files": list(self.recent_files)}, persist=True)
+            self._update_app_settings({"recent_files": list(self.recent_files)})
             self._rebuild_recent_menu()
             return
 
@@ -10900,6 +10916,10 @@ class AdvancedAnnotationApp(QMainWindow):
         self.pdf_page_keys_action.setChecked(self.pdf_nav_page_keys)
         self.pdf_page_keys_action.triggered.connect(self.set_pdf_nav_page_keys)
         menu.addAction(self.pdf_page_keys_action)
+
+        if hasattr(self, "save_settings_action"):
+            menu.addSeparator()
+            menu.addAction(self.save_settings_action)
         return menu
 
     def set_pdf_nav_wheel_mode(self, mode, persist=True):
@@ -10908,7 +10928,7 @@ class AdvancedAnnotationApp(QMainWindow):
         prev_mode = self.pdf_nav_wheel_mode
         self.pdf_nav_wheel_mode = mode
         if persist:
-            self._update_app_settings({"pdf_nav_wheel_mode": mode}, persist=True)
+            self._update_app_settings({"pdf_nav_wheel_mode": mode})
         if hasattr(self, "page_wheel_actions"):
             for m, act in self.page_wheel_actions.items():
                 act.blockSignals(True)
@@ -10940,7 +10960,7 @@ class AdvancedAnnotationApp(QMainWindow):
     def set_pdf_nav_thumbnails(self, enabled):
         val = bool(enabled)
         self.pdf_nav_thumbnails = val
-        self._update_app_settings({"pdf_nav_thumbnails": val}, persist=True)
+        self._update_app_settings({"pdf_nav_thumbnails": val})
         if hasattr(self, "pdf_thumbnails_action"):
             self.pdf_thumbnails_action.blockSignals(True)
             self.pdf_thumbnails_action.setChecked(val)
@@ -10952,7 +10972,7 @@ class AdvancedAnnotationApp(QMainWindow):
     def set_pdf_nav_page_keys(self, enabled):
         val = bool(enabled)
         self.pdf_nav_page_keys = val
-        self._update_app_settings({"pdf_nav_page_keys": val}, persist=True)
+        self._update_app_settings({"pdf_nav_page_keys": val})
         if hasattr(self, "pdf_page_keys_action"):
             self.pdf_page_keys_action.blockSignals(True)
             self.pdf_page_keys_action.setChecked(val)
@@ -11317,25 +11337,6 @@ class AdvancedAnnotationApp(QMainWindow):
             gap = int(opts["gap"])
 
             if opts["match_size"]:
-                if direction in ("right", "left") and h2 != h1 and h2 > 0:
-                    new_w2 = max(1, int(round(w2 * (float(h1) / float(h2)))))
-                    second_pix = second_pix.scaled(
-                        new_w2, h1,
-                        Qt.AspectRatioMode.IgnoreAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                    w2, h2 = second_pix.width(), second_pix.height()
-                elif direction in ("bottom", "top") and w2 != w1 and w2 > 0:
-                    new_h2 = max(1, int(round(h2 * (float(w1) / float(w2)))))
-                    second_pix = second_pix.scaled(
-                        w1, new_h2,
-                        Qt.AspectRatioMode.IgnoreAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    )
-                    w2, h2 = second_pix.width(), second_pix.height()
-
-            if direction in ("right", "left"):
-                total_w = w1 + gap + w2
                 total_h = max(h1, h2)
                 y1 = (total_h - h1) // 2
                 y2 = (total_h - h2) // 2
@@ -12340,8 +12341,6 @@ class AdvancedAnnotationApp(QMainWindow):
                 event.ignore()
                 return
 
-        if self._settings_dirty:
-            self._write_app_settings_file(self._app_settings, notify=False)
         self._is_closing = True
         self.thumbnail_panel.clear_panel()
         for tab in list(self._tab_map.values()):
