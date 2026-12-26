@@ -182,15 +182,20 @@ def find_readme_path():
     return resource_path("README.MD")
 
 
-def render_pdf_page_to_pixmap(page, target_dpi=150.0, max_dim=3600):
-    """PDFページを高精細かつ安全にQPixmapへレンダリングする"""
+def _calc_pdf_page_pixel_size(page, target_dpi=150.0, max_dim=3600):
+    """PDFページをレンダリングせずにピクセル寸法(w, h)とzoom倍率を算出する"""
     rect = page.rect
     zoom = target_dpi / 72.0
     max_side = max(float(rect.width), float(rect.height), 1.0)
     if max_side * zoom > max_dim:
         zoom = max_dim / max_side
     zoom = max(0.5, zoom)
+    return max(1, int(round(float(rect.width) * zoom))), max(1, int(round(float(rect.height) * zoom))), zoom
 
+
+def render_pdf_page_to_pixmap(page, target_dpi=150.0, max_dim=3600):
+    """PDFページを高精細かつ安全にQPixmapへレンダリングする"""
+    _, _, zoom = _calc_pdf_page_pixel_size(page, target_dpi=target_dpi, max_dim=max_dim)
     pix = page.get_pixmap(matrix=_get_pymupdf().Matrix(zoom, zoom), alpha=False)
     samples = pix.samples  # バッファの寿命を明示的に保持
     qimg = QImage(samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
@@ -899,7 +904,7 @@ class CustomGraphicsView(QGraphicsView):
         self._last_page_wheel_time = 0.0
 
     def set_page_wheel_config(self, mode, has_multi_pages):
-        self._wheel_nav_mode = mode if mode in ("none", "edge", "alt", "always") else "none"
+        self._wheel_nav_mode = mode if mode in ("none", "continuous", "edge", "alt", "always") else "none"
         self._has_multi_pages = bool(has_multi_pages)
 
     def current_zoom(self):
@@ -1798,12 +1803,22 @@ class SpotlightItem(QGraphicsItem):
     def _effective_radius(self):
         return min(self._corner_radius, self._rect.width() * 0.5, self._rect.height() * 0.5)
 
+    def _spotlight_cover_rect(self):
+        sc = self.scene()
+        if sc is None:
+            return QRectF()
+        if hasattr(sc, "is_continuous_mode") and sc.is_continuous_mode():
+            center_scene = self.mapToScene(self._rect.center())
+            return self.mapRectFromScene(sc.page_rect_for_point(center_scene))
+        if not sc.sceneRect().isEmpty():
+            return self.mapRectFromScene(sc.sceneRect())
+        return QRectF()
+
     def boundingRect(self):
         pad = max(6.0, self._pen.widthF() + 4.0)
         base = self._rect
-        sc = self.scene()
-        if sc is not None and not sc.sceneRect().isEmpty():
-            cover = self.mapRectFromScene(sc.sceneRect())
+        cover = self._spotlight_cover_rect()
+        if not cover.isEmpty():
             base = base.united(cover)
         return base.adjusted(-pad, -pad, pad, pad)
 
@@ -1825,9 +1840,8 @@ class SpotlightItem(QGraphicsItem):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         rad = self._effective_radius()
 
-        sc = self.scene()
-        if sc is not None and not sc.sceneRect().isEmpty():
-            cover = self.mapRectFromScene(sc.sceneRect())
+        cover = self._spotlight_cover_rect()
+        if not cover.isEmpty():
             dim_path = QPainterPath()
             dim_path.setFillRule(Qt.FillRule.OddEvenFill)
             dim_path.addRect(cover)
@@ -2368,10 +2382,13 @@ class MagnifierItem(QGraphicsItem):
         painter.fillRect(self._rect, QColor("#FFFFFF"))
 
         sc = self.scene()
-        bg_item = getattr(sc, "bg_item", None) if sc is not None else None
+        target_scene = self.mapToScene(src_local)
+        if sc is not None and hasattr(sc, "bg_item_for_point"):
+            bg_item = sc.bg_item_for_point(target_scene)
+        else:
+            bg_item = getattr(sc, "bg_item", None) if sc is not None else None
         if bg_item is not None and not bg_item.pixmap().isNull():
             bg_pix = bg_item.pixmap()
-            target_scene = self.mapToScene(src_local)
             bg_pt = target_scene - bg_item.pos()
             src_w = self._rect.width() / self._zoom_factor
             src_h = self._rect.height() / self._zoom_factor
@@ -2595,6 +2612,8 @@ class AnnotationScene(QGraphicsScene):
         self.start_point = None
         self.temp_item = None
         self.bg_item = None
+        self.continuous_page_rects = []
+        self.continuous_page_bg_items = []
         self.pending_text_item = None
         self._last_freehand_point = None
         self._callout_drag_tip = None
@@ -3059,6 +3078,61 @@ class AnnotationScene(QGraphicsScene):
                 new_item.setRotation(rot)
         return new_item
 
+    def is_continuous_mode(self):
+        return bool(self.continuous_page_rects)
+
+    def page_index_for_point(self, scene_pos):
+        """指定シーン座標が属する（またはY方向で最も近い）連続ページ番号を返す"""
+        rects = self.continuous_page_rects
+        if not rects:
+            return 0
+        py = scene_pos.y()
+        for idx, r in enumerate(rects):
+            if r.top() <= py <= r.bottom():
+                return idx
+        # ページ間ギャップ上なら最も近いページへ割り当て
+        best_idx = 0
+        best_dist = float("inf")
+        for idx, r in enumerate(rects):
+            dist = min(abs(py - r.top()), abs(py - r.bottom()))
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = idx
+        return best_idx
+
+    def page_rect_for_point(self, scene_pos):
+        if not self.continuous_page_rects:
+            return self.sceneRect()
+        idx = self.page_index_for_point(scene_pos)
+        return QRectF(self.continuous_page_rects[idx])
+
+    def bg_item_for_point(self, scene_pos):
+        if not self.continuous_page_bg_items:
+            return self.bg_item
+        idx = self.page_index_for_point(scene_pos)
+        if 0 <= idx < len(self.continuous_page_bg_items):
+            return self.continuous_page_bg_items[idx]
+        return self.bg_item
+
+    def drawBackground(self, painter, rect):
+        """連続スクロール表示時はPDFビューアー風のグレー背景＋白紙ページ影を描画する"""
+        if not self.continuous_page_rects:
+            super().drawBackground(painter, rect)
+            return
+        painter.save()
+        painter.fillRect(rect, QColor("#D0D7DE"))
+        shadow_color = QColor(15, 23, 42, 42)
+        border_pen = QPen(QColor("#B8C2CC"), 1.0)
+        white = QColor("#FFFFFF")
+        for pr in self.continuous_page_rects:
+            if not pr.adjusted(-12.0, -12.0, 14.0, 16.0).intersects(rect):
+                continue
+            painter.fillRect(pr.translated(3.0, 4.0), shadow_color)
+            painter.fillRect(pr, white)
+            painter.setPen(border_pen)
+            painter.drawRect(pr)
+        painter.restore()
+
     def get_scene_state(self):
         """現在のシーンのアイテム状態をZ値昇順でシリアライズして取得"""
         items_data = []
@@ -3066,6 +3140,16 @@ class AnnotationScene(QGraphicsScene):
             d = self._serialize_item_to_dict(item)
             if d is not None:
                 items_data.append(d)
+
+        if self.is_continuous_mode():
+            return {
+                "items": items_data,
+                "bg_pixmap": QPixmap(),
+                "bg_rect": QRectF(self.sceneRect()),
+                "original_image_rect": QRectF(self.original_image_rect),
+                "next_stamp_number": self.next_stamp_number,
+                "is_continuous": True,
+            }
 
         bg_pixmap = self.bg_item.pixmap() if self.bg_item else QPixmap()
         bg_rect = QRectF(self.sceneRect())
@@ -3082,11 +3166,13 @@ class AnnotationScene(QGraphicsScene):
     def restore_scene_state(self, state):
         """保存された状態からシーンを高速に復元"""
         self._cancel_transient_operations()
+        is_cont_state = False
         if isinstance(state, dict):
             items_data = state["items"]
             bg_pixmap = state.get("bg_pixmap")
             bg_rect = state.get("bg_rect")
             original_image_rect = state.get("original_image_rect", QRectF())
+            is_cont_state = bool(state.get("is_continuous", False))
             if "next_stamp_number" in state:
                 self.next_stamp_number = state["next_stamp_number"]
         else:
@@ -3095,24 +3181,25 @@ class AnnotationScene(QGraphicsScene):
             bg_rect = None
             original_image_rect = QRectF()
 
+        cont_bg_set = set(self.continuous_page_bg_items) if (is_cont_state and self.is_continuous_mode()) else set()
         for item in list(self.items()):
-            if item != self.bg_item and not isinstance(item, MarginHandleItem):
+            if item != self.bg_item and item not in cont_bg_set and not isinstance(item, MarginHandleItem):
                 self.removeItem(item)
 
         self.clearSelection()
 
-        # 背景画像が同一なら再設定をスキップして高速化
-        if bg_pixmap is not None and not bg_pixmap.isNull():
-            if self.bg_item is None:
-                self.bg_item = self.addPixmap(bg_pixmap)
-                self.bg_item.setZValue(-1.0)
-                self.bg_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            elif self.bg_item.pixmap().cacheKey() != bg_pixmap.cacheKey():
-                self.bg_item.setPixmap(bg_pixmap)
-        if bg_rect is not None and not bg_rect.isEmpty() and bg_rect != self.sceneRect():
-            self.setSceneRect(bg_rect)
-
-        self.original_image_rect = QRectF(original_image_rect)
+        if not (is_cont_state and self.is_continuous_mode()):
+            # 背景画像が同一なら再設定をスキップして高速化
+            if bg_pixmap is not None and not bg_pixmap.isNull():
+                if self.bg_item is None:
+                    self.bg_item = self.addPixmap(bg_pixmap)
+                    self.bg_item.setZValue(-1.0)
+                    self.bg_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                elif self.bg_item.pixmap().cacheKey() != bg_pixmap.cacheKey():
+                    self.bg_item.setPixmap(bg_pixmap)
+            if bg_rect is not None and not bg_rect.isEmpty() and bg_rect != self.sceneRect():
+                self.setSceneRect(bg_rect)
+            self.original_image_rect = QRectF(original_image_rect)
 
         for i, data in enumerate(items_data):
             new_item = self._create_item_from_dict(data)
@@ -3322,6 +3409,8 @@ class AnnotationScene(QGraphicsScene):
     def set_background(self, pixmap, reset_stamp_counter=True):
         self._cancel_transient_operations()
         self.clear_margin_handles()
+        self.continuous_page_rects = []
+        self.continuous_page_bg_items = []
         self.clear()
         self.bg_item = self.addPixmap(pixmap)
         self.bg_item.setZValue(-1.0)
@@ -3338,10 +3427,52 @@ class AnnotationScene(QGraphicsScene):
         self.mark_as_saved()
         self.update_margin_handles()
 
+    def set_continuous_pages(self, page_rects, page_pixmaps, scene_rect, items_with_offsets, is_modified=False, next_stamp_number=None):
+        """複数ページを1つのシーンへ縦連結して連続スクロール表示を構築する"""
+        self._cancel_transient_operations()
+        self.clear_margin_handles()
+        self.clear()
+        self.continuous_page_rects = [QRectF(r) for r in page_rects]
+        self.continuous_page_bg_items = []
+
+        for r, pix in zip(self.continuous_page_rects, page_pixmaps, strict=False):
+            bg_it = self.addPixmap(pix if (pix is not None and not pix.isNull()) else QPixmap())
+            bg_it.setPos(r.topLeft())
+            bg_it.setZValue(-1.0)
+            bg_it.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.continuous_page_bg_items.append(bg_it)
+
+        self.bg_item = self.continuous_page_bg_items[0] if self.continuous_page_bg_items else None
+        self.setSceneRect(QRectF(scene_rect))
+        self.original_image_rect = QRectF(scene_rect)
+        if next_stamp_number is not None:
+            self.next_stamp_number = max(1, int(next_stamp_number))
+
+        z = 1.0
+        for data, offset_pt in items_with_offsets:
+            new_item = self._create_item_from_dict(data)
+            if new_item is not None:
+                new_item.moveBy(offset_pt.x(), offset_pt.y())
+                new_item.setZValue(z)
+                z += 1.0
+                self.addItem(new_item)
+
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.save_state()
+        if is_modified:
+            self._saved_state_id = None
+            self.has_unsaved_changes = True
+        else:
+            self.mark_as_saved()
+        self.stateChanged.emit()
+
     def load_state_as_clean(self, state, is_modified=False):
         """PDFの別ページなどキャッシュ済み状態をシーンへ復元する"""
         self._cancel_transient_operations()
         self.clear_margin_handles()
+        self.continuous_page_rects = []
+        self.continuous_page_bg_items = []
         self.clear()
         self.bg_item = None
         self.restore_scene_state(state)
@@ -6705,7 +6836,7 @@ class HelpCenterDialog(QDialog):
             "#F5EFFA",
             "#6A1B9A",
             [
-                ("📑 複数ページPDF", "移動方法 ▾", "ページを切り替えても各ページの注釈が保持されます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、ボタン・番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べます。"),
+                ("📑 複数ページPDF", "移動方法 ▾", "複数ページPDFは初期状態で全ページを縦に並べた連続スクロール表示で滑らかに移動・注釈できます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、連続スクロール・ボタン/番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べます。"),
                 ("💾 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "JPG・PNG・PDFで保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
                 ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
                 ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
@@ -7304,12 +7435,22 @@ class DocumentTab:
         self.pdf_page_states = {}
         self.pdf_modified_pages = set()
         self.pdf_thumbnail_cache = {}
+        self.is_continuous_active = False
+        self.continuous_page_rects = []
+        self.continuous_loaded_pages = set()
+        self.continuous_page_signatures = {}
         self.current_filename = ""
         self.current_dir = ""
         self.current_ext = ""
         self.current_file_path = ""
         self.custom_title = ""
         self.confirm_overwrite_original = False
+
+    def clear_continuous_meta(self):
+        self.is_continuous_active = False
+        self.continuous_page_rects = []
+        self.continuous_loaded_pages.clear()
+        self.continuous_page_signatures.clear()
 
     def total_page_count(self):
         if self.current_pdf_doc is not None and len(self.current_pdf_doc) > 0:
@@ -7391,11 +7532,12 @@ class AdvancedAnnotationApp(QMainWindow):
         self._last_canvas_text = None
         self._last_window_title = None
 
-        self.pdf_nav_wheel_mode = self.settings.value("pdf_nav_wheel_mode", "none", type=str)
-        if self.pdf_nav_wheel_mode not in ("none", "edge", "alt", "always"):
-            self.pdf_nav_wheel_mode = "none"
+        self.pdf_nav_wheel_mode = self.settings.value("pdf_nav_wheel_mode", "continuous", type=str)
+        if self.pdf_nav_wheel_mode not in ("none", "continuous", "edge", "alt", "always"):
+            self.pdf_nav_wheel_mode = "continuous"
         self.pdf_nav_thumbnails = self.settings.value("pdf_nav_thumbnails", False, type=bool)
         self.pdf_nav_page_keys = self.settings.value("pdf_nav_page_keys", True, type=bool)
+        self._continuous_scroll_syncing = False
 
         central_container = QWidget(self)
         central_layout = QVBoxLayout(central_container)
@@ -7634,6 +7776,8 @@ class AdvancedAnnotationApp(QMainWindow):
         new_view.zoomChanged.connect(lambda z, t=tab: self._on_tab_zoom_changed(t, z))
         new_view.filesDropped.connect(self._on_files_dropped)
         new_view.pageWheelRequested.connect(lambda d, t=tab: self._on_tab_page_wheel(t, d))
+        if new_view.verticalScrollBar() is not None:
+            new_view.verticalScrollBar().valueChanged.connect(lambda _v, t=tab: self._on_tab_vertical_scroll(t))
 
         idx = self.doc_tabs.addTab(new_view, self._escape_tab_label(tab.display_title()))
         if self._active_doc_tab is None or switch:
@@ -7667,6 +7811,8 @@ class AdvancedAnnotationApp(QMainWindow):
         if _is_qt_alive(vw):
             for sig in (vw.zoomChanged, vw.fileDropped, vw.filesDropped, vw.pageWheelRequested):
                 self._safe_disconnect_signal(sig)
+            if vw.verticalScrollBar() is not None:
+                self._safe_disconnect_signal(vw.verticalScrollBar().valueChanged)
 
     def _on_tab_selection_changed(self, tab):
         if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.scene):
@@ -7704,6 +7850,15 @@ class AdvancedAnnotationApp(QMainWindow):
         if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.scene):
             return
         self.change_page(delta)
+
+    def _on_tab_vertical_scroll(self, tab):
+        if self._is_closing or tab is not self._active_doc_tab or not tab.is_continuous_active:
+            return
+        if not _is_qt_alive(tab.view) or not _is_qt_alive(tab.scene):
+            return
+        self._ensure_continuous_visible_pages(tab)
+        if not self._continuous_scroll_syncing:
+            self._update_current_page_from_scroll(tab)
 
     def _tab_index_of(self, tab):
         return self.doc_tabs.indexOf(tab.view) if tab is not None else -1
@@ -7905,6 +8060,7 @@ class AdvancedAnnotationApp(QMainWindow):
             tab.pdf_page_states.clear()
             tab.pdf_modified_pages.clear()
             tab.pdf_thumbnail_cache.clear()
+            tab.clear_continuous_meta()
 
     def _confirm_discard_tab(self, tab):
         if tab is None:
@@ -9133,6 +9289,10 @@ class AdvancedAnnotationApp(QMainWindow):
         if tool_id != "eraser":
             self.scene.clear_eraser_cursor()
 
+        if tool_id in ("margin", "crop") and self._active_doc_tab is not None and self._active_doc_tab.is_continuous_active:
+            label = "切り抜き" if tool_id == "crop" else "余白調整"
+            if not self._ensure_single_page_for_canvas_op(label):
+                return
         if tool_id in ("margin", "crop", "eyedropper", "eraser") and self.scene.bg_item is None:
             tool_names = {"margin": "余白調整", "crop": "切り抜き", "eyedropper": "スポイト", "eraser": "消しゴム"}
             QMessageBox.information(
@@ -9320,6 +9480,22 @@ class AdvancedAnnotationApp(QMainWindow):
         self.view.reset_zoom()
 
     def fit_to_view(self):
+        tab = self._active_doc_tab
+        if tab is not None and tab.is_continuous_active and tab.continuous_page_rects:
+            cur = max(0, min(len(tab.continuous_page_rects) - 1, tab.current_pdf_page))
+            pr = tab.continuous_page_rects[cur]
+            vp_rect = self.view.viewport().rect()
+            if vp_rect.width() > 20 and pr.width() > 0:
+                target_zoom = max(
+                    CustomGraphicsView.MIN_ZOOM,
+                    min(CustomGraphicsView.MAX_ZOOM, (vp_rect.width() - 48.0) / pr.width()),
+                )
+                self.view.resetTransform()
+                self.view.scale(target_zoom, target_zoom)
+                self.view.zoomChanged.emit(self.view.current_zoom())
+            self._scroll_to_continuous_page(tab, cur)
+            self._ensure_continuous_visible_pages(tab)
+            return
         self.view.fit_scene_in_view()
 
     def sync_properties_from_selection(self):
@@ -9791,6 +9967,11 @@ class AdvancedAnnotationApp(QMainWindow):
                         target_idx = self.doc_tabs.indexOf(target_view)
                         if target_idx >= 0:
                             self.doc_tabs.setCurrentIndex(target_idx)
+                    if self.pdf_nav_wheel_mode == "continuous":
+                        for v in [target_tab.view, *created_widgets]:
+                            rt = self._tab_map.get(v)
+                            if rt is not None and rt.total_page_count() > 1:
+                                self._enter_continuous_mode(rt)
                     self._add_recent_file(file_path)
                     self.update_ui_state()
                     self.show_toast(f"{len(restored_tabs)}個のタブを復元しました")
@@ -9811,7 +9992,10 @@ class AdvancedAnnotationApp(QMainWindow):
                 if self._active_doc_tab is not None:
                     self._active_doc_tab.custom_title = ""
                 self._confirm_overwrite_original = False
-                self.fit_to_view()
+                if len(states) > 1 and self.pdf_nav_wheel_mode == "continuous":
+                    self._enter_continuous_mode(self._active_doc_tab)
+                else:
+                    self.fit_to_view()
                 self._add_recent_file(file_path)
                 self.update_ui_state()
 
@@ -9873,6 +10057,10 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def _stash_current_pdf_page_state(self):
         """現在のページ（PDFまたは複数ページ.hwi）の注釈状態をメモリへ退避する"""
+        tab = self._active_doc_tab
+        if tab is not None and tab.is_continuous_active:
+            self._sync_continuous_to_page_states(tab)
+            return
         if self._total_page_count() <= 0 or self.scene.bg_item is None:
             return
         self._commit_pending_property_state()
@@ -9885,8 +10073,318 @@ class AdvancedAnnotationApp(QMainWindow):
             if self.scene.has_unsaved_changes:
                 self.pdf_modified_pages.add(self.current_pdf_page)
 
+    @staticmethod
+    def _page_items_signature(items_list):
+        """連続スクロール時の各ページ編集有無を高速判定する比較用シグネチャを返す"""
+        if not items_list:
+            return ""
+        parts = []
+        for d in items_list:
+            item_type = d.get("type", "")
+            pos = d.get("pos", QPointF())
+            pieces = [f"t={item_type}", f"p={pos.x():.2f},{pos.y():.2f}", f"r={d.get('rotation', 0.0):.2f}"]
+            if "line" in d:
+                ln = d["line"]
+                pieces.append(f"l={ln.p1().x():.2f},{ln.p1().y():.2f},{ln.p2().x():.2f},{ln.p2().y():.2f}")
+            if "p1" in d and "p2" in d:
+                c = d.get("ctrl", QPointF())
+                pieces.append(
+                    f"c={d['p1'].x():.2f},{d['p1'].y():.2f},{d['p2'].x():.2f},{d['p2'].y():.2f},{c.x():.2f},{c.y():.2f},{d.get('elbow', False)},{d.get('double_ended', False)}"
+                )
+            if "rect" in d:
+                rc = d["rect"]
+                pieces.append(f"rc={rc.x():.2f},{rc.y():.2f},{rc.width():.2f},{rc.height():.2f},{d.get('corner_radius', 0.0):.2f}")
+            if "box_rect" in d:
+                rc = d["box_rect"]
+                tp = d.get("tip_point", QPointF())
+                pieces.append(f"br={rc.x():.2f},{rc.y():.2f},{rc.width():.2f},{rc.height():.2f},{tp.x():.2f},{tp.y():.2f}")
+            if "polygon" in d:
+                pts = ";".join(f"{pt.x():.1f},{pt.y():.1f}" for pt in d["polygon"])
+                pieces.append(f"pg={pts}")
+            if "path" in d:
+                path = d["path"]
+                el_sig = f"{path.elementCount()}:{path.boundingRect().x():.1f},{path.boundingRect().y():.1f},{path.boundingRect().width():.1f},{path.boundingRect().height():.1f}"
+                pieces.append(f"pa={el_sig}")
+            if "text" in d:
+                pieces.append(f"tx={d['text']!r}")
+            if "label" in d:
+                pieces.append(f"lb={d['label']!r},{d.get('scale_factor', 1.0):.2f}")
+            if "number" in d:
+                pieces.append(f"num={d['number']},{d.get('radius', 20.0):.2f}")
+            if "pen" in d:
+                pen = d["pen"]
+                pieces.append(f"pen={pen.color().rgba()},{pen.widthF():.2f},{pen.style()}")
+            if "brush" in d:
+                br = d["brush"]
+                pieces.append(f"b={br.color().rgba()},{br.style()}")
+            if "font" in d:
+                ft = d["font"]
+                pieces.append(f"f={ft.family()},{ft.pointSizeF():.2f},{ft.bold()},{ft.italic()}")
+            if "color" in d:
+                pieces.append(f"col={d['color'].rgba()}")
+            if "scale" in d:
+                pieces.append(f"sc={d['scale']:.3f}")
+            if "pixmap" in d and isinstance(d["pixmap"], QPixmap):
+                pieces.append(f"px={d['pixmap'].cacheKey()},{d.get('has_border', False)},{d.get('has_shadow', False)}")
+            if "dim_alpha" in d:
+                pieces.append(f"da={d['dim_alpha']}")
+            if "zoom_factor" in d:
+                so = d.get("source_offset", QPointF())
+                pieces.append(f"zf={d['zoom_factor']:.2f},{d.get('is_circle', True)},{so.x():.1f},{so.y():.1f}")
+            parts.append("|".join(pieces))
+        return "\n".join(parts)
+
+    def _enter_continuous_mode(self, tab):
+        """複数ページPDF / .hwi タブの全ページを縦に並べた連続スクロールモードへ切り替える"""
+        if tab is None or tab.is_continuous_active:
+            return
+        total = tab.total_page_count()
+        if total <= 1:
+            return
+
+        self._stash_tab_pdf_page_state(tab)
+
+        dims = []
+        for i in range(total):
+            if i in tab.pdf_page_states:
+                bg = tab.pdf_page_states[i].get("bg_pixmap")
+                if isinstance(bg, QPixmap) and not bg.isNull():
+                    dims.append((float(bg.width()), float(bg.height())))
+                    continue
+            if tab.current_pdf_doc is not None and i < len(tab.current_pdf_doc):
+                w, h, _ = _calc_pdf_page_pixel_size(tab.current_pdf_doc.load_page(i))
+                dims.append((float(w), float(h)))
+            else:
+                dims.append((800.0, 1100.0))
+
+        gap = 28.0
+        max_w = max(w for w, _ in dims)
+        total_h = gap
+        page_rects = []
+        for w, h in dims:
+            x = gap + (max_w - w) * 0.5
+            page_rects.append(QRectF(x, total_h, w, h))
+            total_h += h + gap
+        scene_rect = QRectF(0.0, 0.0, max_w + gap * 2.0, total_h)
+
+        page_pixmaps = []
+        loaded_pages = set()
+        items_with_offsets = []
+        page_sigs = {}
+        max_next_stamp = 1
+
+        for i in range(total):
+            st = tab.pdf_page_states.get(i)
+            if st is not None:
+                bg = st.get("bg_pixmap")
+                if isinstance(bg, QPixmap) and not bg.isNull():
+                    page_pixmaps.append(bg)
+                    loaded_pages.add(i)
+                else:
+                    page_pixmaps.append(QPixmap())
+                page_items = st.get("items", [])
+                page_sigs[i] = self._page_items_signature(page_items)
+                max_next_stamp = max(max_next_stamp, int(st.get("next_stamp_number", 1)))
+                offset = page_rects[i].topLeft()
+                items_with_offsets.extend((d, offset) for d in page_items)
+            else:
+                page_pixmaps.append(QPixmap())
+                page_sigs[i] = ""
+
+        tab.continuous_page_rects = page_rects
+        tab.continuous_loaded_pages = loaded_pages
+        tab.continuous_page_signatures = page_sigs
+        tab.is_continuous_active = True
+
+        was_modified = bool(tab.pdf_modified_pages)
+        tab.scene.set_continuous_pages(
+            page_rects,
+            page_pixmaps,
+            scene_rect,
+            items_with_offsets,
+            is_modified=was_modified,
+            next_stamp_number=max_next_stamp,
+        )
+
+        # 現在表示中のページ周辺を最優先でレンダリングし、見やすい幅で表示する
+        if tab is self._active_doc_tab:
+            self.fit_to_view()
+        self._ensure_continuous_visible_pages(tab)
+
+    def _ensure_continuous_visible_pages(self, tab):
+        """連続スクロール中でビューポート内に見えてきた未読込ページを高精細レンダリングする"""
+        if tab is None or not tab.is_continuous_active or tab.current_pdf_doc is None:
+            return
+        if not _is_qt_alive(tab.view) or not _is_qt_alive(tab.scene):
+            return
+        rects = tab.continuous_page_rects
+        bg_items = tab.scene.continuous_page_bg_items
+        if not rects or not bg_items:
+            return
+
+        vp = tab.view.viewport().rect()
+        if vp.isEmpty():
+            return
+        vis_scene = tab.view.mapToScene(vp).boundingRect().adjusted(0.0, -320.0, 0.0, 320.0)
+        for i, pr in enumerate(rects):
+            if i in tab.continuous_loaded_pages:
+                continue
+            if i == tab.current_pdf_page or pr.intersects(vis_scene):
+                try:
+                    page = tab.current_pdf_doc.load_page(i)
+                    pix = render_pdf_page_to_pixmap(page)
+                    if i < len(bg_items):
+                        bg_items[i].setPixmap(pix)
+                    tab.continuous_loaded_pages.add(i)
+                except Exception:
+                    pass
+
+    def _update_current_page_from_scroll(self, tab):
+        """連続スクロール位置から現在ページ番号をリアルタイム更新する"""
+        if not tab.is_continuous_active or not tab.continuous_page_rects:
+            return
+        vp = tab.view.viewport().rect()
+        if vp.isEmpty():
+            return
+        center_scene = tab.view.mapToScene(vp.center())
+        new_page = tab.scene.page_index_for_point(center_scene)
+        if new_page != tab.current_pdf_page:
+            tab.current_pdf_page = new_page
+            total = tab.total_page_count()
+            self.prev_page_action.setEnabled(new_page > 0)
+            self.next_page_action.setEnabled(new_page < total - 1)
+            self.page_jump_action.setText(f"{new_page + 1} / {total}")
+            if hasattr(self, "thumbnail_panel") and self.pdf_nav_thumbnails and self.thumbnail_panel.isVisible():
+                self.thumbnail_panel.sync_tab(tab)
+            self.update_window_title()
+
+    def _scroll_to_continuous_page(self, tab, page_idx):
+        """連続スクロールモード内で指定ページの上端へスクロール移動する"""
+        if tab is None or not tab.is_continuous_active or not tab.continuous_page_rects:
+            return
+        idx = max(0, min(len(tab.continuous_page_rects) - 1, int(page_idx)))
+        pr = tab.continuous_page_rects[idx]
+        self._continuous_scroll_syncing = True
+        try:
+            view = tab.view
+            top_vp_y = view.mapFromScene(QPointF(pr.left(), pr.top())).y()
+            v_bar = view.verticalScrollBar()
+            if v_bar is not None:
+                v_bar.setValue(max(v_bar.minimum(), min(v_bar.maximum(), v_bar.value() + top_vp_y - 12)))
+            h_bar = view.horizontalScrollBar()
+            if h_bar is not None:
+                cx_vp = view.mapFromScene(QPointF(pr.center().x(), pr.top())).x()
+                target_h = h_bar.value() + cx_vp - view.viewport().width() // 2
+                h_bar.setValue(max(h_bar.minimum(), min(h_bar.maximum(), target_h)))
+        finally:
+            self._continuous_scroll_syncing = False
+        self._ensure_continuous_visible_pages(tab)
+
+    @staticmethod
+    def _shift_item_dict(data, dx, dy):
+        """シリアライズ済み注釈辞書の位置を (dx, dy) シフトした新しい辞書を返す"""
+        nd = dict(data)
+        nd["pos"] = QPointF(data.get("pos", QPointF())) + QPointF(dx, dy)
+        return nd
+
+    def _sync_continuous_to_page_states(self, tab):
+        """連続スクロールシーン上の注釈を各ページの単ページ座標系へ反映する（未編集ページは保護）"""
+        if tab is None or not tab.is_continuous_active:
+            return
+        if tab is self._active_doc_tab:
+            self._commit_pending_property_state()
+        total = tab.total_page_count()
+        rects = tab.continuous_page_rects
+        bg_items = tab.scene.continuous_page_bg_items
+        if total <= 0 or not rects:
+            return
+
+        per_page = {i: [] for i in range(total)}
+        for item in tab.scene.annotation_items():
+            d = tab.scene._serialize_item_to_dict(item)
+            if d is None:
+                continue
+            if isinstance(item, (SpotlightItem, MagnifierItem)):
+                center_scene = item.mapRectToScene(item.rect()).center()
+            else:
+                center_scene = item.sceneBoundingRect().center()
+            p_idx = max(0, min(total - 1, tab.scene.page_index_for_point(center_scene)))
+            pr = rects[p_idx]
+            per_page[p_idx].append(self._shift_item_dict(d, -pr.left(), -pr.top()))
+
+        for i in range(total):
+            page_items = per_page[i]
+            new_sig = self._page_items_signature(page_items)
+            old_sig = tab.continuous_page_signatures.get(i, "")
+            changed = (new_sig != old_sig)
+            if not changed and i not in tab.pdf_page_states:
+                # 未編集のまま一度も退避していないPDFページはそのまま元の品質を維持する
+                continue
+            if changed:
+                bg_pix = bg_items[i].pixmap() if (i < len(bg_items) and not bg_items[i].pixmap().isNull()) else QPixmap()
+                if bg_pix.isNull() and i in tab.pdf_page_states:
+                    bg_pix = tab.pdf_page_states[i].get("bg_pixmap", QPixmap())
+                if bg_pix.isNull() and tab.current_pdf_doc is not None and i < len(tab.current_pdf_doc):
+                    bg_pix = render_pdf_page_to_pixmap(tab.current_pdf_doc.load_page(i))
+                pr = rects[i]
+                page_rect = QRectF(0.0, 0.0, pr.width(), pr.height())
+                tab.pdf_page_states[i] = {
+                    "items": page_items,
+                    "bg_pixmap": bg_pix,
+                    "bg_rect": page_rect,
+                    "original_image_rect": QRectF(page_rect),
+                    "next_stamp_number": tab.scene.next_stamp_number,
+                }
+                tab.pdf_modified_pages.add(i)
+                tab.continuous_page_signatures[i] = new_sig
+            elif i in tab.pdf_page_states:
+                # 未変更でも読み込み済み背景があればキャッシュ維持
+                if i < len(bg_items) and not bg_items[i].pixmap().isNull():
+                    tab.pdf_page_states[i]["bg_pixmap"] = bg_items[i].pixmap()
+
+    def _exit_continuous_mode(self, tab):
+        """連続スクロールモードを解除し、現在ページの単ページ表示へ戻す"""
+        if tab is None or not tab.is_continuous_active:
+            return
+        self._sync_continuous_to_page_states(tab)
+        cur = max(0, min(max(0, tab.total_page_count() - 1), tab.current_pdf_page))
+        tab.clear_continuous_meta()
+        tab.current_pdf_page = cur
+        if cur in tab.pdf_page_states:
+            tab.scene.load_state_as_clean(tab.pdf_page_states[cur], is_modified=(cur in tab.pdf_modified_pages))
+        elif tab.current_pdf_doc is not None and cur < len(tab.current_pdf_doc):
+            pix = render_pdf_page_to_pixmap(tab.current_pdf_doc.load_page(cur))
+            tab.scene.set_background(pix, reset_stamp_counter=False)
+        if tab is self._active_doc_tab:
+            self.fit_to_view()
+
+    def _ensure_single_page_for_canvas_op(self, op_label):
+        """切り抜き・余白調整・回転・連結など1ページ専用操作の前に安全確認する"""
+        tab = self._active_doc_tab
+        if tab is None or not tab.is_continuous_active:
+            return True
+        reply = QMessageBox.question(
+            self,
+            "1ページ表示へ切り替え",
+            f"「{op_label}」は1ページ単位の操作です。\n現在のページ（{tab.current_pdf_page + 1}ページ目）を1ページ表示に切り替えて続行しますか？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return False
+        self.set_pdf_nav_wheel_mode("none")
+        return True
+
     def load_pdf_page(self):
         if self._total_page_count() <= 0:
+            return
+        tab = self._active_doc_tab
+        if tab is not None and tab.total_page_count() > 1 and self.pdf_nav_wheel_mode == "continuous":
+            if tab.is_continuous_active:
+                self._scroll_to_continuous_page(tab, tab.current_pdf_page)
+            else:
+                self._enter_continuous_mode(tab)
+            self.update_ui_state()
             return
         if self.current_pdf_page in self.pdf_page_states:
             state = self.pdf_page_states[self.current_pdf_page]
@@ -9905,10 +10403,11 @@ class AdvancedAnnotationApp(QMainWindow):
         self.page_wheel_group.setExclusive(True)
         self.page_wheel_actions = {}
         wheel_options = [
-            ("none", "ボタン / 番号指定のみ（標準）"),
-            ("edge", "スクロール端でホイール移動"),
-            ("alt", "Alt + ホイールでページ移動"),
-            ("always", "ホイールで常にページ移動"),
+            ("continuous", "連続スクロール（縦に並べて表示）"),
+            ("none", "ボタン / 番号指定のみ（1ページ表示）"),
+            ("edge", "スクロール端でホイール移動（1ページ表示）"),
+            ("alt", "Alt + ホイールでページ移動（1ページ表示）"),
+            ("always", "ホイールで常にページ移動（1ページ表示）"),
         ]
         for mode_id, label in wheel_options:
             act = QAction(label, menu)
@@ -9935,15 +10434,30 @@ class AdvancedAnnotationApp(QMainWindow):
         return menu
 
     def set_pdf_nav_wheel_mode(self, mode):
-        if mode not in ("none", "edge", "alt", "always"):
-            mode = "none"
+        if mode not in ("none", "continuous", "edge", "alt", "always"):
+            mode = "continuous"
+        prev_mode = self.pdf_nav_wheel_mode
         self.pdf_nav_wheel_mode = mode
         self.settings.setValue("pdf_nav_wheel_mode", mode)
         if hasattr(self, "page_wheel_actions"):
             for m, act in self.page_wheel_actions.items():
                 act.setChecked(m == mode)
+
+        # 開いている全複数ページタブを連続モード <-> 単ページモードへ安全に同期
+        if (prev_mode == "continuous") != (mode == "continuous"):
+            for i in range(self.doc_tabs.count()):
+                w = self.doc_tabs.widget(i)
+                tab = self._tab_map.get(w)
+                if tab is None or tab.total_page_count() <= 1:
+                    continue
+                if mode == "continuous" and not tab.is_continuous_active:
+                    self._enter_continuous_mode(tab)
+                elif mode != "continuous" and tab.is_continuous_active:
+                    self._exit_continuous_mode(tab)
+
         self.update_ui_state()
         labels = {
+            "continuous": "連続スクロール（縦に並べて表示）",
             "none": "ボタン / 番号指定のみ",
             "edge": "スクロール端でホイール移動",
             "alt": "Alt + ホイールでページ移動",
@@ -9980,6 +10494,12 @@ class AdvancedAnnotationApp(QMainWindow):
         if total <= 0:
             return
         target = max(0, min(total - 1, int(page_index)))
+        tab = self._active_doc_tab
+        if tab is not None and tab.is_continuous_active:
+            tab.current_pdf_page = target
+            self._scroll_to_continuous_page(tab, target)
+            self.update_ui_state()
+            return
         if target != self.current_pdf_page:
             self._stash_current_pdf_page_state()
             self.current_pdf_page = target
@@ -9991,6 +10511,12 @@ class AdvancedAnnotationApp(QMainWindow):
             return
         new_page = self.current_pdf_page + delta
         if 0 <= new_page < total:
+            tab = self._active_doc_tab
+            if tab is not None and tab.is_continuous_active:
+                tab.current_pdf_page = new_page
+                self._scroll_to_continuous_page(tab, new_page)
+                self.update_ui_state()
+                return
             self._stash_current_pdf_page_state()
             self.current_pdf_page = new_page
             self.load_pdf_page()
@@ -10094,6 +10620,8 @@ class AdvancedAnnotationApp(QMainWindow):
         """背景画像とすべての注釈を90度単位で回転する（Undo完全対応）"""
         if self.scene.bg_item is None:
             QMessageBox.information(self, "案内", "回転する画像が開かれていません。")
+            return
+        if not self._ensure_single_page_for_canvas_op("キャンバスを回転"):
             return
 
         bg = self.scene.bg_item.pixmap()
@@ -10292,6 +10820,8 @@ class AdvancedAnnotationApp(QMainWindow):
         if self.scene.bg_item is None:
             QMessageBox.information(self, "案内", "先に1枚目となる画像やPDFを開くか画面撮影を行ってください。")
             return
+        if not self._ensure_single_page_for_canvas_op("画像を並べて連結"):
+            return
 
         dlg = StitchImageDialog(self, default_dir=self.current_dir)
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -10398,6 +10928,8 @@ class AdvancedAnnotationApp(QMainWindow):
         """現在のキャンバス外周に見やすい枠線・立体ドロップシャドウを追加する（Undo完全対応）"""
         if self.scene.bg_item is None:
             QMessageBox.information(self, "案内", "先に画像やPDFを開くか画面撮影を行ってください。")
+            return
+        if not self._ensure_single_page_for_canvas_op("外周に枠線・ドロップシャドウを追加"):
             return
 
         dlg = CanvasFrameDialog(self)
@@ -10613,18 +11145,47 @@ class AdvancedAnnotationApp(QMainWindow):
         return self._render_scene_to_image(temp_scene, bg_fill_color)
 
     def copy_canvas_to_clipboard(self):
-        """注釈済みの完成画像をそのままクリップボードにコピーする"""
+        """注釈済みの完成画像をそのままクリップボードにコピーする（連続スクロール中は現在ページのみ）"""
+        tab = self._active_doc_tab
         rect = self.scene.sceneRect()
+        if tab is not None and tab.is_continuous_active and tab.continuous_page_rects:
+            cur = max(0, min(len(tab.continuous_page_rects) - 1, tab.current_pdf_page))
+            self._ensure_continuous_visible_pages(tab)
+            rect = tab.continuous_page_rects[cur]
         if rect.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
             QMessageBox.warning(self, "エラー", "コピーする内容がありません。")
             return
         self._commit_pending_property_state()
-        image = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
+        w = max(1, int(round(rect.width())))
+        h = max(1, int(round(rect.height())))
+        prev_selected = list(self.scene.selectedItems())
+        self.scene.clearSelection()
+        self.scene.set_margin_handles_visible(False)
+        self.scene._is_exporting = True
+        image = QImage(w, h, QImage.Format.Format_ARGB32)
+        image.fill(Qt.GlobalColor.white)
+        painter = QPainter(image)
+        painter.setRenderHints(
+            QPainter.RenderHint.Antialiasing
+            | QPainter.RenderHint.SmoothPixmapTransform
+            | QPainter.RenderHint.TextAntialiasing
+        )
+        self.scene.render(painter, QRectF(0, 0, w, h), rect)
+        painter.end()
+        self.scene._is_exporting = False
+        self.scene.set_margin_handles_visible(True)
+        for it in prev_selected:
+            if it.scene() is self.scene:
+                it.setSelected(True)
+        self.scene.invalidate_handles()
         clipboard = QGuiApplication.clipboard()
         if clipboard is not None:
             clipboard.setImage(image)
             self._clipboard_source = "system"
-            self.show_toast("完成画像をクリップボードにコピーしました")
+            if tab is not None and tab.is_continuous_active:
+                self.show_toast(f"{tab.current_pdf_page + 1}ページ目の完成画像をクリップボードにコピーしました")
+            else:
+                self.show_toast("完成画像をクリップボードにコピーしました")
 
     def save_file(self):
         """開いたファイル形式と同じ形式で上書き保存（初回上書き時は元ファイル保護確認を表示）"""
@@ -10713,6 +11274,9 @@ class AdvancedAnnotationApp(QMainWindow):
         """指定タブの現在ページ（PDFまたは複数ページ.hwi）の注釈状態をメモリへ退避する"""
         if tab is None or tab.total_page_count() <= 0 or tab.scene.bg_item is None:
             return
+        if tab.is_continuous_active:
+            self._sync_continuous_to_page_states(tab)
+            return
         if tab is self._active_doc_tab:
             self._commit_pending_property_state()
         if (
@@ -10734,7 +11298,7 @@ class AdvancedAnnotationApp(QMainWindow):
             self._stash_tab_pdf_page_state(tab)
             all_states = []
             for i in range(total_pages):
-                if i == tab.current_pdf_page:
+                if (not tab.is_continuous_active) and i == tab.current_pdf_page:
                     st = tab.scene.get_scene_state()
                 elif i in tab.pdf_page_states:
                     st = tab.pdf_page_states[i]
@@ -10852,7 +11416,7 @@ class AdvancedAnnotationApp(QMainWindow):
                         self._stash_tab_pdf_page_state(tab)
                         for i in range(len(tab.current_pdf_doc)):
                             if i in tab.pdf_modified_pages:
-                                if i == tab.current_pdf_page:
+                                if (not tab.is_continuous_active) and i == tab.current_pdf_page:
                                     img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
                                 else:
                                     img = self._render_state_to_image(tab.pdf_page_states[i], Qt.GlobalColor.white)
@@ -10869,7 +11433,7 @@ class AdvancedAnnotationApp(QMainWindow):
                     elif tab.virtual_page_count > 1:
                         self._stash_tab_pdf_page_state(tab)
                         for i in range(tab.virtual_page_count):
-                            if i == tab.current_pdf_page:
+                            if (not tab.is_continuous_active) and i == tab.current_pdf_page:
                                 img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
                             else:
                                 img = self._render_state_to_image(tab.pdf_page_states[i], Qt.GlobalColor.white)
@@ -10944,6 +11508,7 @@ class AdvancedAnnotationApp(QMainWindow):
         """オンメモリ処理と全ページ維持に対応した安全なPDF保存"""
         pdf_mod = _get_pymupdf()
         out_doc = pdf_mod.open()
+        was_continuous = bool(self._active_doc_tab is not None and self._active_doc_tab.is_continuous_active)
         try:
             if self.current_pdf_doc is not None and len(self.current_pdf_doc) > 0:
                 self._stash_current_pdf_page_state()
@@ -10951,7 +11516,7 @@ class AdvancedAnnotationApp(QMainWindow):
 
                 for i in range(total_pages):
                     if i in self.pdf_modified_pages:
-                        if i == self.current_pdf_page:
+                        if (not was_continuous) and i == self.current_pdf_page:
                             img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
                         else:
                             img = self._render_state_to_image(self.pdf_page_states[i], Qt.GlobalColor.white)
@@ -10970,7 +11535,7 @@ class AdvancedAnnotationApp(QMainWindow):
             elif self.virtual_page_count > 1:
                 self._stash_current_pdf_page_state()
                 for i in range(self.virtual_page_count):
-                    if i == self.current_pdf_page:
+                    if (not was_continuous) and i == self.current_pdf_page:
                         img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
                     else:
                         img = self._render_state_to_image(self.pdf_page_states[i], Qt.GlobalColor.white)
@@ -11030,7 +11595,13 @@ class AdvancedAnnotationApp(QMainWindow):
 
         self.pdf_page_states.clear()
         self.pdf_modified_pages.clear()
-        self.scene.mark_as_saved()
+        if was_continuous and self._active_doc_tab is not None:
+            self._active_doc_tab.clear_continuous_meta()
+            self._active_doc_tab.pdf_thumbnail_cache.clear()
+            if self._total_page_count() > 1:
+                self._enter_continuous_mode(self._active_doc_tab)
+        else:
+            self.scene.mark_as_saved()
         self.current_file_path = file_path
         self.current_dir = os.path.dirname(file_path)
         self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
@@ -11057,27 +11628,11 @@ class AdvancedAnnotationApp(QMainWindow):
 
             if save_ext == ".hwi":
                 QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                was_continuous = bool(self._active_doc_tab is not None and self._active_doc_tab.is_continuous_active)
                 try:
                     total_pages = self._total_page_count()
                     if total_pages > 1:
-                        self._stash_current_pdf_page_state()
-                        all_states = []
-                        for i in range(total_pages):
-                            if i == self.current_pdf_page:
-                                st = self.scene.get_scene_state()
-                            elif i in self.pdf_page_states:
-                                st = self.pdf_page_states[i]
-                            else:
-                                page = self.current_pdf_doc.load_page(i)
-                                pix = render_pdf_page_to_pixmap(page)
-                                st = {
-                                    "items": [],
-                                    "bg_pixmap": pix,
-                                    "bg_rect": QRectF(pix.rect()),
-                                    "original_image_rect": QRectF(pix.rect()),
-                                    "next_stamp_number": 1,
-                                }
-                            all_states.append(st)
+                        all_states = self._collect_tab_page_states(self._active_doc_tab)
                         project_data = serialize_project(
                             self.scene,
                             page_states=all_states,
@@ -11099,7 +11654,11 @@ class AdvancedAnnotationApp(QMainWindow):
                     self.current_pdf_page = keep_page
                     self.pdf_page_states = dict(enumerate(all_states))
                 self.pdf_modified_pages.clear()
-                self.scene.mark_as_saved()
+                if was_continuous and all_states is not None and len(all_states) > 1:
+                    self._active_doc_tab.clear_continuous_meta()
+                    self._enter_continuous_mode(self._active_doc_tab)
+                else:
+                    self.scene.mark_as_saved()
                 self.current_file_path = file_path
                 self.current_dir = os.path.dirname(file_path)
                 self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
@@ -11118,7 +11677,33 @@ class AdvancedAnnotationApp(QMainWindow):
             # 画像保存（JPEGは白背景＋高品質95で透過黒化を防止、PNGは透過維持）
             is_jpeg = save_ext in (".jpg", ".jpeg")
             bg_fill = Qt.GlobalColor.white if is_jpeg else Qt.GlobalColor.transparent
-            image = self._render_scene_to_image(self.scene, bg_fill)
+            tab = self._active_doc_tab
+            if tab is not None and tab.is_continuous_active and tab.continuous_page_rects:
+                cur = max(0, min(len(tab.continuous_page_rects) - 1, tab.current_pdf_page))
+                self._ensure_continuous_visible_pages(tab)
+                pr = tab.continuous_page_rects[cur]
+                w = max(1, int(round(pr.width())))
+                h = max(1, int(round(pr.height())))
+                prev_sel = list(self.scene.selectedItems())
+                self.scene.clearSelection()
+                self.scene._is_exporting = True
+                image = QImage(w, h, QImage.Format.Format_ARGB32)
+                image.fill(bg_fill)
+                painter = QPainter(image)
+                painter.setRenderHints(
+                    QPainter.RenderHint.Antialiasing
+                    | QPainter.RenderHint.SmoothPixmapTransform
+                    | QPainter.RenderHint.TextAntialiasing
+                )
+                self.scene.render(painter, QRectF(0, 0, w, h), pr)
+                painter.end()
+                self.scene._is_exporting = False
+                for it in prev_sel:
+                    if it.scene() is self.scene:
+                        it.setSelected(True)
+                self.scene.invalidate_handles()
+            else:
+                image = self._render_scene_to_image(self.scene, bg_fill)
 
             saved = image.save(file_path, "JPEG", 95) if is_jpeg else image.save(file_path)
             if saved:
