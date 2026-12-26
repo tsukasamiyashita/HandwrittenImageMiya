@@ -8803,8 +8803,8 @@ class AdvancedAnnotationApp(QMainWindow):
         zoom_reset_action.triggered.connect(self.zoom_reset)
         toolbar1.addAction(zoom_reset_action)
 
-        zoom_fit_action = QAction("🖥️ 画面に合わせる", self)
-        zoom_fit_action.setToolTip("画像全体が収まる倍率に調整 (Ctrl+9)")
+        zoom_fit_action = QAction("🖥️ 全体表示", self)
+        zoom_fit_action.setToolTip("画面サイズに合わせて全体を表示 (Ctrl+9)")
         zoom_fit_action.triggered.connect(self.fit_to_view)
         toolbar1.addAction(zoom_fit_action)
 
@@ -9105,6 +9105,20 @@ class AdvancedAnnotationApp(QMainWindow):
         self.status_zoom_label = QLabel("ズーム: 100%")
         sb.addPermanentWidget(self.status_zoom_label)
 
+        self.status_fit_btn = QToolButton(sb)
+        self.status_fit_btn.setText("🖥️ 全体表示")
+        self.status_fit_btn.setToolTip("画面サイズに合わせて全体を表示 (Ctrl+9)")
+        self.status_fit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_fit_btn.setEnabled(False)
+        self.status_fit_btn.setStyleSheet(
+            "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; "
+            "border-radius: 3px; color: #163B65; font-size: 8.5pt; padding: 1px 7px; min-height: 18px; }"
+            "QToolButton:hover { background-color: #E3EEF9; border-color: #005FB8; color: #005FB8; }"
+            "QToolButton:disabled { background-color: #F2F4F7; color: #9AA0A6; border-color: #DCE1E8; }"
+        )
+        self.status_fit_btn.clicked.connect(self.fit_to_view)
+        sb.addPermanentWidget(self.status_fit_btn)
+
     def _update_cursor_coords(self, scene_pos):
         if self.scene is not None and self.scene.bg_item is not None:
             txt = f"X: {int(round(scene_pos.x()))}, Y: {int(round(scene_pos.y()))}"
@@ -9208,7 +9222,10 @@ class AdvancedAnnotationApp(QMainWindow):
             self.paste_action.setEnabled(bool(self.shared_object_clipboard.get("items")) or has_clip_image)
 
         rect = self.scene.sceneRect()
-        if self.scene.bg_item is not None and not rect.isEmpty():
+        has_canvas = self.scene.bg_item is not None and not rect.isEmpty()
+        if hasattr(self, "status_fit_btn"):
+            self.status_fit_btn.setEnabled(has_canvas)
+        if has_canvas:
             item_count = self.scene.annotation_item_count()
             canvas_txt = f"サイズ: {int(round(rect.width()))} × {int(round(rect.height()))} px  (注釈: {item_count})"
         else:
@@ -9511,15 +9528,18 @@ class AdvancedAnnotationApp(QMainWindow):
         self.view.reset_zoom()
 
     def fit_to_view(self):
+        """画面サイズに合わせて全体（連続スクロール中は現在ページ全体）を表示する"""
         tab = self._active_doc_tab
         if tab is not None and tab.is_continuous_active and tab.continuous_page_rects:
             cur = max(0, min(len(tab.continuous_page_rects) - 1, tab.current_pdf_page))
             pr = tab.continuous_page_rects[cur]
             vp_rect = self.view.viewport().rect()
-            if vp_rect.width() > 20 and pr.width() > 0:
+            if vp_rect.width() > 20 and vp_rect.height() > 20 and pr.width() > 0 and pr.height() > 0:
+                scale_x = (vp_rect.width() - 36.0) / pr.width()
+                scale_y = (vp_rect.height() - 24.0) / pr.height()
                 target_zoom = max(
                     CustomGraphicsView.MIN_ZOOM,
-                    min(CustomGraphicsView.MAX_ZOOM, (vp_rect.width() - 48.0) / pr.width()),
+                    min(CustomGraphicsView.MAX_ZOOM, min(scale_x, scale_y)),
                 )
                 self.view.resetTransform()
                 self.view.scale(target_zoom, target_zoom)
