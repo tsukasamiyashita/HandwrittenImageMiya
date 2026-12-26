@@ -27,7 +27,7 @@ from PyQt6.QtGui import (
 from PyQt6 import sip
 from PyQt6.QtCore import (
     Qt, QPointF, QRectF, QLineF, QTimer, QBuffer, QByteArray, QIODevice,
-    QSettings, pyqtSignal, QSize, QRect, QLockFile
+    pyqtSignal, QSize, QRect, QLockFile
 )
 
 _pymupdf_module = None
@@ -162,6 +162,57 @@ CLOSED_PATH_SHAPES = {
     "block_arrow_right", "block_arrow_left", "block_arrow_up", "block_arrow_down",
 }
 PATH_SHAPES = OPEN_PATH_SHAPES | CLOSED_PATH_SHAPES
+
+
+def app_dir():
+    """実行ファイル(.exe)またはスクリプト(.py)と同じフォルダを返す（_MEIPASS一時フォルダは使わない）"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+SETTINGS_FILENAME = f"{APP_NAME}_settings.json"
+SETTINGS_FORMAT_VERSION = 1
+ALLOWED_PDF_NAV_WHEEL_MODES = ("none", "continuous", "edge", "alt", "always")
+ALLOWED_PEN_STYLES = (Qt.PenStyle.SolidLine, Qt.PenStyle.DashLine, Qt.PenStyle.DotLine)
+
+
+def get_settings_file_path():
+    """アプリと同じ場所に置く固有の設定ファイルパスを返す"""
+    return os.path.join(app_dir(), SETTINGS_FILENAME)
+
+
+def _is_strict_int(value):
+    """boolを除外した厳密な整数判定を行う"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value):
+    """boolやNaN/Infinityを除外した有限数値判定を行う"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _normalize_recent_files(paths):
+    """最近使ったファイル一覧を重複除去・件数制限して正規化する"""
+    if not isinstance(paths, list):
+        return []
+    result = []
+    seen = set()
+    for p in paths:
+        if not isinstance(p, str):
+            continue
+        cleaned = p.strip()
+        if not cleaned:
+            continue
+        norm = os.path.normpath(cleaned)
+        key = os.path.normcase(norm)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(norm)
+        if len(result) >= MAX_RECENT_FILES:
+            break
+    return result
 
 
 def resource_path(relative_path):
@@ -6890,7 +6941,8 @@ class HelpCenterDialog(QDialog):
             "#F5EFFA",
             "#6A1B9A",
             [
-                ("📑 複数ページPDF", "移動方法 ▾", "複数ページPDFは初期状態で全ページを縦に並べた連続スクロール表示で滑らかに移動・注釈できます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、連続スクロール・ボタン/番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べます。"),
+                ("📑 複数ページPDF", "移動方法 ▾", "複数ページPDFは初期状態で全ページを縦に並べた連続スクロール表示で滑らかに移動・注釈できます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、連続スクロール・ボタン/番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べ、設定はアプリと同じ場所の HandwrittenImageMiya_settings.json に自動保存されます。"),
+                ("⚙️ 設定の保存", "ステータスバー / ファイル", "ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイルは変更時にアプリと同じフォルダの HandwrittenImageMiya_settings.json へ自動保存されます。ステータスバー右端の「⚙️ 設定保存」または「ファイル」→「⚙️ 設定を保存」を押すと、現在の線色・文字色・塗色・太さ・フォント等の描画初期設定もまとめて保存できます。"),
                 ("💾 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "JPG・PNG・PDFで保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
                 ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
                 ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
@@ -7569,8 +7621,13 @@ class AdvancedAnnotationApp(QMainWindow):
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
-        self.settings = QSettings(APP_NAME, APP_NAME)
-        self.recent_files = self._load_recent_files()
+        self._is_loading_settings = True
+        self._settings_dirty = False
+        self._app_settings = self._default_app_settings_dict()
+        loaded_settings = self._read_settings_file()
+        if loaded_settings is not None:
+            self._app_settings.update(loaded_settings)
+        self.recent_files = _normalize_recent_files(self._app_settings.get("recent_files", []))
 
         # タブ間共有の注釈オブジェクトクリップボード
         self.shared_object_clipboard = {
@@ -7586,11 +7643,11 @@ class AdvancedAnnotationApp(QMainWindow):
         self._last_canvas_text = None
         self._last_window_title = None
 
-        self.pdf_nav_wheel_mode = self.settings.value("pdf_nav_wheel_mode", "continuous", type=str)
-        if self.pdf_nav_wheel_mode not in ("none", "continuous", "edge", "alt", "always"):
+        self.pdf_nav_wheel_mode = self._app_settings["pdf_nav_wheel_mode"]
+        if self.pdf_nav_wheel_mode not in ALLOWED_PDF_NAV_WHEEL_MODES:
             self.pdf_nav_wheel_mode = "continuous"
-        self.pdf_nav_thumbnails = self.settings.value("pdf_nav_thumbnails", False, type=bool)
-        self.pdf_nav_page_keys = self.settings.value("pdf_nav_page_keys", True, type=bool)
+        self.pdf_nav_thumbnails = bool(self._app_settings["pdf_nav_thumbnails"])
+        self.pdf_nav_page_keys = bool(self._app_settings["pdf_nav_page_keys"])
         self._continuous_scroll_syncing = False
 
         central_container = QWidget(self)
@@ -7639,7 +7696,7 @@ class AdvancedAnnotationApp(QMainWindow):
         self.quick_hint_bar = self._build_quick_hint_bar(central_container)
         central_layout.addWidget(self.quick_hint_bar)
 
-        show_hints = self.settings.value("show_quick_hint_bar", True, type=bool)
+        show_hints = bool(self._app_settings["show_quick_hint_bar"])
         self.quick_hint_bar.setVisible(show_hints)
 
         self.setCentralWidget(central_container)
@@ -7688,9 +7745,12 @@ class AdvancedAnnotationApp(QMainWindow):
         self.init_toolbar()
         self.init_statusbar()
 
+        self._apply_scene_settings(self.scene, self._app_settings)
+        self._sync_toolbar_from_active_scene()
         self.set_tool("select")
         self.update_color_icons()
         self.update_ui_state()
+        self._is_loading_settings = False
 
     # --- アクティブタブ状態への透過プロパティ（既存コードと完全整合） ---
     def _active_tab(self):
@@ -8378,20 +8438,12 @@ class AdvancedAnnotationApp(QMainWindow):
         if hasattr(self, "paste_action"):
             self.update_ui_state()
 
-    def _load_recent_files(self):
-        val = self.settings.value("recent_files", [])
-        if isinstance(val, str):
-            val = [val] if val else []
-        elif not isinstance(val, list):
-            val = []
-        return [p for p in val if isinstance(p, str) and p][:MAX_RECENT_FILES]
-
     def _add_recent_file(self, file_path):
         norm = os.path.normpath(file_path)
-        self.recent_files = [p for p in self.recent_files if os.path.normcase(p) != os.path.normcase(norm)]
-        self.recent_files.insert(0, norm)
-        self.recent_files = self.recent_files[:MAX_RECENT_FILES]
-        self.settings.setValue("recent_files", self.recent_files)
+        updated = [p for p in self.recent_files if os.path.normcase(p) != os.path.normcase(norm)]
+        updated.insert(0, norm)
+        self.recent_files = _normalize_recent_files(updated)
+        self._update_app_settings({"recent_files": list(self.recent_files)}, persist=True)
         self._rebuild_recent_menu()
 
     def _rebuild_recent_menu(self):
@@ -8412,7 +8464,7 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def _clear_recent_files(self):
         self.recent_files.clear()
-        self.settings.setValue("recent_files", [])
+        self._update_app_settings({"recent_files": []}, persist=True)
         self._rebuild_recent_menu()
 
     def _init_core_actions(self):
@@ -8441,6 +8493,12 @@ class AdvancedAnnotationApp(QMainWindow):
         self.save_all_tabs_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
         self.save_all_tabs_action.setToolTip("開いている全タブを1つのPDFまたはプロジェクト(.hwi)にまとめて保存 (Ctrl+Shift+P)")
         self.save_all_tabs_action.triggered.connect(self.save_all_tabs_as)
+
+        self.save_settings_action = QAction("⚙️ 設定を保存", self)
+        self.save_settings_action.setToolTip(
+            f"現在の表示・移動方法・描画初期設定をアプリと同じ場所に保存します ({SETTINGS_FILENAME})"
+        )
+        self.save_settings_action.triggered.connect(lambda: self.save_app_settings(notify=True))
 
         self.undo_action = QAction("↩️ 戻る", self)
         self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
@@ -8530,6 +8588,10 @@ class AdvancedAnnotationApp(QMainWindow):
         self.copy_canvas_action.setShortcut(QKeySequence("Ctrl+Shift+C"))
         self.copy_canvas_action.triggered.connect(self.copy_canvas_to_clipboard)
         file_menu.addAction(self.copy_canvas_action)
+
+        file_menu.addSeparator()
+
+        file_menu.addAction(self.save_settings_action)
 
         file_menu.addSeparator()
 
@@ -9078,14 +9140,354 @@ class AdvancedAnnotationApp(QMainWindow):
         bar.setFixedHeight(24)
         return bar
 
-    def toggle_quick_hint_bar(self, checked):
-        visible = bool(checked)
+    def _default_app_settings_dict(self):
+        """アプリ既定の設定辞書を返す（JSON設定ファイルの単一スキーマ）"""
+        solid_val = Qt.PenStyle.SolidLine.value if hasattr(Qt.PenStyle.SolidLine, "value") else int(Qt.PenStyle.SolidLine)
+        return {
+            "app_name": APP_NAME,
+            "version": APP_VERSION,
+            "settings_format_version": SETTINGS_FORMAT_VERSION,
+            "show_quick_hint_bar": True,
+            "show_grid": False,
+            "pdf_nav_wheel_mode": "continuous",
+            "pdf_nav_thumbnails": False,
+            "pdf_nav_page_keys": True,
+            "pen_color": color_to_hex(QColor(Qt.GlobalColor.red)),
+            "text_color": color_to_hex(QColor(Qt.GlobalColor.red)),
+            "brush_color": color_to_hex(QColor(Qt.GlobalColor.white)),
+            "fill_mode": 0,
+            "pen_width": 5.0,
+            "pen_style": int(solid_val),
+            "line_type": "line",
+            "shape_type": "rect",
+            "font_family": DEFAULT_FONT_FAMILY,
+            "font_size": 24.0,
+            "font_bold": False,
+            "font_italic": False,
+            "label_stamp": list(STAMP_PRESETS[0]),
+            "recent_files": [],
+        }
+
+    def _sanitize_settings_dict(self, raw_data):
+        """読み込んだJSON辞書を厳格に型・範囲検証し、安全な設定値のみを抽出する"""
+        if not isinstance(raw_data, dict):
+            return None
+        # 別アプリの設定ファイルを誤読しないよう識別子をチェック
+        saved_app = raw_data.get("app_name")
+        if saved_app is not None and saved_app != APP_NAME:
+            return None
+
+        cleaned = {}
+        for bool_key in (
+            "show_quick_hint_bar",
+            "show_grid",
+            "pdf_nav_thumbnails",
+            "pdf_nav_page_keys",
+            "font_bold",
+            "font_italic",
+        ):
+            if isinstance(raw_data.get(bool_key), bool):
+                cleaned[bool_key] = raw_data[bool_key]
+
+        wheel_mode = raw_data.get("pdf_nav_wheel_mode")
+        if wheel_mode in ALLOWED_PDF_NAV_WHEEL_MODES:
+            cleaned["pdf_nav_wheel_mode"] = wheel_mode
+
+        for color_key in ("pen_color", "text_color", "brush_color"):
+            val = raw_data.get(color_key)
+            if isinstance(val, str):
+                col = hex_to_color(val)
+                if col.isValid():
+                    cleaned[color_key] = color_to_hex(col)
+
+        fill_mode = raw_data.get("fill_mode")
+        if _is_strict_int(fill_mode) and fill_mode in (0, 1, 2):
+            cleaned["fill_mode"] = fill_mode
+
+        pen_w = raw_data.get("pen_width")
+        if _is_finite_number(pen_w) and 0.1 <= float(pen_w) <= 200.0:
+            cleaned["pen_width"] = float(pen_w)
+
+        pen_style = raw_data.get("pen_style")
+        if _is_strict_int(pen_style):
+            try:
+                parsed_style = Qt.PenStyle(pen_style)
+                if parsed_style in ALLOWED_PEN_STYLES:
+                    cleaned["pen_style"] = int(parsed_style.value if hasattr(parsed_style, "value") else int(parsed_style))
+            except Exception:
+                pass
+
+        line_type = raw_data.get("line_type")
+        if line_type in LINE_TYPES:
+            cleaned["line_type"] = line_type
+
+        shape_type = raw_data.get("shape_type")
+        if shape_type in SHAPE_TYPES:
+            cleaned["shape_type"] = shape_type
+
+        font_family = raw_data.get("font_family")
+        if isinstance(font_family, str) and font_family.strip():
+            cleaned["font_family"] = font_family
+
+        font_size = raw_data.get("font_size")
+        if _is_finite_number(font_size) and 1.0 <= float(font_size) <= 500.0:
+            cleaned["font_size"] = float(font_size)
+
+        lstamp = raw_data.get("label_stamp")
+        if (
+            isinstance(lstamp, (list, tuple))
+            and len(lstamp) == 3
+            and all(isinstance(x, str) for x in lstamp)
+            and lstamp[0].strip()
+            and QColor(lstamp[1]).isValid()
+            and QColor(lstamp[2]).isValid()
+        ):
+            cleaned["label_stamp"] = [lstamp[0], lstamp[1], lstamp[2]]
+
+        if "recent_files" in raw_data:
+            cleaned["recent_files"] = _normalize_recent_files(raw_data.get("recent_files"))
+
+        return cleaned
+
+    def _read_settings_file(self, file_path=None):
+        """アプリと同じ場所の専用JSON設定ファイルが存在すれば読み込んで検証済み辞書を返す"""
+        target = os.path.abspath(file_path) if file_path else get_settings_file_path()
+        if not os.path.exists(target):
+            return None
+        try:
+            with open(target, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return None
+        return self._sanitize_settings_dict(data)
+
+    def _apply_scene_settings(self, sc, settings_data):
+        """検証済み設定辞書をシーンの描画初期値・グリッド設定へ反映する"""
+        if sc is None or not isinstance(settings_data, dict):
+            return
+        if isinstance(settings_data.get("show_grid"), bool):
+            sc.show_grid = settings_data["show_grid"]
+
+        for key, attr in (
+            ("pen_color", "current_pen_color"),
+            ("text_color", "current_text_color"),
+            ("brush_color", "current_brush_color"),
+        ):
+            val = settings_data.get(key)
+            if isinstance(val, str):
+                col = hex_to_color(val)
+                if col.isValid():
+                    setattr(sc, attr, col)
+
+        fill_mode = settings_data.get("fill_mode")
+        if _is_strict_int(fill_mode) and fill_mode in (0, 1, 2):
+            sc.current_fill_mode = fill_mode
+
+        pen_w = settings_data.get("pen_width")
+        if _is_finite_number(pen_w) and 0.1 <= float(pen_w) <= 200.0:
+            sc.pen_width = float(pen_w)
+
+        pen_style = settings_data.get("pen_style")
+        if _is_strict_int(pen_style):
+            try:
+                parsed_style = Qt.PenStyle(pen_style)
+                if parsed_style in ALLOWED_PEN_STYLES:
+                    sc.current_pen_style = parsed_style
+            except Exception:
+                pass
+
+        line_type = settings_data.get("line_type")
+        if line_type in LINE_TYPES:
+            sc.current_line_type = line_type
+        shape_type = settings_data.get("shape_type")
+        if shape_type in SHAPE_TYPES:
+            sc.current_shape_type = shape_type
+
+        font_family = settings_data.get("font_family")
+        if isinstance(font_family, str) and font_family.strip():
+            sc.current_font_family = font_family
+        font_size = settings_data.get("font_size")
+        if _is_finite_number(font_size) and 1.0 <= float(font_size) <= 500.0:
+            sc.current_font_size = float(font_size)
+        if isinstance(settings_data.get("font_bold"), bool):
+            sc.current_font_bold = settings_data["font_bold"]
+        if isinstance(settings_data.get("font_italic"), bool):
+            sc.current_font_italic = settings_data["font_italic"]
+
+        lstamp = settings_data.get("label_stamp")
+        if (
+            isinstance(lstamp, (list, tuple))
+            and len(lstamp) == 3
+            and all(isinstance(x, str) for x in lstamp)
+            and lstamp[0].strip()
+            and QColor(lstamp[1]).isValid()
+            and QColor(lstamp[2]).isValid()
+        ):
+            sc.current_label_stamp = (lstamp[0], lstamp[1], lstamp[2])
+
+    def _write_app_settings_file(self, data, file_path=None, notify=True):
+        """設定辞書をアプリと同じ場所の専用JSONファイルへアトミックに保存する"""
+        target = os.path.abspath(file_path) if file_path else get_settings_file_path()
+        payload = self._default_app_settings_dict()
+        if isinstance(data, dict):
+            payload.update(data)
+        payload["app_name"] = APP_NAME
+        payload["version"] = APP_VERSION
+        payload["settings_format_version"] = SETTINGS_FORMAT_VERSION
+        payload["recent_files"] = _normalize_recent_files(payload.get("recent_files", []))
+
+        target_dir = os.path.dirname(target)
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(suffix=".tmp", dir=target_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, target)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
+
+            if file_path is None:
+                self._settings_dirty = False
+            if notify:
+                self.show_toast(f"設定を保存しました: {os.path.basename(target)}", 2500)
+            return True
+        except Exception as e:
+            if notify:
+                QMessageBox.warning(
+                    self,
+                    "設定保存エラー",
+                    f"設定ファイルを保存できませんでした。\n保存先: {target}\n{e}",
+                )
+            return False
+
+    def _update_app_settings(self, updates, persist=True):
+        """メモリ上の永続設定を更新し、必要に応じて専用JSONファイルへ自動保存する"""
+        if not hasattr(self, "_app_settings") or not isinstance(self._app_settings, dict):
+            self._app_settings = self._default_app_settings_dict()
+        self._app_settings.update(updates)
+        self._settings_dirty = True
+        if persist and not self._is_loading_settings:
+            return self._write_app_settings_file(self._app_settings, notify=False)
+        return False
+
+    def _apply_quick_hint_bar_ui(self, visible):
+        visible = bool(visible)
         self.quick_hint_bar.setVisible(visible)
-        self.settings.setValue("show_quick_hint_bar", visible)
         if hasattr(self, "hint_bar_action"):
             self.hint_bar_action.blockSignals(True)
             self.hint_bar_action.setChecked(visible)
             self.hint_bar_action.blockSignals(False)
+
+    def toggle_quick_hint_bar(self, checked):
+        visible = bool(checked)
+        self._apply_quick_hint_bar_ui(visible)
+        self._update_app_settings({"show_quick_hint_bar": visible}, persist=True)
+
+    def _collect_app_settings_dict(self):
+        """現在の表示・PDF移動・履歴・描画設定を保存用辞書へまとめる"""
+        base = self._default_app_settings_dict()
+        if hasattr(self, "_app_settings") and isinstance(self._app_settings, dict):
+            base.update(self._app_settings)
+        base.update({
+            "app_name": APP_NAME,
+            "version": APP_VERSION,
+            "settings_format_version": SETTINGS_FORMAT_VERSION,
+            "show_quick_hint_bar": bool(self.quick_hint_bar.isVisible()),
+            "pdf_nav_wheel_mode": self.pdf_nav_wheel_mode,
+            "pdf_nav_thumbnails": bool(self.pdf_nav_thumbnails),
+            "pdf_nav_page_keys": bool(self.pdf_nav_page_keys),
+            "recent_files": _normalize_recent_files(self.recent_files),
+        })
+        sc = self.scene
+        if sc is not None:
+            style_val = sc.current_pen_style.value if hasattr(sc.current_pen_style, "value") else int(sc.current_pen_style)
+            if sc.current_pen_style not in ALLOWED_PEN_STYLES:
+                style_val = Qt.PenStyle.SolidLine.value if hasattr(Qt.PenStyle.SolidLine, "value") else int(Qt.PenStyle.SolidLine)
+            pen_w = float(sc.pen_width) if _is_finite_number(sc.pen_width) else 5.0
+            pen_w = max(0.1, min(200.0, pen_w))
+            font_sz = float(sc.current_font_size) if _is_finite_number(sc.current_font_size) else 24.0
+            font_sz = max(1.0, min(500.0, font_sz))
+            base.update({
+                "show_grid": bool(sc.show_grid),
+                "pen_color": color_to_hex(sc.current_pen_color),
+                "text_color": color_to_hex(sc.current_text_color),
+                "brush_color": color_to_hex(sc.current_brush_color),
+                "fill_mode": int(sc.current_fill_mode) if sc.current_fill_mode in (0, 1, 2) else 0,
+                "pen_width": pen_w,
+                "pen_style": int(style_val),
+                "line_type": sc.current_line_type if sc.current_line_type in LINE_TYPES else "line",
+                "shape_type": sc.current_shape_type if sc.current_shape_type in SHAPE_TYPES else "rect",
+                "font_family": sc.current_font_family if isinstance(sc.current_font_family, str) and sc.current_font_family.strip() else DEFAULT_FONT_FAMILY,
+                "font_size": font_sz,
+                "font_bold": bool(sc.current_font_bold),
+                "font_italic": bool(sc.current_font_italic),
+                "label_stamp": list(sc.current_label_stamp),
+            })
+        return base
+
+    def save_app_settings(self, file_path=None, notify=True):
+        """現在の全設定をアプリと同じ場所の専用JSONファイルへ安全に保存する"""
+        data = self._collect_app_settings_dict()
+        ok = self._write_app_settings_file(data, file_path=file_path, notify=notify)
+        if ok and file_path is None:
+            self._app_settings = dict(data)
+        return ok
+
+    def _load_and_apply_settings_file(self, file_path=None):
+        """アプリと同じ場所の専用JSON設定ファイルが存在すれば読み込んでUIへ反映する"""
+        data = self._read_settings_file(file_path=file_path)
+        if data is None:
+            return False
+
+        prev_loading = self._is_loading_settings
+        self._is_loading_settings = True
+        try:
+            self._app_settings.update(data)
+            if "recent_files" in data:
+                self.recent_files = _normalize_recent_files(data["recent_files"])
+                self._rebuild_recent_menu()
+            if isinstance(data.get("show_quick_hint_bar"), bool):
+                self._apply_quick_hint_bar_ui(data["show_quick_hint_bar"])
+
+            wheel_mode = data.get("pdf_nav_wheel_mode")
+            if wheel_mode in ALLOWED_PDF_NAV_WHEEL_MODES:
+                self.pdf_nav_wheel_mode = wheel_mode
+                if hasattr(self, "page_wheel_actions"):
+                    for m, act in self.page_wheel_actions.items():
+                        act.blockSignals(True)
+                        act.setChecked(m == wheel_mode)
+                        act.blockSignals(False)
+            if isinstance(data.get("pdf_nav_thumbnails"), bool):
+                self.pdf_nav_thumbnails = data["pdf_nav_thumbnails"]
+                if hasattr(self, "pdf_thumbnails_action"):
+                    self.pdf_thumbnails_action.blockSignals(True)
+                    self.pdf_thumbnails_action.setChecked(self.pdf_nav_thumbnails)
+                    self.pdf_thumbnails_action.blockSignals(False)
+            if isinstance(data.get("pdf_nav_page_keys"), bool):
+                self.pdf_nav_page_keys = data["pdf_nav_page_keys"]
+                if hasattr(self, "pdf_page_keys_action"):
+                    self.pdf_page_keys_action.blockSignals(True)
+                    self.pdf_page_keys_action.setChecked(self.pdf_nav_page_keys)
+                    self.pdf_page_keys_action.blockSignals(False)
+
+            self._apply_scene_settings(self.scene, data)
+            if hasattr(self, "grid_action") and self.scene is not None:
+                self.grid_action.blockSignals(True)
+                self.grid_action.setChecked(self.scene.show_grid)
+                self.grid_action.blockSignals(False)
+            self._sync_toolbar_from_active_scene()
+            self.update_ui_state()
+        finally:
+            self._is_loading_settings = prev_loading
+        return True
 
     def init_statusbar(self):
         """現在のツール・座標・キャンバスサイズ・ズーム率を表示するステータスバーを構築"""
@@ -9118,6 +9520,20 @@ class AdvancedAnnotationApp(QMainWindow):
         )
         self.status_fit_btn.clicked.connect(self.fit_to_view)
         sb.addPermanentWidget(self.status_fit_btn)
+
+        self.status_save_settings_btn = QToolButton(sb)
+        self.status_save_settings_btn.setText("⚙️ 設定保存")
+        self.status_save_settings_btn.setToolTip(
+            f"現在の表示・移動方法・描画初期設定をアプリと同じ場所へ保存します\n{get_settings_file_path()}"
+        )
+        self.status_save_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_save_settings_btn.setStyleSheet(
+            "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; "
+            "border-radius: 3px; color: #163B65; font-size: 8.5pt; padding: 1px 7px; min-height: 18px; }"
+            "QToolButton:hover { background-color: #E3EEF9; border-color: #005FB8; color: #005FB8; }"
+        )
+        self.status_save_settings_btn.clicked.connect(lambda: self.save_app_settings(notify=True))
+        sb.addPermanentWidget(self.status_save_settings_btn)
 
     def _update_cursor_coords(self, scene_pos):
         if self.scene is not None and self.scene.bg_item is not None:
@@ -9499,8 +9915,10 @@ class AdvancedAnnotationApp(QMainWindow):
             self.scene.invalidate_handles()
 
     def toggle_grid(self, checked):
-        self.scene.show_grid = bool(checked)
+        enabled = bool(checked)
+        self.scene.show_grid = enabled
         self.scene.invalidate(self.scene.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
+        self._update_app_settings({"show_grid": enabled}, persist=True)
 
     def configure_next_stamp_number(self):
         val, ok = QInputDialog.getInt(
@@ -9957,7 +10375,7 @@ class AdvancedAnnotationApp(QMainWindow):
         if not os.path.exists(file_path):
             QMessageBox.warning(self, "エラー", f"ファイルが見つかりませんでした。\n{file_path}")
             self.recent_files = [p for p in self.recent_files if os.path.normcase(p) != os.path.normcase(file_path)]
-            self.settings.setValue("recent_files", self.recent_files)
+            self._update_app_settings({"recent_files": list(self.recent_files)}, persist=True)
             self._rebuild_recent_menu()
             return
 
@@ -10423,7 +10841,7 @@ class AdvancedAnnotationApp(QMainWindow):
         )
         if reply != QMessageBox.StandardButton.Yes:
             return False
-        self.set_pdf_nav_wheel_mode("none")
+        self.set_pdf_nav_wheel_mode("none", persist=False)
         return True
 
     def load_pdf_page(self):
@@ -10484,15 +10902,18 @@ class AdvancedAnnotationApp(QMainWindow):
         menu.addAction(self.pdf_page_keys_action)
         return menu
 
-    def set_pdf_nav_wheel_mode(self, mode):
-        if mode not in ("none", "continuous", "edge", "alt", "always"):
+    def set_pdf_nav_wheel_mode(self, mode, persist=True):
+        if mode not in ALLOWED_PDF_NAV_WHEEL_MODES:
             mode = "continuous"
         prev_mode = self.pdf_nav_wheel_mode
         self.pdf_nav_wheel_mode = mode
-        self.settings.setValue("pdf_nav_wheel_mode", mode)
+        if persist:
+            self._update_app_settings({"pdf_nav_wheel_mode": mode}, persist=True)
         if hasattr(self, "page_wheel_actions"):
             for m, act in self.page_wheel_actions.items():
+                act.blockSignals(True)
                 act.setChecked(m == mode)
+                act.blockSignals(False)
 
         # 開いている全複数ページタブを連続モード <-> 単ページモードへ安全に同期
         if (prev_mode == "continuous") != (mode == "continuous"):
@@ -10519,7 +10940,7 @@ class AdvancedAnnotationApp(QMainWindow):
     def set_pdf_nav_thumbnails(self, enabled):
         val = bool(enabled)
         self.pdf_nav_thumbnails = val
-        self.settings.setValue("pdf_nav_thumbnails", val)
+        self._update_app_settings({"pdf_nav_thumbnails": val}, persist=True)
         if hasattr(self, "pdf_thumbnails_action"):
             self.pdf_thumbnails_action.blockSignals(True)
             self.pdf_thumbnails_action.setChecked(val)
@@ -10531,7 +10952,7 @@ class AdvancedAnnotationApp(QMainWindow):
     def set_pdf_nav_page_keys(self, enabled):
         val = bool(enabled)
         self.pdf_nav_page_keys = val
-        self.settings.setValue("pdf_nav_page_keys", val)
+        self._update_app_settings({"pdf_nav_page_keys": val}, persist=True)
         if hasattr(self, "pdf_page_keys_action"):
             self.pdf_page_keys_action.blockSignals(True)
             self.pdf_page_keys_action.setChecked(val)
@@ -10915,230 +11336,6 @@ class AdvancedAnnotationApp(QMainWindow):
 
             if direction in ("right", "left"):
                 total_w = w1 + gap + w2
-                total_h = max(h1, h2)
-                y1 = (total_h - h1) // 2
-                y2 = (total_h - h2) // 2
-                if direction == "right":
-                    x1, x2 = 0, w1 + gap
-                else:
-                    x2, x1 = 0, w2 + gap
-            else:
-                total_w = max(w1, w2)
-                total_h = h1 + gap + h2
-                x1 = (total_w - w1) // 2
-                x2 = (total_w - w2) // 2
-                if direction == "bottom":
-                    y1, y2 = 0, h1 + gap
-                else:
-                    y2, y1 = 0, h2 + gap
-
-            bg_fill = self.scene.current_brush_color if self.scene.use_fill else QColor(Qt.GlobalColor.white)
-            combined = QPixmap(total_w, total_h)
-            combined.fill(bg_fill)
-
-            painter = QPainter(combined)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            painter.drawPixmap(x1, y1, first_pix)
-            painter.drawPixmap(x2, y2, second_pix)
-            painter.end()
-
-            for item in self.scene.annotation_items():
-                item.moveBy(float(x1), float(y1))
-
-            self.scene.bg_item.setPixmap(combined)
-            self.scene.setSceneRect(QRectF(combined.rect()))
-            self.scene.original_image_rect = QRectF(combined.rect())
-
-            if opts["add_labels"]:
-                sf = max(0.85, min(2.2, min(total_w, total_h) / 720.0))
-                if direction in ("right", "bottom"):
-                    pos_before = QPointF(x1 + 54.0 * sf, y1 + 30.0 * sf)
-                    pos_after = QPointF(x2 + 50.0 * sf, y2 + 30.0 * sf)
-                else:
-                    pos_before = QPointF(x2 + 54.0 * sf, y2 + 30.0 * sf)
-                    pos_after = QPointF(x1 + 50.0 * sf, y1 + 30.0 * sf)
-                b_item = LabelStampItem("Before", bg_color="#1565C0", text_color="#FFFFFF", scale_factor=sf)
-                b_item.setPos(pos_before)
-                b_item.setZValue(self.scene.get_next_z_value())
-                self.scene.addItem(b_item)
-
-                a_item = LabelStampItem("After", bg_color="#2E7D32", text_color="#FFFFFF", scale_factor=sf)
-                a_item.setPos(pos_after)
-                a_item.setZValue(self.scene.get_next_z_value())
-                self.scene.addItem(a_item)
-
-            self.scene.update_margin_handles()
-            self.scene.has_unsaved_changes = True
-            self.scene.save_state()
-            self.fit_to_view()
-            self.show_toast(f"2枚の画像を連結しました ({total_w} × {total_h} px)")
-        except Exception as e:
-            QMessageBox.critical(self, "エラー", f"画像の連結処理中にエラーが発生しました。\n{e}")
-
-    def add_canvas_frame_and_shadow(self):
-        """現在のキャンバス外周に見やすい枠線・立体ドロップシャドウを追加する（Undo完全対応）"""
-        if self.scene.bg_item is None:
-            QMessageBox.information(self, "案内", "先に画像やPDFを開くか画面撮影を行ってください。")
-            return
-        if not self._ensure_single_page_for_canvas_op("外周に枠線・ドロップシャドウを追加"):
-            return
-
-        dlg = CanvasFrameDialog(self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        has_border, has_shadow, pad, rounded = dlg.get_values()
-        try:
-            src_pix = self.scene.bg_item.pixmap()
-            w, h = src_pix.width(), src_pix.height()
-            new_w = w + pad * 2
-            new_h = h + pad * 2
-            rad = 8.0 if rounded else 0.0
-
-            out_pix = QPixmap(new_w, new_h)
-            out_pix.fill(QColor(Qt.GlobalColor.white))
-
-            if has_shadow and pad > 0:
-                # 黒シルエットを多段バイリニアぼかしで滑らかな自然ドロップシャドウに変換
-                shadow_canvas = QPixmap(new_w, new_h)
-                shadow_canvas.fill(QColor(Qt.GlobalColor.white))
-                sp = QPainter(shadow_canvas)
-                sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                sp.setPen(Qt.PenStyle.NoPen)
-                sp.setBrush(QBrush(QColor(15, 23, 42, 115)))
-                shadow_rect = QRectF(float(pad), float(pad) + max(2.0, pad * 0.16), float(w), float(h))
-                if rad > 0.0:
-                    sp.drawRoundedRect(shadow_rect, rad, rad)
-                else:
-                    sp.drawRect(shadow_rect)
-                sp.end()
-                out_pix = create_blur_pixmap(shadow_canvas, strength=max(8, int(round(pad * 0.65))))
-
-            painter = QPainter(out_pix)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-
-            img_rect = QRectF(float(pad), float(pad), float(w), float(h))
-            clip_path = QPainterPath()
-            if rad > 0.0:
-                clip_path.addRoundedRect(img_rect, rad, rad)
-            else:
-                clip_path.addRect(img_rect)
-
-            painter.save()
-            painter.setClipPath(clip_path)
-            painter.drawPixmap(img_rect, src_pix, QRectF(src_pix.rect()))
-            painter.restore()
-
-            if has_border:
-                border_pen = QPen(QColor("#CBD5E1"), 1.5)
-                painter.setPen(border_pen)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                inset = img_rect.adjusted(0.75, 0.75, -0.75, -0.75)
-                if rad > 0.0:
-                    painter.drawRoundedRect(inset, rad, rad)
-                else:
-                    painter.drawRect(inset)
-            painter.end()
-
-            if pad != 0:
-                for item in self.scene.annotation_items():
-                    item.moveBy(float(pad), float(pad))
-
-            self.scene.bg_item.setPixmap(out_pix)
-            self.scene.setSceneRect(QRectF(out_pix.rect()))
-            self.scene.original_image_rect = QRectF(out_pix.rect())
-            self.scene.update_margin_handles()
-            self.scene.has_unsaved_changes = True
-            self.scene.save_state()
-            self.fit_to_view()
-            self.show_toast("外周に枠線・ドロップシャドウを追加しました")
-        except Exception as e:
-            QMessageBox.critical(self, "エラー", f"外周装飾の追加中にエラーが発生しました。\n{e}")
-
-    def start_screen_capture(self, insert_as_annotation=False):
-        """ウィンドウを一時的に隠してデスクトップ画面の任意範囲を撮影する"""
-        if insert_as_annotation and self.scene.bg_item is None:
-            insert_as_annotation = False
-
-        self._capture_insert_mode = insert_as_annotation
-        self._capture_was_maximized = self.isMaximized()
-        self.hide()
-        QApplication.processEvents()
-        QTimer.singleShot(280, self._launch_capture_overlay)
-
-    def _launch_capture_overlay(self):
-        try:
-            screens = QGuiApplication.screens()
-            if not screens:
-                self._restore_after_capture()
-                QMessageBox.warning(self, "エラー", "画面の取得に失敗しました。")
-                return
-            target_screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen() or screens[0]
-            init_idx = screens.index(target_screen) if target_screen in screens else 0
-            self._capture_overlay = ScreenCaptureOverlay(screens, initial_index=init_idx)
-            if self._capture_overlay.full_pixmap.isNull():
-                self._capture_overlay.deleteLater()
-                self._capture_overlay = None
-                self._restore_after_capture()
-                QMessageBox.warning(self, "エラー", "スクリーンショットの取得に失敗しました。")
-                return
-            self._capture_overlay.captured.connect(self._on_capture_finished)
-            self._capture_overlay.show()
-            self._capture_overlay.raise_()
-            self._capture_overlay.activateWindow()
-        except Exception as e:
-            self._restore_after_capture()
-            QMessageBox.critical(self, "エラー", f"画面撮影の開始に失敗しました。\n{e}")
-
-    def _restore_after_capture(self):
-        if self._capture_was_maximized:
-            self.showMaximized()
-        else:
-            self.showNormal()
-        self.raise_()
-        self.activateWindow()
-
-    def _on_capture_finished(self, pixmap):
-        self._capture_overlay = None
-        self._restore_after_capture()
-        if pixmap is None or pixmap.isNull():
-            return
-        if self._capture_insert_mode and self.scene.bg_item is not None:
-            self._insert_pixmap_annotation(pixmap)
-            self.show_toast("撮影した画像を注釈として挿入しました")
-        else:
-            self._prepare_tab_for_new_document()
-            self._load_pixmap_as_new_canvas(pixmap, "screenshot")
-            self.show_toast(f"画面を撮影しました ({pixmap.width()} × {pixmap.height()} px)")
-
-    def apply_margin(self, top, bottom, left, right, color):
-        """余白を作成・削減して背景画像に適用し、既存の注釈をシフトして位置を補正する"""
-        if self.scene.bg_item is None:
-            return
-        try:
-            current_bg_pixmap = self.scene.bg_item.pixmap()
-            orig_w = current_bg_pixmap.width()
-            orig_h = current_bg_pixmap.height()
-
-            new_w = max(10, orig_w + left + right)
-            new_h = max(10, orig_h + top + bottom)
-
-            new_pixmap = QPixmap(new_w, new_h)
-            new_pixmap.fill(color)
-
-            src_x = -left if left < 0 else 0
-            src_y = -top if top < 0 else 0
-            src_w = max(1, orig_w - (-left if left < 0 else 0) - (-right if right < 0 else 0))
-            src_h = max(1, orig_h - (-top if top < 0 else 0) - (-bottom if bottom < 0 else 0))
-
-            dest_x = left if left >= 0 else 0
-            dest_y = top if top >= 0 else 0
-
-            painter = QPainter(new_pixmap)
-            painter.drawPixmap(dest_x, dest_y, current_bg_pixmap, src_x, src_y, src_w, src_h)
-            painter.end()
-
             for item in self.scene.annotation_items():
                 item.moveBy(float(left), float(top))
 
@@ -11919,6 +12116,8 @@ class AdvancedAnnotationApp(QMainWindow):
                 event.ignore()
                 return
 
+        if self._settings_dirty:
+            self._write_app_settings_file(self._app_settings, notify=False)
         self._is_closing = True
         self.thumbnail_panel.clear_panel()
         for tab in list(self._tab_map.values()):
