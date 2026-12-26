@@ -11346,6 +11346,141 @@ class AdvancedAnnotationApp(QMainWindow):
                     item.setSourcePoint(src_scene)
             elif isinstance(item, CalloutItem):
                 tl = rot_pt(item.mapToScene(item.box_rect().topLeft()))
+                br = rot_pt(item.mapToScene(item.box_rect().bottomRight()))
+                tp = rot_pt(item.mapToScene(item.tip_point()))
+                item.setPos(QPointF(0, 0))
+                item.setBoxRect(QRectF(tl, br).normalized())
+                item.setTipPoint(tp)
+            elif isinstance(item, CustomPolygonItem):
+                new_pts = [rot_pt(item.mapToScene(pt)) for pt in item.polygon()]
+                item.setPos(QPointF(0, 0))
+                item.setPolygon(QPolygonF(new_pts))
+            elif isinstance(item, CustomPathItem):
+                scene_path = item.path().translated(item.pos())
+                item.setPos(QPointF(0, 0))
+                item.setPath(t_scene.map(scene_path))
+            elif isinstance(item, CustomPixmapItem):
+                tl = rot_pt(item.mapToScene(item.rect().topLeft()))
+                br = rot_pt(item.mapToScene(item.rect().bottomRight()))
+                nr = QRectF(tl, br).normalized()
+                item.original_pixmap = item.original_pixmap.transformed(
+                    t_img, Qt.TransformationMode.SmoothTransformation
+                )
+                item.setPos(nr.topLeft())
+                item.setRect(QRectF(0, 0, nr.width(), nr.height()))
+            elif isinstance(item, (CustomTextItem, NumberStampItem, LabelStampItem)):
+                center = item.sceneBoundingRect().center()
+                new_center = rot_pt(center)
+                delta = new_center - center
+                item.moveBy(delta.x(), delta.y())
+
+        self.scene.bg_item.setPixmap(new_bg)
+        self.scene.setSceneRect(QRectF(new_bg.rect()))
+        if not self.scene.original_image_rect.isEmpty():
+            r = self.scene.original_image_rect
+            self.scene.original_image_rect = QRectF(rot_pt(r.topLeft()), rot_pt(r.bottomRight())).normalized()
+
+        self.scene.update_margin_handles()
+        self.scene.has_unsaved_changes = True
+        self.scene.save_state()
+        self.fit_to_view()
+        self.show_toast(f"キャンバスを {angle_deg}° 回転しました", 1800)
+
+    def _on_crop_selection_changed(self, has_valid):
+        if has_valid and self.scene.current_tool == "crop":
+            self.crop_bar.reposition()
+            self.crop_bar.show()
+            self.crop_bar.raise_()
+        else:
+            self.crop_bar.hide()
+
+    def confirm_crop(self):
+        if self.scene.crop_rect is not None and self.scene.crop_rect.width() >= 10 and self.scene.crop_rect.height() >= 10:
+            self.apply_crop(QRectF(self.scene.crop_rect))
+
+    def cancel_crop(self):
+        self.scene.clear_crop_selection()
+        self.crop_bar.hide()
+        self.set_tool("select")
+
+    def apply_crop(self, crop_rect):
+        """指定範囲で背景画像と注釈を切り抜く（Undo完全対応）"""
+        if self.scene.bg_item is None:
+            return
+        try:
+            sr = self.scene.sceneRect()
+            clamped = crop_rect.intersected(sr)
+            x = int(round(clamped.left() - sr.left()))
+            y = int(round(clamped.top() - sr.top()))
+            w = max(10, int(round(clamped.width())))
+            h = max(10, int(round(clamped.height())))
+
+            bg = self.scene.bg_item.pixmap()
+            x = max(0, min(bg.width() - 1, x))
+            y = max(0, min(bg.height() - 1, y))
+            w = min(bg.width() - x, w)
+            h = min(bg.height() - y, h)
+            if w < 10 or h < 10:
+                return
+
+            cropped_bg = bg.copy(x, y, w, h)
+            for item in self.scene.annotation_items():
+                item.moveBy(float(-x), float(-y))
+
+            self.scene.bg_item.setPixmap(cropped_bg)
+            self.scene.setSceneRect(QRectF(cropped_bg.rect()))
+            self.scene.original_image_rect = QRectF(cropped_bg.rect())
+            self.scene.prune_outside_annotations()
+            self.scene.clear_crop_selection()
+            self.crop_bar.hide()
+            self.scene.has_unsaved_changes = True
+            self.scene.save_state()
+            self.set_tool("select")
+            self.fit_to_view()
+            self.show_toast(f"切り抜きました ({w} × {h} px)")
+        except Exception as e:
+            QMessageBox.critical(self, "エラー", f"切り抜き処理中にエラーが発生しました。\n{e}")
+
+    def _load_pixmap_from_any_path(self, file_path):
+        """画像ファイルまたはPDF指定ページをQPixmapとして読み込む"""
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext == ".pdf":
+            doc = _get_pymupdf().open(file_path)
+            try:
+                if doc.needs_pass:
+                    pw, ok = QInputDialog.getText(
+                        self, "パスワード保護されたPDF", "PDFのパスワードを入力してください:",
+                        QLineEdit.EchoMode.Password,
+                    )
+                    if not ok or not doc.authenticate(pw):
+                        return QPixmap()
+                if len(doc) == 0:
+                    return QPixmap()
+                page_num = 0
+                if len(doc) > 1:
+                    val, ok = QInputDialog.getInt(
+                        self, "ページ選択", f"連結するPDFのページ番号を入力してください (1〜{len(doc)}):",
+                        1, 1, len(doc), 1,
+                    )
+                    if not ok:
+                        return QPixmap()
+                    page_num = val - 1
+                return render_pdf_page_to_pixmap(doc.load_page(page_num))
+            finally:
+                doc.close()
+        reader = QImageReader(file_path)
+        reader.setAutoTransform(True)
+        img = reader.read()
+        return QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+
+    def stitch_canvas_image(self):
+        """現在のキャンバスにもう1枚の画像を左右または上下に並べて連結する（Undo完全対応）"""
+        if self.scene.bg_item is None:
+            QMessageBox.information(self, "案内", "先に1枚目となる画像やPDFを開くか画面撮影を行ってください。")
+            return
+        if not self._ensure_single_page_for_canvas_op("画像を並べて連結"):
+            return
+
         dlg = StitchImageDialog(self, default_dir=self.current_dir)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
