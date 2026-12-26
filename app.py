@@ -11336,6 +11336,230 @@ class AdvancedAnnotationApp(QMainWindow):
 
             if direction in ("right", "left"):
                 total_w = w1 + gap + w2
+                total_h = max(h1, h2)
+                y1 = (total_h - h1) // 2
+                y2 = (total_h - h2) // 2
+                if direction == "right":
+                    x1, x2 = 0, w1 + gap
+                else:
+                    x2, x1 = 0, w2 + gap
+            else:
+                total_w = max(w1, w2)
+                total_h = h1 + gap + h2
+                x1 = (total_w - w1) // 2
+                x2 = (total_w - w2) // 2
+                if direction == "bottom":
+                    y1, y2 = 0, h1 + gap
+                else:
+                    y2, y1 = 0, h2 + gap
+
+            bg_fill = self.scene.current_brush_color if self.scene.use_fill else QColor(Qt.GlobalColor.white)
+            combined = QPixmap(total_w, total_h)
+            combined.fill(bg_fill)
+
+            painter = QPainter(combined)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(x1, y1, first_pix)
+            painter.drawPixmap(x2, y2, second_pix)
+            painter.end()
+
+            for item in self.scene.annotation_items():
+                item.moveBy(float(x1), float(y1))
+
+            self.scene.bg_item.setPixmap(combined)
+            self.scene.setSceneRect(QRectF(combined.rect()))
+            self.scene.original_image_rect = QRectF(combined.rect())
+
+            if opts["add_labels"]:
+                sf = max(0.85, min(2.2, min(total_w, total_h) / 720.0))
+                if direction in ("right", "bottom"):
+                    pos_before = QPointF(x1 + 54.0 * sf, y1 + 30.0 * sf)
+                    pos_after = QPointF(x2 + 50.0 * sf, y2 + 30.0 * sf)
+                else:
+                    pos_before = QPointF(x2 + 54.0 * sf, y2 + 30.0 * sf)
+                    pos_after = QPointF(x1 + 50.0 * sf, y1 + 30.0 * sf)
+                b_item = LabelStampItem("Before", bg_color="#1565C0", text_color="#FFFFFF", scale_factor=sf)
+                b_item.setPos(pos_before)
+                b_item.setZValue(self.scene.get_next_z_value())
+                self.scene.addItem(b_item)
+
+                a_item = LabelStampItem("After", bg_color="#2E7D32", text_color="#FFFFFF", scale_factor=sf)
+                a_item.setPos(pos_after)
+                a_item.setZValue(self.scene.get_next_z_value())
+                self.scene.addItem(a_item)
+
+            self.scene.update_margin_handles()
+            self.scene.has_unsaved_changes = True
+            self.scene.save_state()
+            self.fit_to_view()
+            self.show_toast(f"2枚の画像を連結しました ({total_w} × {total_h} px)")
+        except Exception as e:
+            QMessageBox.critical(self, "エラー", f"画像の連結処理中にエラーが発生しました。\n{e}")
+
+    def add_canvas_frame_and_shadow(self):
+        """現在のキャンバス外周に見やすい枠線・立体ドロップシャドウを追加する（Undo完全対応）"""
+        if self.scene.bg_item is None:
+            QMessageBox.information(self, "案内", "先に画像やPDFを開くか画面撮影を行ってください。")
+            return
+        if not self._ensure_single_page_for_canvas_op("外周に枠線・ドロップシャドウを追加"):
+            return
+
+        dlg = CanvasFrameDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        has_border, has_shadow, pad, rounded = dlg.get_values()
+        try:
+            src_pix = self.scene.bg_item.pixmap()
+            w, h = src_pix.width(), src_pix.height()
+            new_w = w + pad * 2
+            new_h = h + pad * 2
+            rad = 8.0 if rounded else 0.0
+
+            out_pix = QPixmap(new_w, new_h)
+            out_pix.fill(QColor(Qt.GlobalColor.white))
+
+            if has_shadow and pad > 0:
+                # 黒シルエットを多段バイリニアぼかしで滑らかな自然ドロップシャドウに変換
+                shadow_canvas = QPixmap(new_w, new_h)
+                shadow_canvas.fill(QColor(Qt.GlobalColor.white))
+                sp = QPainter(shadow_canvas)
+                sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                sp.setPen(Qt.PenStyle.NoPen)
+                sp.setBrush(QBrush(QColor(15, 23, 42, 115)))
+                shadow_rect = QRectF(float(pad), float(pad) + max(2.0, pad * 0.16), float(w), float(h))
+                if rad > 0.0:
+                    sp.drawRoundedRect(shadow_rect, rad, rad)
+                else:
+                    sp.drawRect(shadow_rect)
+                sp.end()
+                out_pix = create_blur_pixmap(shadow_canvas, strength=max(8, int(round(pad * 0.65))))
+
+            painter = QPainter(out_pix)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+            img_rect = QRectF(float(pad), float(pad), float(w), float(h))
+            clip_path = QPainterPath()
+            if rad > 0.0:
+                clip_path.addRoundedRect(img_rect, rad, rad)
+            else:
+                clip_path.addRect(img_rect)
+
+            painter.save()
+            painter.setClipPath(clip_path)
+            painter.drawPixmap(img_rect, src_pix, QRectF(src_pix.rect()))
+            painter.restore()
+
+            if has_border:
+                border_pen = QPen(QColor("#CBD5E1"), 1.5)
+                painter.setPen(border_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                inset = img_rect.adjusted(0.75, 0.75, -0.75, -0.75)
+                if rad > 0.0:
+                    painter.drawRoundedRect(inset, rad, rad)
+                else:
+                    painter.drawRect(inset)
+            painter.end()
+
+            if pad != 0:
+                for item in self.scene.annotation_items():
+                    item.moveBy(float(pad), float(pad))
+
+            self.scene.bg_item.setPixmap(out_pix)
+            self.scene.setSceneRect(QRectF(out_pix.rect()))
+            self.scene.original_image_rect = QRectF(out_pix.rect())
+            self.scene.update_margin_handles()
+            self.scene.has_unsaved_changes = True
+            self.scene.save_state()
+            self.fit_to_view()
+            self.show_toast("外周に枠線・ドロップシャドウを追加しました")
+        except Exception as e:
+            QMessageBox.critical(self, "エラー", f"外周装飾の追加中にエラーが発生しました。\n{e}")
+
+    def start_screen_capture(self, insert_as_annotation=False):
+        """ウィンドウを一時的に隠してデスクトップ画面の任意範囲を撮影する"""
+        if insert_as_annotation and self.scene.bg_item is None:
+            insert_as_annotation = False
+
+        self._capture_insert_mode = insert_as_annotation
+        self._capture_was_maximized = self.isMaximized()
+        self.hide()
+        QApplication.processEvents()
+        QTimer.singleShot(280, self._launch_capture_overlay)
+
+    def _launch_capture_overlay(self):
+        try:
+            screens = QGuiApplication.screens()
+            if not screens:
+                self._restore_after_capture()
+                QMessageBox.warning(self, "エラー", "画面の取得に失敗しました。")
+                return
+            target_screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen() or screens[0]
+            init_idx = screens.index(target_screen) if target_screen in screens else 0
+            self._capture_overlay = ScreenCaptureOverlay(screens, initial_index=init_idx)
+            if self._capture_overlay.full_pixmap.isNull():
+                self._capture_overlay.deleteLater()
+                self._capture_overlay = None
+                self._restore_after_capture()
+                QMessageBox.warning(self, "エラー", "スクリーンショットの取得に失敗しました。")
+                return
+            self._capture_overlay.captured.connect(self._on_capture_finished)
+            self._capture_overlay.show()
+            self._capture_overlay.raise_()
+            self._capture_overlay.activateWindow()
+        except Exception as e:
+            self._restore_after_capture()
+            QMessageBox.critical(self, "エラー", f"画面撮影の開始に失敗しました。\n{e}")
+
+    def _restore_after_capture(self):
+        if self._capture_was_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _on_capture_finished(self, pixmap):
+        self._capture_overlay = None
+        self._restore_after_capture()
+        if pixmap is None or pixmap.isNull():
+            return
+        if self._capture_insert_mode and self.scene.bg_item is not None:
+            self._insert_pixmap_annotation(pixmap)
+            self.show_toast("撮影した画像を注釈として挿入しました")
+        else:
+            self._prepare_tab_for_new_document()
+            self._load_pixmap_as_new_canvas(pixmap, "screenshot")
+            self.show_toast(f"画面を撮影しました ({pixmap.width()} × {pixmap.height()} px)")
+
+    def apply_margin(self, top, bottom, left, right, color):
+        """余白を作成・削減して背景画像に適用し、既存の注釈をシフトして位置を補正する"""
+        if self.scene.bg_item is None:
+            return
+        try:
+            current_bg_pixmap = self.scene.bg_item.pixmap()
+            orig_w = current_bg_pixmap.width()
+            orig_h = current_bg_pixmap.height()
+
+            new_w = max(10, orig_w + left + right)
+            new_h = max(10, orig_h + top + bottom)
+
+            new_pixmap = QPixmap(new_w, new_h)
+            new_pixmap.fill(color)
+
+            src_x = -left if left < 0 else 0
+            src_y = -top if top < 0 else 0
+            src_w = max(1, orig_w - (-left if left < 0 else 0) - (-right if right < 0 else 0))
+            src_h = max(1, orig_h - (-top if top < 0 else 0) - (-bottom if bottom < 0 else 0))
+
+            dest_x = left if left >= 0 else 0
+            dest_y = top if top >= 0 else 0
+
+            painter = QPainter(new_pixmap)
+            painter.drawPixmap(dest_x, dest_y, current_bg_pixmap, src_x, src_y, src_w, src_h)
+            painter.end()
+
             for item in self.scene.annotation_items():
                 item.moveBy(float(left), float(top))
 
