@@ -1,3 +1,5 @@
+import bisect
+import contextlib
 import sys
 import os
 import re
@@ -55,7 +57,7 @@ def _is_qt_alive(obj):
         return False
 
 APP_NAME = "HandwrittenImageMiya"
-APP_VERSION = "v2.2.0"
+APP_VERSION = "v2.3.0"
 PROJECT_FORMAT_VERSION = "2.1.0"
 SINGLE_INSTANCE_MUTEX_NAME = f"Local\\{APP_NAME}_SingleInstance_Mutex_v1"
 SINGLE_INSTANCE_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"{APP_NAME}_SingleInstance.lock")
@@ -213,6 +215,26 @@ def _normalize_recent_files(paths):
         if len(result) >= MAX_RECENT_FILES:
             break
     return result
+
+
+def _write_json_atomic(file_path, payload, *, indent=None, separators=None):
+    """JSONデータを一括シリアライズし、一時ファイル+fsync+置換で安全かつ高速に書き出す"""
+    target = os.path.abspath(file_path)
+    target_dir = os.path.dirname(target)
+    os.makedirs(target_dir, exist_ok=True)
+    serialized = json.dumps(payload, ensure_ascii=False, indent=indent, separators=separators)
+    fd, tmp_path = tempfile.mkstemp(suffix=".tmp", dir=target_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(serialized)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        raise
 
 
 def resource_path(relative_path):
@@ -1463,6 +1485,14 @@ class CustomTextItem(QGraphicsTextItem):
 
 class CustomPixmapItem(QGraphicsItem):
     """注釈として挿入された画像・モザイク・ぼかしパッチアイテム（枠線・ドロップシャドウ対応）"""
+    _SHADOW_LAYERS = (
+        (4.0, 6.0, 3.0, QBrush(QColor(15, 23, 42, 16))),
+        (3.0, 4.5, 1.5, QBrush(QColor(15, 23, 42, 24))),
+        (1.5, 2.5, 0.5, QBrush(QColor(15, 23, 42, 34))),
+    )
+    _BORDER_PEN = QPen(QColor("#94A3B8"), 1.5)
+    _SELECT_PEN = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
+
     def __init__(self, pixmap, rect, parent=None, has_border=False, has_shadow=False):
         super().__init__(parent)
         self.original_pixmap = pixmap
@@ -1510,26 +1540,20 @@ class CustomPixmapItem(QGraphicsItem):
 
         if self._has_shadow:
             painter.setPen(Qt.PenStyle.NoPen)
-            for offset_x, offset_y, grow, alpha in (
-                (4.0, 6.0, 3.0, 16),
-                (3.0, 4.5, 1.5, 24),
-                (1.5, 2.5, 0.5, 34),
-            ):
+            for offset_x, offset_y, grow, shadow_brush in self._SHADOW_LAYERS:
                 sr = self._rect.adjusted(-grow + offset_x, -grow + offset_y, grow + offset_x, grow + offset_y)
-                painter.setBrush(QBrush(QColor(15, 23, 42, alpha)))
+                painter.setBrush(shadow_brush)
                 painter.drawRoundedRect(sr, 3.0, 3.0)
 
         painter.drawPixmap(self._rect, self.original_pixmap, QRectF(self.original_pixmap.rect()))
 
         if self._has_border:
-            border_pen = QPen(QColor("#94A3B8"), 1.5)
-            painter.setPen(border_pen)
+            painter.setPen(self._BORDER_PEN)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(self._rect)
 
         if self.isSelected():
-            pen = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
-            painter.setPen(pen)
+            painter.setPen(self._SELECT_PEN)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(self._rect)
         painter.restore()
@@ -1805,13 +1829,18 @@ class CalloutItem(QGraphicsItem):
 
 class SpotlightItem(QGraphicsItem):
     """指定範囲だけ明るく際立たせ周囲を暗くして注目箇所を一目で伝えるアイテム"""
+    _SELECT_PEN = QPen(QColor(0, 150, 255), 0, Qt.PenStyle.DashLine)
+
     def __init__(self, rect, pen, dim_alpha=115, corner_radius=8.0, parent=None):
         super().__init__(parent)
         self._rect = QRectF(rect).normalized()
         self._pen = QPen(pen)
         self._dim_alpha = max(30, min(220, int(dim_alpha)))
+        self._dim_brush = QBrush(QColor(0, 0, 0, self._dim_alpha))
         self._corner_radius = max(0.0, float(corner_radius))
         self._cached_shape = None
+        self._cached_dim_key = None
+        self._cached_dim_path = None
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -1825,6 +1854,7 @@ class SpotlightItem(QGraphicsItem):
         self.prepareGeometryChange()
         self._rect = QRectF(rect).normalized()
         self._cached_shape = None
+        self._cached_dim_key = None
         self.update()
 
     def pen(self):
@@ -1841,6 +1871,7 @@ class SpotlightItem(QGraphicsItem):
 
     def setDimAlpha(self, alpha):
         self._dim_alpha = max(30, min(220, int(alpha)))
+        self._dim_brush = QBrush(QColor(0, 0, 0, self._dim_alpha))
         self.update()
 
     def corner_radius(self):
@@ -1849,6 +1880,7 @@ class SpotlightItem(QGraphicsItem):
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange:
             self.prepareGeometryChange()
+            self._cached_dim_key = None
         return super().itemChange(change, value)
 
     def _effective_radius(self):
@@ -1893,16 +1925,24 @@ class SpotlightItem(QGraphicsItem):
 
         cover = self._spotlight_cover_rect()
         if not cover.isEmpty():
-            dim_path = QPainterPath()
-            dim_path.setFillRule(Qt.FillRule.OddEvenFill)
-            dim_path.addRect(cover)
-            if rad > 0.0:
-                dim_path.addRoundedRect(self._rect, rad, rad)
-            else:
-                dim_path.addRect(self._rect)
+            dim_key = (
+                cover.x(), cover.y(), cover.width(), cover.height(),
+                self._rect.x(), self._rect.y(), self._rect.width(), self._rect.height(),
+                rad,
+            )
+            if dim_key != self._cached_dim_key or self._cached_dim_path is None:
+                dim_path = QPainterPath()
+                dim_path.setFillRule(Qt.FillRule.OddEvenFill)
+                dim_path.addRect(cover)
+                if rad > 0.0:
+                    dim_path.addRoundedRect(self._rect, rad, rad)
+                else:
+                    dim_path.addRect(self._rect)
+                self._cached_dim_key = dim_key
+                self._cached_dim_path = dim_path
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(0, 0, 0, self._dim_alpha)))
-            painter.drawPath(dim_path)
+            painter.setBrush(self._dim_brush)
+            painter.drawPath(self._cached_dim_path)
 
         painter.setPen(self._pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -1912,8 +1952,7 @@ class SpotlightItem(QGraphicsItem):
             painter.drawRect(self._rect)
 
         if self.isSelected():
-            sel_pen = QPen(QColor(0, 150, 255), 0, Qt.PenStyle.DashLine)
-            painter.setPen(sel_pen)
+            painter.setPen(self._SELECT_PEN)
             painter.drawRect(self._rect)
         painter.restore()
 
@@ -2293,6 +2332,13 @@ class LabelStampItem(QGraphicsItem):
 
 class MagnifierItem(QGraphicsItem):
     """細かい文字やボタンをその場（または引き出し先）でクッキリ拡大表示するルーペ(拡大鏡)アイテム"""
+    _SHADOW_LAYERS = (
+        (3.0, 5.0, 3.0, QBrush(QColor(15, 23, 42, 22))),
+        (1.5, 2.5, 1.0, QBrush(QColor(15, 23, 42, 38))),
+    )
+    _WHITE_BG = QColor("#FFFFFF")
+    _SELECT_PEN = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
+
     def __init__(self, rect, pen, zoom_factor=2.0, is_circle=True, source_offset=None, parent=None):
         super().__init__(parent)
         r = QRectF(rect).normalized()
@@ -2307,6 +2353,9 @@ class MagnifierItem(QGraphicsItem):
         self._zoom_factor = max(1.2, min(6.0, float(zoom_factor)))
         self._is_circle = bool(is_circle)
         self._source_offset = QPointF(source_offset) if source_offset is not None else QPointF(0.0, 0.0)
+        self._cached_lens_path = None
+        self._cached_shape = None
+        self._cached_white_ring = QPen(QColor("#FFFFFF"), self._pen.widthF() + 3.0)
         self.setFlags(
             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -2324,6 +2373,8 @@ class MagnifierItem(QGraphicsItem):
         if r.height() < 36.0:
             r.setHeight(36.0)
         self._rect = r
+        self._cached_lens_path = None
+        self._cached_shape = None
         self.update()
 
     def pen(self):
@@ -2332,6 +2383,7 @@ class MagnifierItem(QGraphicsItem):
     def setPen(self, pen):
         self.prepareGeometryChange()
         self._pen = QPen(pen)
+        self._cached_white_ring = QPen(QColor("#FFFFFF"), self._pen.widthF() + 3.0)
         self.update()
 
     def zoom_factor(self):
@@ -2347,6 +2399,8 @@ class MagnifierItem(QGraphicsItem):
     def setIsCircle(self, value):
         self.prepareGeometryChange()
         self._is_circle = bool(value)
+        self._cached_lens_path = None
+        self._cached_shape = None
         self.update()
 
     def source_offset(self):
@@ -2369,6 +2423,8 @@ class MagnifierItem(QGraphicsItem):
         return super().itemChange(change, value)
 
     def _lens_path(self, rect=None):
+        if rect is None and self._cached_lens_path is not None:
+            return self._cached_lens_path
         r = self._rect if rect is None else rect
         path = QPainterPath()
         if self._is_circle:
@@ -2376,6 +2432,8 @@ class MagnifierItem(QGraphicsItem):
         else:
             rad = min(14.0, r.width() * 0.2, r.height() * 0.2)
             path.addRoundedRect(r, rad, rad)
+        if rect is None:
+            self._cached_lens_path = path
         return path
 
     def boundingRect(self):
@@ -2388,8 +2446,9 @@ class MagnifierItem(QGraphicsItem):
         return base
 
     def shape(self):
-        path = self._lens_path(self._rect.adjusted(-4.0, -4.0, 4.0, 4.0))
-        return path
+        if self._cached_shape is None:
+            self._cached_shape = self._lens_path(self._rect.adjusted(-4.0, -4.0, 4.0, 4.0))
+        return self._cached_shape
 
     def paint(self, painter, option, widget=None):
         painter.save()
@@ -2405,7 +2464,8 @@ class MagnifierItem(QGraphicsItem):
         if offset_dist > min_half:
             ring_r = max(10.0, min(self._rect.width(), self._rect.height()) / (self._zoom_factor * 2.0))
             leader_pen = QPen(self._pen.color(), max(2.0, self._pen.widthF() * 0.75), Qt.PenStyle.SolidLine)
-            painter.setPen(QPen(QColor("#FFFFFF"), leader_pen.widthF() + 2.0))
+            leader_white = QPen(self._WHITE_BG, leader_pen.widthF() + 2.0)
+            painter.setPen(leader_white)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             if offset_dist > ring_r + 4.0:
                 ux = self._source_offset.x() / offset_dist
@@ -2414,23 +2474,23 @@ class MagnifierItem(QGraphicsItem):
                 painter.drawLine(center, edge_end)
                 painter.setPen(leader_pen)
                 painter.drawLine(center, edge_end)
-            painter.setPen(QPen(QColor("#FFFFFF"), leader_pen.widthF() + 2.0))
+            painter.setPen(leader_white)
             painter.drawEllipse(src_local, ring_r, ring_r)
             painter.setPen(leader_pen)
             painter.drawEllipse(src_local, ring_r, ring_r)
 
         # 外周ドロップシャドウ
         painter.setPen(Qt.PenStyle.NoPen)
-        for ox, oy, grow, alpha in ((3.0, 5.0, 3.0, 22), (1.5, 2.5, 1.0, 38)):
+        for ox, oy, grow, shadow_brush in self._SHADOW_LAYERS:
             sr = self._rect.adjusted(-grow + ox, -grow + oy, grow + ox, grow + oy)
-            painter.setBrush(QBrush(QColor(15, 23, 42, alpha)))
+            painter.setBrush(shadow_brush)
             painter.drawPath(self._lens_path(sr))
 
         # レンズ内部の拡大描画
         lens_path = self._lens_path()
         painter.save()
         painter.setClipPath(lens_path)
-        painter.fillRect(self._rect, QColor("#FFFFFF"))
+        painter.fillRect(self._rect, self._WHITE_BG)
 
         sc = self.scene()
         target_scene = self.mapToScene(src_local)
@@ -2462,8 +2522,7 @@ class MagnifierItem(QGraphicsItem):
         painter.restore()
 
         # 白い内縁リング＋カラー外枠リングで視認性を確保
-        white_ring = QPen(QColor("#FFFFFF"), self._pen.widthF() + 3.0)
-        painter.setPen(white_ring)
+        painter.setPen(self._cached_white_ring)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(lens_path)
 
@@ -2471,8 +2530,7 @@ class MagnifierItem(QGraphicsItem):
         painter.drawPath(lens_path)
 
         if self.isSelected():
-            sel_pen = QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine)
-            painter.setPen(sel_pen)
+            painter.setPen(self._SELECT_PEN)
             painter.drawRect(self._rect)
         painter.restore()
 
@@ -2659,12 +2717,16 @@ class AnnotationScene(QGraphicsScene):
         self.grid_size = 50
         self._is_exporting = False
         self._last_handles_rect = QRectF()
+        self._badge_font_cache = {}
+        self._pix_size_cache = {}
 
         self.start_point = None
         self.temp_item = None
         self.bg_item = None
         self.continuous_page_rects = []
         self.continuous_page_bg_items = []
+        self._continuous_page_tops = []
+        self._continuous_page_bottoms = []
         self.pending_text_item = None
         self._last_freehand_point = None
         self._callout_drag_tip = None
@@ -2830,15 +2892,18 @@ class AnnotationScene(QGraphicsScene):
     def annotation_item_count(self):
         """背景・ハンドル・一時UIを除いた注釈アイテムの個数のみをソートなしで高速取得する"""
         count = 0
+        bg = self.bg_item
+        pending = self.pending_text_item
+        temp = self.temp_item
         for item in self.items():
             if (
-                item == self.bg_item
-                or item.zValue() < 0
-                or item == self.pending_text_item
+                item.zValue() < 0
+                or item is bg
+                or item is pending
+                or item is temp
                 or isinstance(item, MarginHandleItem)
-                or item == self.temp_item
-                or item.data(0) == "transient_ui"
                 or item.parentItem() is not None
+                or item.data(0) == "transient_ui"
             ):
                 continue
             count += 1
@@ -2847,17 +2912,19 @@ class AnnotationScene(QGraphicsScene):
     def annotation_items(self):
         """背景・ハンドル・配置待ち・一時UIを除いた全注釈アイテムをZ値昇順で返す"""
         result = []
+        bg = self.bg_item
+        pending = self.pending_text_item
+        temp = self.temp_item
         for item in self.items():
             if (
-                item == self.bg_item
-                or item.zValue() < 0
-                or item == self.pending_text_item
+                item.zValue() < 0
+                or item is bg
+                or item is pending
+                or item is temp
                 or isinstance(item, MarginHandleItem)
-                or item == self.temp_item
+                or item.parentItem() is not None
                 or item.data(0) == "transient_ui"
             ):
-                continue
-            if item.parentItem() is not None:
                 continue
             result.append(item)
         result.sort(key=lambda it: it.zValue())
@@ -2866,15 +2933,13 @@ class AnnotationScene(QGraphicsScene):
     def get_next_z_value(self):
         """シーン内で最も前面に配置するためのZ値を取得"""
         max_z = 0.0
+        bg = self.bg_item
         for item in self.items():
-            if (
-                item != self.bg_item
-                and not isinstance(item, MarginHandleItem)
-                and item.data(0) != "transient_ui"
-                and item.zValue() < 900000
-                and item.zValue() > max_z
-            ):
-                max_z = item.zValue()
+            z = item.zValue()
+            if z <= max_z or z >= 900000 or item is bg or isinstance(item, MarginHandleItem):
+                continue
+            if item.data(0) != "transient_ui":
+                max_z = z
         return max_z + 1.0
 
     def bring_to_front(self, item):
@@ -3129,27 +3194,45 @@ class AnnotationScene(QGraphicsScene):
                 new_item.setRotation(rot)
         return new_item
 
+    def _sync_continuous_page_index(self):
+        """連続ページのY座標範囲を二分探索用配列へ同期する"""
+        self._continuous_page_tops = [r.top() for r in self.continuous_page_rects]
+        self._continuous_page_bottoms = [r.bottom() for r in self.continuous_page_rects]
+
+    def _visible_continuous_page_range(self, y_top, y_bottom):
+        """指定Y範囲と交差し得る連続ページ番号範囲 [start, end) を O(log P) で返す"""
+        bottoms = self._continuous_page_bottoms
+        tops = self._continuous_page_tops
+        if not bottoms or not tops:
+            return 0, 0
+        start = bisect.bisect_left(bottoms, y_top)
+        end = bisect.bisect_right(tops, y_bottom)
+        return start, end
+
     def is_continuous_mode(self):
         return bool(self.continuous_page_rects)
 
     def page_index_for_point(self, scene_pos):
-        """指定シーン座標が属する（またはY方向で最も近い）連続ページ番号を返す"""
+        """指定シーン座標が属する（またはY方向で最も近い）連続ページ番号を O(log P) で返す"""
         rects = self.continuous_page_rects
         if not rects:
             return 0
+        tops = self._continuous_page_tops
+        if len(tops) != len(rects):
+            self._sync_continuous_page_index()
+            tops = self._continuous_page_tops
         py = scene_pos.y()
-        for idx, r in enumerate(rects):
-            if r.top() <= py <= r.bottom():
-                return idx
-        # ページ間ギャップ上なら最も近いページへ割り当て
-        best_idx = 0
-        best_dist = float("inf")
-        for idx, r in enumerate(rects):
-            dist = min(abs(py - r.top()), abs(py - r.bottom()))
-            if dist < best_dist:
-                best_dist = dist
-                best_idx = idx
-        return best_idx
+        idx = bisect.bisect_right(tops, py) - 1
+        if idx < 0:
+            return 0
+        if idx >= len(rects) - 1:
+            return len(rects) - 1
+        if py <= rects[idx].bottom():
+            return idx
+        # ページ間ギャップ上なら前後2ページのうち近い方へ割り当て
+        d_prev = abs(py - rects[idx].bottom())
+        d_next = abs(rects[idx + 1].top() - py)
+        return idx if d_prev <= d_next else idx + 1
 
     def page_rect_for_point(self, scene_pos):
         if not self.continuous_page_rects:
@@ -3165,22 +3248,29 @@ class AnnotationScene(QGraphicsScene):
             return self.continuous_page_bg_items[idx]
         return self.bg_item
 
+    _CONT_BG_COLOR = QColor("#D0D7DE")
+    _CONT_SHADOW_COLOR = QColor(15, 23, 42, 42)
+    _CONT_BORDER_PEN = QPen(QColor("#B8C2CC"), 1.0)
+    _CONT_WHITE = QColor("#FFFFFF")
+
     def drawBackground(self, painter, rect):
-        """連続スクロール表示時はPDFビューアー風のグレー背景＋白紙ページ影を描画する"""
-        if not self.continuous_page_rects:
+        """連続スクロール表示時は可視ページ範囲のみPDFビューアー風の影付き白紙を描画する"""
+        rects = self.continuous_page_rects
+        if not rects:
             super().drawBackground(painter, rect)
             return
+        if len(self._continuous_page_tops) != len(rects):
+            self._sync_continuous_page_index()
         painter.save()
-        painter.fillRect(rect, QColor("#D0D7DE"))
-        shadow_color = QColor(15, 23, 42, 42)
-        border_pen = QPen(QColor("#B8C2CC"), 1.0)
-        white = QColor("#FFFFFF")
-        for pr in self.continuous_page_rects:
-            if not pr.adjusted(-12.0, -12.0, 14.0, 16.0).intersects(rect):
+        painter.fillRect(rect, self._CONT_BG_COLOR)
+        painter.setPen(self._CONT_BORDER_PEN)
+        start, end = self._visible_continuous_page_range(rect.top() - 16.0, rect.bottom() + 12.0)
+        for idx in range(start, end):
+            pr = rects[idx]
+            if pr.right() + 14.0 < rect.left() or pr.left() - 12.0 > rect.right():
                 continue
-            painter.fillRect(pr.translated(3.0, 4.0), shadow_color)
-            painter.fillRect(pr, white)
-            painter.setPen(border_pen)
+            painter.fillRect(pr.translated(3.0, 4.0), self._CONT_SHADOW_COLOR)
+            painter.fillRect(pr, self._CONT_WHITE)
             painter.drawRect(pr)
         painter.restore()
 
@@ -3233,11 +3323,15 @@ class AnnotationScene(QGraphicsScene):
             original_image_rect = QRectF()
 
         cont_bg_set = set(self.continuous_page_bg_items) if (is_cont_state and self.is_continuous_mode()) else set()
-        for item in list(self.items()):
-            if item != self.bg_item and item not in cont_bg_set and not isinstance(item, MarginHandleItem):
-                self.removeItem(item)
-
-        self.clearSelection()
+        prev_blocked = self.signalsBlocked()
+        self.blockSignals(True)
+        try:
+            for item in list(self.items()):
+                if item is not self.bg_item and item not in cont_bg_set and not isinstance(item, MarginHandleItem):
+                    self.removeItem(item)
+            self.clearSelection()
+        finally:
+            self.blockSignals(prev_blocked)
 
         if not (is_cont_state and self.is_continuous_mode()):
             # 背景画像が同一なら再設定をスキップして高速化
@@ -3406,9 +3500,12 @@ class AnnotationScene(QGraphicsScene):
         return len(self.redo_stack) > 0
 
     def _estimate_undo_bytes(self):
-        """Undoスタック内の重複を除いたピクスマップ総メモリ使用量(概算バイト)を算出する"""
+        """Undoスタック内の重複を除いたピクスマップ総メモリ使用量(概算バイト)をキャッシュ付きで算出する"""
         seen = set()
         total = 0
+        size_cache = self._pix_size_cache
+        if len(size_cache) > 512:
+            size_cache.clear()
         for st in self.undo_stack:
             if not isinstance(st, dict):
                 continue
@@ -3417,14 +3514,22 @@ class AnnotationScene(QGraphicsScene):
                 k = bg.cacheKey()
                 if k not in seen:
                     seen.add(k)
-                    total += bg.width() * bg.height() * 4
+                    sz = size_cache.get(k)
+                    if sz is None:
+                        sz = bg.width() * bg.height() * 4
+                        size_cache[k] = sz
+                    total += sz
             for it in st.get("items", ()):
                 pix = it.get("pixmap")
                 if isinstance(pix, QPixmap) and not pix.isNull():
                     k = pix.cacheKey()
                     if k not in seen:
                         seen.add(k)
-                        total += pix.width() * pix.height() * 4
+                        sz = size_cache.get(k)
+                        if sz is None:
+                            sz = pix.width() * pix.height() * 4
+                            size_cache[k] = sz
+                        total += sz
         return total
 
     def save_state(self):
@@ -3462,6 +3567,9 @@ class AnnotationScene(QGraphicsScene):
         self.clear_margin_handles()
         self.continuous_page_rects = []
         self.continuous_page_bg_items = []
+        self._continuous_page_tops = []
+        self._continuous_page_bottoms = []
+        self._pix_size_cache.clear()
         self.clear()
         self.bg_item = self.addPixmap(pixmap)
         self.bg_item.setZValue(-1.0)
@@ -3485,6 +3593,7 @@ class AnnotationScene(QGraphicsScene):
         self.clear()
         self.continuous_page_rects = [QRectF(r) for r in page_rects]
         self.continuous_page_bg_items = []
+        self._sync_continuous_page_index()
 
         for r, pix in zip(self.continuous_page_rects, page_pixmaps, strict=False):
             bg_it = self.addPixmap(pix if (pix is not None and not pix.isNull()) else QPixmap())
@@ -3524,6 +3633,8 @@ class AnnotationScene(QGraphicsScene):
         self.clear_margin_handles()
         self.continuous_page_rects = []
         self.continuous_page_bg_items = []
+        self._continuous_page_tops = []
+        self._continuous_page_bottoms = []
         self.clear()
         self.bg_item = None
         self.restore_scene_state(state)
@@ -3567,7 +3678,22 @@ class AnnotationScene(QGraphicsScene):
         for h in self.margin_handles:
             h.setVisible(visible)
 
-    def _get_item_handles(self, item):
+    def _get_badge_font(self, pt_size):
+        """オーバーレイバッジ用のQFontとQFontMetricsFをキャッシュ付きで返す"""
+        key = round(max(5.0, float(pt_size)), 1)
+        cached = self._badge_font_cache.get(key)
+        if cached is not None:
+            return cached
+        font = QFont(DEFAULT_FONT_FAMILY)
+        font.setPointSizeF(key)
+        font.setBold(True)
+        entry = (font, QFontMetricsF(font))
+        if len(self._badge_font_cache) >= 64:
+            self._badge_font_cache.clear()
+        self._badge_font_cache[key] = entry
+        return entry
+
+    def _get_item_handles(self, item, rot_points=None):
         """選択アイテムごとのリサイズハンドル座標とカーソル種別を返す"""
         handles = []
         if isinstance(item, CustomPixmapItem):
@@ -3658,8 +3784,9 @@ class AnnotationScene(QGraphicsScene):
             ]
 
         if handles and self._is_rotatable_item(item):
-            _, rot_pt = self._get_rotation_handle_points(item)
-            handles.append(("rotate", rot_pt, Qt.CursorShape.OpenHandCursor))
+            if rot_points is None:
+                rot_points = self._get_rotation_handle_points(item)
+            handles.append(("rotate", rot_points[1], Qt.CursorShape.OpenHandCursor))
         return handles
 
     def drawForeground(self, painter, rect):
@@ -3718,11 +3845,8 @@ class AnnotationScene(QGraphicsScene):
 
                 # 選択サイズバッジ
                 size_text = f"{int(round(cr.width()))} × {int(round(cr.height()))} px"
-                font = QFont(DEFAULT_FONT_FAMILY)
-                font.setPointSizeF(max(6.0, 10.0 / scale))
-                font.setBold(True)
+                font, fm = self._get_badge_font(max(6.0, 10.0 / scale))
                 painter.setFont(font)
-                fm = QFontMetricsF(font)
                 tw = fm.horizontalAdvance(size_text) + 12.0 / scale
                 th = fm.height() + 6.0 / scale
                 bx = cr.left()
@@ -3754,9 +3878,7 @@ class AnnotationScene(QGraphicsScene):
             swatch = QRectF(box.left() + 5.0 / scale, box.top() + 5.0 / scale, sw, sw)
             painter.setBrush(c)
             painter.drawRect(swatch)
-            font = QFont(DEFAULT_FONT_FAMILY)
-            font.setPointSizeF(max(5.0, 8.5 / scale))
-            font.setBold(True)
+            font, _ = self._get_badge_font(max(5.0, 8.5 / scale))
             painter.setFont(font)
             painter.setPen(QPen(QColor("#222222")))
             text_r = QRectF(swatch.right() + 5.0 / scale, box.top(), box.right() - swatch.right() - 6.0 / scale, box.height())
@@ -3794,16 +3916,17 @@ class AnnotationScene(QGraphicsScene):
         painter.setPen(QPen(Qt.GlobalColor.white, 1.5 / scale))
 
         for item in selected:
-            if item == self.bg_item or item == self.pending_text_item or isinstance(item, MarginHandleItem):
+            if item is self.bg_item or item is self.pending_text_item or isinstance(item, MarginHandleItem):
                 continue
+            rot_points = None
             if self._is_rotatable_item(item):
-                anchor_local, rot_local = self._get_rotation_handle_points(item)
-                p_anchor = item.mapToScene(anchor_local)
-                p_rot = item.mapToScene(rot_local)
+                rot_points = self._get_rotation_handle_points(item)
+                p_anchor = item.mapToScene(rot_points[0])
+                p_rot = item.mapToScene(rot_points[1])
                 painter.setPen(QPen(QColor("#2E7D32"), 1.5 / scale))
                 painter.drawLine(p_anchor, p_rot)
             painter.setPen(QPen(Qt.GlobalColor.white, 1.5 / scale))
-            for mode, local_pt, _ in self._get_item_handles(item):
+            for mode, local_pt, _ in self._get_item_handles(item, rot_points=rot_points):
                 pt = item.mapToScene(local_pt)
                 if mode in ("callout_tip", "curve_ctrl"):
                     painter.setBrush(QColor(255, 140, 0))
@@ -3821,11 +3944,8 @@ class AnnotationScene(QGraphicsScene):
                         if ang > 180.0:
                             ang -= 360.0
                         angle_text = f"{int(round(ang))}°"
-                        font = QFont(DEFAULT_FONT_FAMILY)
-                        font.setPointSizeF(max(6.0, 9.0 / scale))
-                        font.setBold(True)
+                        font, fm = self._get_badge_font(max(6.0, 9.0 / scale))
                         painter.setFont(font)
-                        fm = QFontMetricsF(font)
                         tw = fm.horizontalAdvance(angle_text) + 10.0 / scale
                         th = fm.height() + 4.0 / scale
                         badge = QRectF(pt.x() + 10.0 / scale, pt.y() - th * 0.5, tw, th)
@@ -3848,6 +3968,7 @@ class AnnotationScene(QGraphicsScene):
             return QPixmap()
 
         prev_temp = self.temp_item
+        prev_export = self._is_exporting
         if prev_temp is not None:
             prev_temp.setVisible(False)
         self._is_exporting = True
@@ -3856,14 +3977,15 @@ class AnnotationScene(QGraphicsScene):
         img = QImage(w, h, QImage.Format.Format_ARGB32)
         img.fill(Qt.GlobalColor.white)
         painter = QPainter(img)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        self.render(painter, QRectF(0, 0, w, h), scene_rect)
-        painter.end()
-
-        self._is_exporting = False
-        self.set_margin_handles_visible(True)
-        if prev_temp is not None:
-            prev_temp.setVisible(True)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            self.render(painter, QRectF(0, 0, w, h), scene_rect)
+        finally:
+            painter.end()
+            self._is_exporting = prev_export
+            self.set_margin_handles_visible(True)
+            if prev_temp is not None:
+                prev_temp.setVisible(True)
 
         src_pix = QPixmap.fromImage(img)
         if effect == "blur":
@@ -4240,7 +4362,11 @@ class AnnotationScene(QGraphicsScene):
 
     def _ensure_eyedropper_snapshot(self, sr):
         """通常解像度ではスポイト中のみ1枚のスナップショットをキャッシュしてO(1)色取得を実現する"""
-        if self._eyedropper_image is not None:
+        if (
+            self._eyedropper_image is not None
+            and abs(self._eyedropper_origin.x() - sr.left()) < 1e-6
+            and abs(self._eyedropper_origin.y() - sr.top()) < 1e-6
+        ):
             return True
         w = max(1, int(round(sr.width())))
         h = max(1, int(round(sr.height())))
@@ -4265,9 +4391,11 @@ class AnnotationScene(QGraphicsScene):
         prev_export = self._is_exporting
         self._is_exporting = True
         painter = QPainter(img)
-        self.render(painter, QRectF(0.0, 0.0, float(w), float(h)), sr)
-        painter.end()
-        self._is_exporting = prev_export
+        try:
+            self.render(painter, QRectF(0.0, 0.0, float(w), float(h)), sr)
+        finally:
+            painter.end()
+            self._is_exporting = prev_export
         self._eyedropper_image = img
         return True
 
@@ -4275,9 +4403,12 @@ class AnnotationScene(QGraphicsScene):
         """指定座標のピクセル色をキャッシュまたは1x1オンデマンド描画で高速取得する"""
         if self.bg_item is None:
             return None
-        sr = self.sceneRect()
-        if sr.isEmpty() or not sr.contains(scene_pos):
+        full_sr = self.sceneRect()
+        if full_sr.isEmpty() or not full_sr.contains(scene_pos):
             return None
+        sr = self.page_rect_for_point(scene_pos) if self.is_continuous_mode() else full_sr
+        if sr.isEmpty() or not sr.contains(scene_pos):
+            sr = full_sr
         px = int(min(max(sr.left(), math.floor(scene_pos.x())), max(sr.left(), sr.right() - 1.0)))
         py = int(min(max(sr.top(), math.floor(scene_pos.y())), max(sr.top(), sr.bottom() - 1.0)))
         if self._eyedropper_last_px == (px, py) and self._eyedropper_last_color is not None:
@@ -4293,9 +4424,11 @@ class AnnotationScene(QGraphicsScene):
             prev_export = self._is_exporting
             self._is_exporting = True
             painter = QPainter(img)
-            self.render(painter, QRectF(0.0, 0.0, 1.0, 1.0), QRectF(float(px), float(py), 1.0, 1.0))
-            painter.end()
-            self._is_exporting = prev_export
+            try:
+                self.render(painter, QRectF(0.0, 0.0, 1.0, 1.0), QRectF(float(px), float(py), 1.0, 1.0))
+            finally:
+                painter.end()
+                self._is_exporting = prev_export
             color = img.pixelColor(0, 0)
 
         self._eyedropper_last_px = (px, py)
@@ -6788,7 +6921,7 @@ class ToastBanner(QLabel):
 
 
 class AboutDialog(QDialog):
-    """アプリアイコン・バージョン・v2.2.0ハイライトを見やすく表示するバージョン情報ダイアログ"""
+    """アプリアイコン・バージョン・最新ハイライトを見やすく表示するバージョン情報ダイアログ"""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"{APP_NAME} について")
@@ -6842,7 +6975,7 @@ class AboutDialog(QDialog):
         header_layout.addLayout(title_col, 1)
         layout.addWidget(header)
 
-        # v2.2.0 ハイライトカード
+        # バージョンハイライトカード
         info_browser = QTextBrowser(self)
         info_browser.setStyleSheet(
             "QTextBrowser { background-color: #FFFFFF; border: 1px solid #D5DBE2; border-radius: 6px; padding: 6px; }"
@@ -6854,12 +6987,12 @@ class AboutDialog(QDialog):
                 ✨ {APP_VERSION} の主なハイライト
               </div>
               <table width="100%" cellpadding="3" cellspacing="0">
-                <tr><td width="24" valign="top">📸</td><td><b>画面撮影 ＆ ワンクリック画像コピー</b>：マルチモニター対応、撮って即チャット貼付</td></tr>
+                <tr><td width="24" valign="top">⚡</td><td><b>高速化 ＆ 安定性強化</b>：連続スクロール二分探索・描画キャッシュ・アトミック保存に対応</td></tr>
+                <tr><td valign="top">⚙️</td><td><b>設定の保存ボタン対応</b>：ツールバー右端等からアプリと同じフォルダへ専用JSON保存</td></tr>
+                <tr><td valign="top">📸</td><td><b>画面撮影 ＆ ワンクリック画像コピー</b>：マルチモニター対応、撮って即チャット貼付</td></tr>
                 <tr><td valign="top">💬</td><td><b>吹き出し・カーブ/折れ線矢印・定型スタンプ</b>：重要・確認・OK等を1クリック配置</td></tr>
                 <tr><td valign="top">🔍</td><td><b>ルーペ拡大鏡・スポットライト・ぼかし/モザイク</b>：強調と機密保護を瞬時に</td></tr>
-                <tr><td valign="top">🖼️</td><td><b>Before/After画像連結 ＆ 外周枠線・影追加</b>：比較資料やチャット共有がくっきり</td></tr>
                 <tr><td valign="top">✂️</td><td><b>消しゴム・整列配置・切り抜き・余白調整・複数ページPDF/.hwi完全対応</b></td></tr>
-                <tr><td valign="top">⌨️</td><td><b>1キー切替 ＆ 8色クイックパレット・スポイト・回転/四隅変形</b></td></tr>
               </table>
               <hr style="border: none; border-top: 1px solid #E5E9EF; margin: 8px 0;">
               <div style="color: #666666; font-size: 8pt;">
@@ -7448,7 +7581,16 @@ class PageThumbnailPanel(QFrame):
             bg = tab.pdf_page_states[idx].get("bg_pixmap")
             if isinstance(bg, QPixmap) and not bg.isNull():
                 icon = self._make_thumb_icon(bg)
-        elif tab.current_pdf_doc is not None and 0 <= idx < len(tab.current_pdf_doc):
+        if (
+            icon is None
+            and tab.is_continuous_active
+            and _is_qt_alive(tab.scene)
+            and 0 <= idx < len(tab.scene.continuous_page_bg_items)
+        ):
+            bg_pix = tab.scene.continuous_page_bg_items[idx].pixmap()
+            if not bg_pix.isNull():
+                icon = self._make_thumb_icon(bg_pix)
+        if icon is None and tab.current_pdf_doc is not None and 0 <= idx < len(tab.current_pdf_doc):
             try:
                 page = tab.current_pdf_doc.load_page(idx)
                 pix = render_pdf_page_to_pixmap(page, target_dpi=36.0, max_dim=260)
@@ -7640,8 +7782,10 @@ class AdvancedAnnotationApp(QMainWindow):
         self._active_doc_tab = None
         self._is_closing = False
         self._last_coords_text = None
+        self._last_coords_pair = None
         self._last_canvas_text = None
         self._last_window_title = None
+        self._has_system_clipboard_image = False
 
         self.pdf_nav_wheel_mode = self._app_settings["pdf_nav_wheel_mode"]
         if self.pdf_nav_wheel_mode not in ALLOWED_PDF_NAV_WHEEL_MODES:
@@ -7721,6 +7865,8 @@ class AdvancedAnnotationApp(QMainWindow):
         self._clipboard_source = "system"
         clipboard = QGuiApplication.clipboard()
         if clipboard is not None:
+            mime = clipboard.mimeData()
+            self._has_system_clipboard_image = bool(mime and mime.hasImage())
             clipboard.dataChanged.connect(self._on_system_clipboard_changed)
 
         # 線太さ・文字サイズの手入力時デバウンスUndo保存タイマー
@@ -8430,6 +8576,9 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def _on_system_clipboard_changed(self):
         self._clipboard_source = "system"
+        clipboard = QGuiApplication.clipboard()
+        mime = clipboard.mimeData() if clipboard is not None else None
+        self._has_system_clipboard_image = bool(mime and mime.hasImage())
         if hasattr(self, "paste_action"):
             self.update_ui_state()
 
@@ -9344,23 +9493,8 @@ class AdvancedAnnotationApp(QMainWindow):
         payload["settings_format_version"] = SETTINGS_FORMAT_VERSION
         payload["recent_files"] = _normalize_recent_files(payload.get("recent_files", []))
 
-        target_dir = os.path.dirname(target)
         try:
-            os.makedirs(target_dir, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(suffix=".tmp", dir=target_dir)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmp_path, target)
-            except Exception:
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-                raise
+            _write_json_atomic(target, payload, indent=2)
 
             if file_path is None:
                 self._settings_dirty = False
@@ -9572,8 +9706,15 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def _update_cursor_coords(self, scene_pos):
         if self.scene is not None and self.scene.bg_item is not None:
-            txt = f"X: {int(round(scene_pos.x()))}, Y: {int(round(scene_pos.y()))}"
+            pair = (round(scene_pos.x()), round(scene_pos.y()))
+            if pair == self._last_coords_pair:
+                return
+            self._last_coords_pair = pair
+            txt = f"X: {pair[0]}, Y: {pair[1]}"
         else:
+            if self._last_coords_pair is None and self._last_coords_text == "X: -, Y: -":
+                return
+            self._last_coords_pair = None
             txt = "X: -, Y: -"
         if txt != self._last_coords_text:
             self._last_coords_text = txt
@@ -9668,9 +9809,9 @@ class AdvancedAnnotationApp(QMainWindow):
         if hasattr(self, "cut_action"):
             self.cut_action.setEnabled(has_selection)
         if hasattr(self, "paste_action"):
-            clipboard = QGuiApplication.clipboard()
-            has_clip_image = bool(clipboard and clipboard.mimeData() and clipboard.mimeData().hasImage())
-            self.paste_action.setEnabled(bool(self.shared_object_clipboard.get("items")) or has_clip_image)
+            self.paste_action.setEnabled(
+                bool(self.shared_object_clipboard.get("items")) or self._has_system_clipboard_image
+            )
 
         rect = self.scene.sceneRect()
         has_canvas = self.scene.bg_item is not None and not rect.isEmpty()
@@ -10730,10 +10871,16 @@ class AdvancedAnnotationApp(QMainWindow):
         if vp.isEmpty():
             return
         vis_scene = tab.view.mapToScene(vp).boundingRect().adjusted(0.0, -320.0, 0.0, 320.0)
-        for i, pr in enumerate(rects):
+        start, end = tab.scene._visible_continuous_page_range(vis_scene.top(), vis_scene.bottom())
+        indices = set(range(start, end))
+        cur = tab.current_pdf_page
+        if 0 <= cur < len(rects):
+            indices.add(cur)
+        for i in sorted(indices):
             if i in tab.continuous_loaded_pages:
                 continue
-            if i == tab.current_pdf_page or pr.intersects(vis_scene):
+            pr = rects[i]
+            if i == cur or pr.intersects(vis_scene):
                 try:
                     page = tab.current_pdf_doc.load_page(i)
                     pix = render_pdf_page_to_pixmap(page)
@@ -11199,141 +11346,6 @@ class AdvancedAnnotationApp(QMainWindow):
                     item.setSourcePoint(src_scene)
             elif isinstance(item, CalloutItem):
                 tl = rot_pt(item.mapToScene(item.box_rect().topLeft()))
-                br = rot_pt(item.mapToScene(item.box_rect().bottomRight()))
-                tp = rot_pt(item.mapToScene(item.tip_point()))
-                item.setPos(QPointF(0, 0))
-                item.setBoxRect(QRectF(tl, br).normalized())
-                item.setTipPoint(tp)
-            elif isinstance(item, CustomPolygonItem):
-                new_pts = [rot_pt(item.mapToScene(pt)) for pt in item.polygon()]
-                item.setPos(QPointF(0, 0))
-                item.setPolygon(QPolygonF(new_pts))
-            elif isinstance(item, CustomPathItem):
-                scene_path = item.path().translated(item.pos())
-                item.setPos(QPointF(0, 0))
-                item.setPath(t_scene.map(scene_path))
-            elif isinstance(item, CustomPixmapItem):
-                tl = rot_pt(item.mapToScene(item.rect().topLeft()))
-                br = rot_pt(item.mapToScene(item.rect().bottomRight()))
-                nr = QRectF(tl, br).normalized()
-                item.original_pixmap = item.original_pixmap.transformed(
-                    t_img, Qt.TransformationMode.SmoothTransformation
-                )
-                item.setPos(nr.topLeft())
-                item.setRect(QRectF(0, 0, nr.width(), nr.height()))
-            elif isinstance(item, (CustomTextItem, NumberStampItem, LabelStampItem)):
-                center = item.sceneBoundingRect().center()
-                new_center = rot_pt(center)
-                delta = new_center - center
-                item.moveBy(delta.x(), delta.y())
-
-        self.scene.bg_item.setPixmap(new_bg)
-        self.scene.setSceneRect(QRectF(new_bg.rect()))
-        if not self.scene.original_image_rect.isEmpty():
-            r = self.scene.original_image_rect
-            self.scene.original_image_rect = QRectF(rot_pt(r.topLeft()), rot_pt(r.bottomRight())).normalized()
-
-        self.scene.update_margin_handles()
-        self.scene.has_unsaved_changes = True
-        self.scene.save_state()
-        self.fit_to_view()
-        self.show_toast(f"キャンバスを {angle_deg}° 回転しました", 1800)
-
-    def _on_crop_selection_changed(self, has_valid):
-        if has_valid and self.scene.current_tool == "crop":
-            self.crop_bar.reposition()
-            self.crop_bar.show()
-            self.crop_bar.raise_()
-        else:
-            self.crop_bar.hide()
-
-    def confirm_crop(self):
-        if self.scene.crop_rect is not None and self.scene.crop_rect.width() >= 10 and self.scene.crop_rect.height() >= 10:
-            self.apply_crop(QRectF(self.scene.crop_rect))
-
-    def cancel_crop(self):
-        self.scene.clear_crop_selection()
-        self.crop_bar.hide()
-        self.set_tool("select")
-
-    def apply_crop(self, crop_rect):
-        """指定範囲で背景画像と注釈を切り抜く（Undo完全対応）"""
-        if self.scene.bg_item is None:
-            return
-        try:
-            sr = self.scene.sceneRect()
-            clamped = crop_rect.intersected(sr)
-            x = int(round(clamped.left() - sr.left()))
-            y = int(round(clamped.top() - sr.top()))
-            w = max(10, int(round(clamped.width())))
-            h = max(10, int(round(clamped.height())))
-
-            bg = self.scene.bg_item.pixmap()
-            x = max(0, min(bg.width() - 1, x))
-            y = max(0, min(bg.height() - 1, y))
-            w = min(bg.width() - x, w)
-            h = min(bg.height() - y, h)
-            if w < 10 or h < 10:
-                return
-
-            cropped_bg = bg.copy(x, y, w, h)
-            for item in self.scene.annotation_items():
-                item.moveBy(float(-x), float(-y))
-
-            self.scene.bg_item.setPixmap(cropped_bg)
-            self.scene.setSceneRect(QRectF(cropped_bg.rect()))
-            self.scene.original_image_rect = QRectF(cropped_bg.rect())
-            self.scene.prune_outside_annotations()
-            self.scene.clear_crop_selection()
-            self.crop_bar.hide()
-            self.scene.has_unsaved_changes = True
-            self.scene.save_state()
-            self.set_tool("select")
-            self.fit_to_view()
-            self.show_toast(f"切り抜きました ({w} × {h} px)")
-        except Exception as e:
-            QMessageBox.critical(self, "エラー", f"切り抜き処理中にエラーが発生しました。\n{e}")
-
-    def _load_pixmap_from_any_path(self, file_path):
-        """画像ファイルまたはPDF指定ページをQPixmapとして読み込む"""
-        ext = os.path.splitext(file_path)[1].lower()
-        if ext == ".pdf":
-            doc = _get_pymupdf().open(file_path)
-            try:
-                if doc.needs_pass:
-                    pw, ok = QInputDialog.getText(
-                        self, "パスワード保護されたPDF", "PDFのパスワードを入力してください:",
-                        QLineEdit.EchoMode.Password,
-                    )
-                    if not ok or not doc.authenticate(pw):
-                        return QPixmap()
-                if len(doc) == 0:
-                    return QPixmap()
-                page_num = 0
-                if len(doc) > 1:
-                    val, ok = QInputDialog.getInt(
-                        self, "ページ選択", f"連結するPDFのページ番号を入力してください (1〜{len(doc)}):",
-                        1, 1, len(doc), 1,
-                    )
-                    if not ok:
-                        return QPixmap()
-                    page_num = val - 1
-                return render_pdf_page_to_pixmap(doc.load_page(page_num))
-            finally:
-                doc.close()
-        reader = QImageReader(file_path)
-        reader.setAutoTransform(True)
-        img = reader.read()
-        return QPixmap.fromImage(img) if not img.isNull() else QPixmap()
-
-    def stitch_canvas_image(self):
-        """現在のキャンバスにもう1枚の画像を左右または上下に並べて連結する（Undo完全対応）"""
-        if self.scene.bg_item is None:
-            QMessageBox.information(self, "案内", "先に1枚目となる画像やPDFを開くか画面撮影を行ってください。")
-            return
-        if not self._ensure_single_page_for_canvas_op("画像を並べて連結"):
-            return
-
         dlg = StitchImageDialog(self, default_dir=self.current_dir)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -11600,35 +11612,44 @@ class AdvancedAnnotationApp(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "エラー", f"余白追加・削減の実行中にエラーが発生しました。\n{e}")
 
-    def _render_scene_to_image(self, scene, bg_fill_color):
-        """指定シーンをハンドル・選択枠・グリッドなしで高画質にQImageへ書き出す"""
-        rect = scene.sceneRect()
-        w = max(1, int(round(rect.width())))
-        h = max(1, int(round(rect.height())))
+    def _render_scene_region_to_image(self, scene, rect, bg_fill_color):
+        """指定シーンの任意矩形をハンドル・選択枠・グリッドなしで安全にQImageへ書き出す"""
+        w = max(1, round(rect.width()))
+        h = max(1, round(rect.height()))
 
         prev_selected = list(scene.selectedItems())
-        scene.clearSelection()
-        scene.set_margin_handles_visible(False)
-        scene._is_exporting = True
-
-        image = QImage(w, h, QImage.Format.Format_ARGB32)
-        image.fill(bg_fill_color)
-        painter = QPainter(image)
-        painter.setRenderHints(
-            QPainter.RenderHint.Antialiasing
-            | QPainter.RenderHint.SmoothPixmapTransform
-            | QPainter.RenderHint.TextAntialiasing
-        )
-        scene.render(painter, QRectF(0, 0, w, h), rect)
-        painter.end()
-
-        scene._is_exporting = False
-        scene.set_margin_handles_visible(True)
-        for it in prev_selected:
-            if it.scene() is scene:
-                it.setSelected(True)
-        scene.invalidate_handles()
+        prev_export = scene._is_exporting
+        prev_blocked = scene.signalsBlocked()
+        scene.blockSignals(True)
+        try:
+            scene.clearSelection()
+            scene.set_margin_handles_visible(False)
+            scene._is_exporting = True
+            image = QImage(w, h, QImage.Format.Format_ARGB32)
+            image.fill(bg_fill_color)
+            painter = QPainter(image)
+            try:
+                painter.setRenderHints(
+                    QPainter.RenderHint.Antialiasing
+                    | QPainter.RenderHint.SmoothPixmapTransform
+                    | QPainter.RenderHint.TextAntialiasing
+                )
+                scene.render(painter, QRectF(0, 0, w, h), rect)
+            finally:
+                painter.end()
+        finally:
+            scene._is_exporting = prev_export
+            scene.set_margin_handles_visible(True)
+            for it in prev_selected:
+                if it.scene() is scene:
+                    it.setSelected(True)
+            scene.blockSignals(prev_blocked)
+            scene.invalidate_handles()
         return image
+
+    def _render_scene_to_image(self, scene, bg_fill_color):
+        """指定シーンをハンドル・選択枠・グリッドなしで高画質にQImageへ書き出す"""
+        return self._render_scene_region_to_image(scene, scene.sceneRect(), bg_fill_color)
 
     def _render_state_to_image(self, state, bg_fill_color):
         """退避されたPDFページ状態をオフスクリーンシーンで高画質にQImageへ書き出す"""
@@ -11648,32 +11669,12 @@ class AdvancedAnnotationApp(QMainWindow):
             QMessageBox.warning(self, "エラー", "コピーする内容がありません。")
             return
         self._commit_pending_property_state()
-        w = max(1, int(round(rect.width())))
-        h = max(1, int(round(rect.height())))
-        prev_selected = list(self.scene.selectedItems())
-        self.scene.clearSelection()
-        self.scene.set_margin_handles_visible(False)
-        self.scene._is_exporting = True
-        image = QImage(w, h, QImage.Format.Format_ARGB32)
-        image.fill(Qt.GlobalColor.white)
-        painter = QPainter(image)
-        painter.setRenderHints(
-            QPainter.RenderHint.Antialiasing
-            | QPainter.RenderHint.SmoothPixmapTransform
-            | QPainter.RenderHint.TextAntialiasing
-        )
-        self.scene.render(painter, QRectF(0, 0, w, h), rect)
-        painter.end()
-        self.scene._is_exporting = False
-        self.scene.set_margin_handles_visible(True)
-        for it in prev_selected:
-            if it.scene() is self.scene:
-                it.setSelected(True)
-        self.scene.invalidate_handles()
+        image = self._render_scene_region_to_image(self.scene, rect, Qt.GlobalColor.white)
         clipboard = QGuiApplication.clipboard()
         if clipboard is not None:
             clipboard.setImage(image)
             self._clipboard_source = "system"
+            self._has_system_clipboard_image = True
             if tab is not None and tab.is_continuous_active:
                 self.show_toast(f"{tab.current_pdf_page + 1}ページ目の完成画像をクリップボードにコピーしました")
             else:
@@ -11698,12 +11699,13 @@ class AdvancedAnnotationApp(QMainWindow):
             box.exec()
             clicked = box.clickedButton()
             if clicked == cancel_btn:
-                return
+                return None
             if clicked == save_as_btn:
                 return self.save_file_as()
             if clicked == overwrite_btn:
                 self._confirm_overwrite_original = False
         self.perform_actual_save(self.current_file_path)
+        return None
 
     def save_file_as(self):
         """名前を付けて保存（エクスポート専用、デフォルトは.jpg）"""
@@ -11867,21 +11869,7 @@ class AdvancedAnnotationApp(QMainWindow):
                         "page_states": page_states,
                     })
                 project_data = serialize_workspace_tabs(tab_entries, current_tab_index=active_idx)
-
-                target_dir = os.path.dirname(os.path.abspath(file_path))
-                os.makedirs(target_dir, exist_ok=True)
-                fd, tmp_path = tempfile.mkstemp(suffix=".hwi", dir=target_dir)
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as f:
-                        json.dump(project_data, f, ensure_ascii=False, separators=(",", ":"))
-                    os.replace(tmp_path, file_path)
-                except Exception:
-                    if os.path.exists(tmp_path):
-                        try:
-                            os.remove(tmp_path)
-                        except OSError:
-                            pass
-                    raise
+                _write_json_atomic(file_path, project_data, separators=(",", ":"))
 
                 total_pages = sum(len(e["page_states"]) for e in tab_entries)
                 for tab in tabs:
@@ -12134,8 +12122,7 @@ class AdvancedAnnotationApp(QMainWindow):
                         all_states = None
                         project_data = serialize_project(self.scene)
 
-                    with open(file_path, "w", encoding="utf-8") as f:
-                        json.dump(project_data, f, ensure_ascii=False, separators=(",", ":"))
+                    _write_json_atomic(file_path, project_data, separators=(",", ":"))
                 finally:
                     QApplication.restoreOverrideCursor()
 
@@ -12174,26 +12161,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 cur = max(0, min(len(tab.continuous_page_rects) - 1, tab.current_pdf_page))
                 self._ensure_continuous_visible_pages(tab)
                 pr = tab.continuous_page_rects[cur]
-                w = max(1, int(round(pr.width())))
-                h = max(1, int(round(pr.height())))
-                prev_sel = list(self.scene.selectedItems())
-                self.scene.clearSelection()
-                self.scene._is_exporting = True
-                image = QImage(w, h, QImage.Format.Format_ARGB32)
-                image.fill(bg_fill)
-                painter = QPainter(image)
-                painter.setRenderHints(
-                    QPainter.RenderHint.Antialiasing
-                    | QPainter.RenderHint.SmoothPixmapTransform
-                    | QPainter.RenderHint.TextAntialiasing
-                )
-                self.scene.render(painter, QRectF(0, 0, w, h), pr)
-                painter.end()
-                self.scene._is_exporting = False
-                for it in prev_sel:
-                    if it.scene() is self.scene:
-                        it.setSelected(True)
-                self.scene.invalidate_handles()
+                image = self._render_scene_region_to_image(self.scene, pr, bg_fill)
             else:
                 image = self._render_scene_to_image(self.scene, bg_fill)
 
@@ -12494,7 +12462,8 @@ def _drain_inbox_tickets(inbox_dir, seen_tickets=None, max_age_seconds=60.0):
     collected_files = []
     should_activate = False
     try:
-        entries = list(os.scandir(inbox_dir))
+        with os.scandir(inbox_dir) as it:
+            entries = list(it)
     except OSError:
         return [], False
 
