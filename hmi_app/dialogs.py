@@ -1,0 +1,1372 @@
+"""各種ダイアログ・画面撮影・サムネイル・ヘルプパネル"""
+
+import contextlib
+import os
+from PyQt6.QtCore import QRect, QRectF, QSize, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtWidgets import QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QSpinBox, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout, QWidget
+from hmi_app.constants import APP_NAME, APP_VERSION, DEFAULT_FONT_FAMILY, PROJECT_FORMAT_VERSION, QUICK_TEXT_TEMPLATES
+from hmi_app.helpers import _is_qt_alive, create_color_icon, find_readme_path, render_pdf_page_to_pixmap, resource_path
+
+
+class NewCanvasDialog(QDialog):
+    """新規白紙キャンバスのサイズ・背景色を指定するダイアログ"""
+    PRESETS = [
+        ("カスタム", None, None),
+        ("HD (1280 × 720)", 1280, 720),
+        ("フルHD (1920 × 1080)", 1920, 1080),
+        ("A4 縦 (1240 × 1754)", 1240, 1754),
+        ("A4 横 (1754 × 1240)", 1754, 1240),
+        ("正方形 (1000 × 1000)", 1000, 1000),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("新規キャンバスを作成")
+        self.setModal(True)
+        self.bg_color = QColor(Qt.GlobalColor.white)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.preset_combo = QComboBox(self)
+        for name, _, _ in self.PRESETS:
+            self.preset_combo.addItem(name)
+        self.preset_combo.setCurrentIndex(1)
+        self.preset_combo.currentIndexChanged.connect(self._apply_preset)
+        form.addRow("プリセット:", self.preset_combo)
+
+        self.width_spin = QSpinBox(self)
+        self.width_spin.setRange(50, 8000)
+        self.width_spin.setValue(1280)
+        self.width_spin.setSuffix(" px")
+        form.addRow("幅:", self.width_spin)
+
+        self.height_spin = QSpinBox(self)
+        self.height_spin.setRange(50, 8000)
+        self.height_spin.setValue(720)
+        self.height_spin.setSuffix(" px")
+        form.addRow("高さ:", self.height_spin)
+
+        color_row = QHBoxLayout()
+        self.color_btn = QPushButton("背景色を選択", self)
+        self.color_btn.setIcon(create_color_icon(self.bg_color, 16))
+        self.color_btn.clicked.connect(self._choose_color)
+        color_row.addWidget(self.color_btn)
+        color_row.addStretch()
+        form.addRow("背景色:", color_row)
+
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _apply_preset(self, index):
+        _, w, h = self.PRESETS[index]
+        if w is not None and h is not None:
+            self.width_spin.setValue(w)
+            self.height_spin.setValue(h)
+
+    def _choose_color(self):
+        color = QColorDialog.getColor(
+            self.bg_color, self, "キャンバスの背景色を選択",
+            QColorDialog.ColorDialogOption.ShowAlphaChannel
+        )
+        if color.isValid():
+            self.bg_color = color
+            self.color_btn.setIcon(create_color_icon(self.bg_color, 16))
+
+    def get_values(self):
+        return self.width_spin.value(), self.height_spin.value(), self.bg_color
+
+class _SubmitTextEdit(QTextEdit):
+    """Ctrl+Enterで即座に確定できるマルチライン入力欄"""
+    submitRequested = pyqtSignal()
+
+    def keyPressEvent(self, event):
+        if (
+            event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and (event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        ):
+            self.submitRequested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+class QuickTextDialog(QDialog):
+    """定型文ボタン・履歴・Ctrl+Enter即確定を備えた高速テキスト入力ダイアログ"""
+    def __init__(
+        self,
+        parent=None,
+        title="テキスト入力",
+        prompt="文字を入力してください (Ctrl+Enterで確定):",
+        initial_text="",
+        recent_texts=None,
+        show_bg_option=False,
+        initial_bg_checked=False,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.resize(440, 260)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel(prompt, self))
+
+        # 定型文クイックチップ
+        tpl_row = QHBoxLayout()
+        tpl_row.setSpacing(4)
+        for tpl in QUICK_TEXT_TEMPLATES:
+            btn = QPushButton(tpl, self)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setStyleSheet(
+                "QPushButton { padding: 3px 8px; min-width: 0px; font-size: 9pt; "
+                "background-color: #EEF3F8; border: 1px solid #C5D2E0; border-radius: 3px; }"
+                "QPushButton:hover { background-color: #005FB8; color: #FFFFFF; border-color: #005FB8; }"
+            )
+            btn.clicked.connect(lambda checked=False, t=tpl: self._insert_template(t))
+            tpl_row.addWidget(btn)
+        tpl_row.addStretch()
+        layout.addLayout(tpl_row)
+
+        if recent_texts:
+            hist_row = QHBoxLayout()
+            hist_row.addWidget(QLabel("履歴:", self))
+            self.hist_combo = QComboBox(self)
+            self.hist_combo.addItem("（最近使った文章から選ぶ）")
+            for rt in recent_texts:
+                one_line = rt.replace("\n", " / ")
+                self.hist_combo.addItem(one_line[:36], rt)
+            self.hist_combo.currentIndexChanged.connect(self._apply_history)
+            hist_row.addWidget(self.hist_combo, 1)
+            layout.addLayout(hist_row)
+
+        self.text_edit = _SubmitTextEdit(self)
+        self.text_edit.setPlainText(initial_text)
+        self.text_edit.setFont(QFont(DEFAULT_FONT_FAMILY, 10))
+        self.text_edit.submitRequested.connect(self.accept)
+        layout.addWidget(self.text_edit, 1)
+
+        self.bg_checkbox = None
+        if show_bg_option:
+            self.bg_checkbox = QCheckBox("見やすい背景・枠を付ける（塗りつぶしON）", self)
+            self.bg_checkbox.setChecked(bool(initial_bg_checked))
+            layout.addWidget(self.bg_checkbox)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
+        )
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        if ok_btn is not None:
+            ok_btn.setText("確定 (Ctrl+Enter)")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.text_edit.setFocus()
+        if initial_text:
+            self.text_edit.selectAll()
+
+    def _insert_template(self, text):
+        cur = self.text_edit.toPlainText()
+        if not cur.strip():
+            self.text_edit.setPlainText(text)
+        else:
+            self.text_edit.insertPlainText(text)
+        self.text_edit.setFocus()
+
+    def _apply_history(self, index):
+        if index > 0:
+            val = self.hist_combo.itemData(index)
+            if val:
+                self.text_edit.setPlainText(val)
+                self.text_edit.setFocus()
+
+    def get_text(self):
+        return self.text_edit.toPlainText()
+
+    def want_background(self):
+        return bool(self.bg_checkbox.isChecked()) if self.bg_checkbox is not None else False
+
+class ColorSwatchButton(QToolButton):
+    """ワンクリックで定番色を切り替えられるクイックカラーボタン"""
+    leftPicked = pyqtSignal(QColor, bool)   # (color, shift_held)
+    rightPicked = pyqtSignal(QColor)
+
+    def __init__(self, name, hex_color, parent=None):
+        super().__init__(parent)
+        self._color = QColor(hex_color)
+        self.setFixedSize(20, 20)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(
+            f"{name} ({hex_color})\n"
+            "左クリック: 線/枠色（文字選択中は文字色）\n"
+            "Shift+左クリック: 文字色 / 右クリック: 背景/塗色"
+        )
+        border = "#9AA6B5" if hex_color.upper() == "#FFFFFF" else "#4C5866"
+        self.setStyleSheet(
+            f"QToolButton {{ background-color: {hex_color}; border: 1px solid {border}; "
+            f"border-radius: 4px; padding: 0px; min-height: 0px; }}"
+            f"QToolButton:hover {{ border: 2px solid #005FB8; }}"
+        )
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            self.rightPicked.emit(QColor(self._color))
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            self.leftPicked.emit(QColor(self._color), shift)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+class CropActionBar(QFrame):
+    """切り抜き範囲確定・キャンセル用のフローティングバー"""
+    confirmClicked = pyqtSignal()
+    cancelClicked = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(
+            "QFrame { background-color: #FFFFFF; border: 1px solid #005FB8; border-radius: 8px; }"
+        )
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(8)
+
+        ok_btn = QPushButton("✓ 切り抜き実行 (Enter)", self)
+        ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ok_btn.setStyleSheet(
+            "QPushButton { background-color: #005FB8; color: #FFFFFF; border: none; "
+            "border-radius: 5px; padding: 5px 14px; font-weight: bold; font-size: 9pt; min-width: 0px; }"
+            "QPushButton:hover { background-color: #004E98; }"
+        )
+        ok_btn.clicked.connect(self.confirmClicked.emit)
+
+        cancel_btn = QPushButton("✕ キャンセル (Esc)", self)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            "QPushButton { background-color: #F3F5F8; color: #2B3645; border: 1px solid #C8D2DE; "
+            "border-radius: 5px; padding: 5px 12px; font-size: 9pt; min-width: 0px; }"
+            "QPushButton:hover { background-color: #E5ECF4; }"
+        )
+        cancel_btn.clicked.connect(self.cancelClicked.emit)
+
+        layout.addWidget(ok_btn)
+        layout.addWidget(cancel_btn)
+        self.adjustSize()
+        self.hide()
+
+    def reposition(self):
+        parent = self.parentWidget()
+        if parent is not None:
+            self.adjustSize()
+            bottom_offset = 40 if (hasattr(parent.window(), "quick_hint_bar") and parent.window().quick_hint_bar.isVisible()) else 16
+            x = max(12, (parent.width() - self.width()) // 2)
+            y = max(12, parent.height() - self.height() - bottom_offset)
+            self.move(x, y)
+
+class StitchImageDialog(QDialog):
+    """2枚の画像を左右・上下に並べて1枚の比較画像(Before/After等)に連結するダイアログ"""
+    def __init__(self, parent=None, default_dir=""):
+        super().__init__(parent)
+        self.setWindowTitle("画像を並べて連結 (Before / After 比較)")
+        self.setModal(True)
+        self.resize(480, 310)
+        self._default_dir = default_dir or os.path.expanduser("~")
+        self._selected_path = ""
+
+        clipboard = QGuiApplication.clipboard()
+        self._clip_pixmap = QPixmap()
+        if clipboard and clipboard.mimeData() and clipboard.mimeData().hasImage():
+            img = clipboard.image()
+            if not img.isNull():
+                self._clip_pixmap = QPixmap.fromImage(img)
+
+        layout = QVBoxLayout(self)
+
+        src_group = QGroupBox("追加する2枚目の画像", self)
+        src_layout = QVBoxLayout(src_group)
+
+        self.file_radio = QRadioButton("画像 / PDFファイルを選択する", src_group)
+        file_row = QHBoxLayout()
+        self.path_edit = QLineEdit(src_group)
+        self.path_edit.setReadOnly(True)
+        self.path_edit.setPlaceholderText("比較・連結したい画像ファイルを選択してください...")
+        browse_btn = QPushButton("参照...", src_group)
+        browse_btn.clicked.connect(self._browse_file)
+        file_row.addWidget(self.path_edit, 1)
+        file_row.addWidget(browse_btn)
+
+        has_clip = not self._clip_pixmap.isNull()
+        clip_label = (
+            f"クリップボードの画像を使う ({self._clip_pixmap.width()} × {self._clip_pixmap.height()} px)"
+            if has_clip
+            else "クリップボードの画像を使う（現在クリップボードに画像なし）"
+        )
+        self.clip_radio = QRadioButton(clip_label, src_group)
+        self.clip_radio.setEnabled(has_clip)
+
+        if has_clip:
+            self.clip_radio.setChecked(True)
+        else:
+            self.file_radio.setChecked(True)
+
+        src_layout.addWidget(self.file_radio)
+        src_layout.addLayout(file_row)
+        src_layout.addWidget(self.clip_radio)
+        layout.addWidget(src_group)
+
+        form = QFormLayout()
+        self.dir_combo = QComboBox(self)
+        self.dir_combo.addItem("右側に並べる（横連結：現在=左 / 追加=右）", "right")
+        self.dir_combo.addItem("左側に並べる（横連結：追加=左 / 現在=右）", "left")
+        self.dir_combo.addItem("下側に並べる（縦連結：現在=上 / 追加=下）", "bottom")
+        self.dir_combo.addItem("上側に並べる（縦連結：追加=上 / 現在=下）", "top")
+        form.addRow("並べる位置:", self.dir_combo)
+
+        self.gap_spin = QSpinBox(self)
+        self.gap_spin.setRange(0, 200)
+        self.gap_spin.setValue(16)
+        self.gap_spin.setSuffix(" px")
+        form.addRow("画像同士の間隔:", self.gap_spin)
+
+        layout.addLayout(form)
+
+        self.match_size_cb = QCheckBox("追加画像の高さ（縦連結時は幅）を現在のキャンバスに自動で揃える", self)
+        self.match_size_cb.setChecked(True)
+        layout.addWidget(self.match_size_cb)
+
+        self.add_labels_cb = QCheckBox("各画像の左上に「Before」「After」スタンプを自動配置する", self)
+        self.add_labels_cb.setChecked(False)
+        layout.addWidget(self.add_labels_cb)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
+        )
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "連結する画像またはPDFを選択",
+            self._default_dir,
+            "Images/PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf)",
+        )
+        if path:
+            self._selected_path = path
+            self.path_edit.setText(path)
+            self.file_radio.setChecked(True)
+
+    def _on_accept(self):
+        if self.file_radio.isChecked() and not self._selected_path:
+            QMessageBox.information(self, "案内", "連結する画像ファイルを選択してください。")
+            return
+        self.accept()
+
+    def get_options(self):
+        return {
+            "use_clipboard": self.clip_radio.isChecked(),
+            "file_path": self._selected_path,
+            "clip_pixmap": self._clip_pixmap,
+            "direction": self.dir_combo.currentData(),
+            "gap": self.gap_spin.value(),
+            "match_size": self.match_size_cb.isChecked(),
+            "add_labels": self.add_labels_cb.isChecked(),
+        }
+
+class CanvasFrameDialog(QDialog):
+    """白背景スクショが資料やチャットに埋もれないよう外周枠線・立体ドロップシャドウを付与するダイアログ"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("外周に枠線・ドロップシャドウを追加")
+        self.setModal(True)
+        self.resize(430, 210)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+
+        self.style_combo = QComboBox(self)
+        self.style_combo.addItem("枠線 ＋ 立体ドロップシャドウ（おすすめ・資料貼り付け用）", "both")
+        self.style_combo.addItem("細いグレー枠線のみ（余白なし・シンプル）", "border")
+        self.style_combo.addItem("立体ドロップシャドウ（影）のみ", "shadow")
+        self.style_combo.currentIndexChanged.connect(self._sync_controls)
+        form.addRow("装飾スタイル:", self.style_combo)
+
+        self.padding_spin = QSpinBox(self)
+        self.padding_spin.setRange(10, 80)
+        self.padding_spin.setValue(22)
+        self.padding_spin.setSuffix(" px")
+        form.addRow("影の外側余白:", self.padding_spin)
+
+        layout.addLayout(form)
+
+        self.rounded_cb = QCheckBox("画像の四隅を少し丸くする（角丸 8px）", self)
+        self.rounded_cb.setChecked(True)
+        layout.addWidget(self.rounded_cb)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _sync_controls(self):
+        is_border_only = (self.style_combo.currentData() == "border")
+        self.padding_spin.setEnabled(not is_border_only)
+
+    def get_values(self):
+        mode = self.style_combo.currentData()
+        has_border = mode in ("both", "border")
+        has_shadow = mode in ("both", "shadow")
+        pad = 0 if mode == "border" else self.padding_spin.value()
+        rounded = self.rounded_cb.isChecked()
+        return has_border, has_shadow, pad, rounded
+
+class ScreenCaptureOverlay(QWidget):
+    """マルチモニター・異DPI環境でも正確に範囲撮影できる全画面キャプチャオーバーレイ"""
+    captured = pyqtSignal(object)  # QPixmap or None
+
+    def __init__(self, screens, initial_index=0):
+        super().__init__(None)
+        self._screens = list(screens)
+        self._screen_index = 0
+        self.full_pixmap = QPixmap()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setMouseTracking(True)
+
+        self._start_pos = None
+        self._current_rect = QRect()
+        self._done = False
+        self._badge_font = QFont(DEFAULT_FONT_FAMILY, 9)
+        self._badge_font.setBold(True)
+        self._badge_fm = QFontMetricsF(self._badge_font)
+        self._banner_font = QFont(DEFAULT_FONT_FAMILY, 10)
+        self._banner_font.setBold(True)
+        self._banner_fm = QFontMetricsF(self._banner_font)
+        self._activate_screen(initial_index)
+
+    def _activate_screen(self, index):
+        if not self._screens:
+            return
+        self._screen_index = index % len(self._screens)
+        scr = self._screens[self._screen_index]
+        pix = scr.grabWindow(0)
+        if pix.isNull():
+            return
+        self.full_pixmap = pix
+        self._start_pos = None
+        self._current_rect = QRect()
+        # Windowsの異DPIマルチモニター環境で座標ずれを起こさないよう先にScreenをバインド
+        self.create()
+        wh = self.windowHandle()
+        if wh is not None:
+            with contextlib.suppress(Exception):
+                wh.setScreen(scr)
+        self.setGeometry(scr.geometry())
+        self.update()
+
+    def _finish(self, result_pixmap):
+        if self._done:
+            return
+        self._done = True
+        self.hide()
+        self.captured.emit(result_pixmap)
+        self.deleteLater()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.drawPixmap(self.rect(), self.full_pixmap)
+
+        if not self._current_rect.isNull() and self._current_rect.width() > 1 and self._current_rect.height() > 1:
+            dim = QPainterPath()
+            dim.setFillRule(Qt.FillRule.OddEvenFill)
+            dim.addRect(QRectF(self.rect()))
+            dim.addRect(QRectF(self._current_rect))
+            painter.fillPath(dim, QColor(0, 0, 0, 110))
+
+            painter.setPen(QPen(QColor("#0078D7"), 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(self._current_rect)
+
+            rx = self.full_pixmap.width() / max(1.0, float(self.width()))
+            ry = self.full_pixmap.height() / max(1.0, float(self.height()))
+            pw = int(round(self._current_rect.width() * rx))
+            ph = int(round(self._current_rect.height() * ry))
+            label = f"{pw} × {ph} px"
+            painter.setFont(self._badge_font)
+            bw = int(self._badge_fm.horizontalAdvance(label)) + 16
+            bh = int(self._badge_fm.height()) + 8
+            bx = self._current_rect.left()
+            by = self._current_rect.top() - bh - 6
+            if by < 8:
+                by = self._current_rect.top() + 6
+            badge = QRect(bx, by, bw, bh)
+            painter.fillRect(badge, QColor(0, 95, 184, 230))
+            painter.setPen(Qt.GlobalColor.white)
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
+        else:
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 95))
+            multi_hint = f" / Tab: 別モニター切替 ({self._screen_index + 1}/{len(self._screens)})" if len(self._screens) > 1 else ""
+            banner_text = f"ドラッグして撮影範囲を選択（Enter: 全画面撮影{multi_hint} / Esc・右クリック: キャンセル）"
+            painter.setFont(self._banner_font)
+            bw = int(self._banner_fm.horizontalAdvance(banner_text)) + 32
+            bh = int(self._banner_fm.height()) + 16
+            bx = (self.width() - bw) // 2
+            badge = QRect(bx, 24, bw, bh)
+            painter.setBrush(QColor(255, 255, 255, 240))
+            painter.setPen(QPen(QColor("#005FB8"), 1))
+            painter.drawRoundedRect(badge, 6, 6)
+            painter.setPen(QColor("#222222"))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, banner_text)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            self._finish(None)
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._start_pos = event.position().toPoint()
+            self._current_rect = QRect(self._start_pos, self._start_pos)
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._start_pos is not None:
+            cur = event.position().toPoint()
+            self._current_rect = QRect(self._start_pos, cur).normalized().intersected(self.rect())
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._start_pos is not None:
+            rect = self._current_rect
+            self._start_pos = None
+            if rect.width() >= 6 and rect.height() >= 6:
+                rx = self.full_pixmap.width() / max(1.0, float(self.width()))
+                ry = self.full_pixmap.height() / max(1.0, float(self.height()))
+                src = QRect(
+                    int(round(rect.x() * rx)),
+                    int(round(rect.y() * ry)),
+                    max(1, int(round(rect.width() * rx))),
+                    max(1, int(round(rect.height() * ry))),
+                )
+                cropped = self.full_pixmap.copy(src)
+                cropped.setDevicePixelRatio(1.0)
+                self._finish(cropped)
+            else:
+                self._current_rect = QRect()
+                self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self._finish(None)
+        elif event.key() == Qt.Key.Key_Tab and len(self._screens) > 1:
+            self._activate_screen(self._screen_index + 1)
+        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            full_copy = self.full_pixmap.copy()
+            full_copy.setDevicePixelRatio(1.0)
+            self._finish(full_copy)
+
+class ToastBanner(QLabel):
+    """作業を中断させずに保存完了や通知をスマートに表示する非モーダル通知"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setStyleSheet(
+            "QLabel {"
+            "  background-color: #1A4B7C;"
+            "  color: #FFFFFF;"
+            "  border: 1px solid #10355B;"
+            "  border-radius: 8px;"
+            "  padding: 8px 18px;"
+            "  font-size: 9.5pt;"
+            "  font-weight: bold;"
+            "}"
+        )
+        self.hide()
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+
+    def show_message(self, text, duration_ms=2500):
+        self.setText(text)
+        self.adjustSize()
+        self._reposition()
+        self.show()
+        self.raise_()
+        self._timer.start(duration_ms)
+
+    def _reposition(self):
+        parent = self.parentWidget()
+        if parent is not None:
+            margin_x = 18
+            win = parent.window()
+            margin_y = 40 if (hasattr(win, "quick_hint_bar") and win.quick_hint_bar.isVisible()) else 18
+            x = max(margin_x, parent.width() - self.width() - margin_x)
+            y = max(12, parent.height() - self.height() - margin_y)
+            self.move(x, y)
+
+    def mousePressEvent(self, event):
+        self.hide()
+        self._timer.stop()
+
+class AboutDialog(QDialog):
+    """アプリアイコン・バージョン・最新ハイライトを見やすく表示するバージョン情報ダイアログ"""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} について")
+        self.setModal(True)
+        self.setFixedSize(480, 410)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 20, 20, 16)
+        layout.setSpacing(12)
+
+        # ヘッダー（アイコン + アプリ名 + バージョンバッジ）
+        header = QFrame(self)
+        header.setStyleSheet(
+            "QFrame { background-color: #EAF3FC; border: 1px solid #C5DCF5; border-radius: 8px; }"
+        )
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(16, 14, 16, 14)
+        header_layout.setSpacing(14)
+
+        icon_label = QLabel(header)
+        icon_label.setStyleSheet("border: none; background: transparent;")
+        icon_path = resource_path("icon.ico")
+        if os.path.exists(icon_path):
+            pix = QIcon(icon_path).pixmap(52, 52)
+            icon_label.setPixmap(pix)
+        else:
+            icon_label.setText("✏️")
+            icon_label.setFont(QFont(DEFAULT_FONT_FAMILY, 24))
+        header_layout.addWidget(icon_label)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(4)
+
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        name_lbl = QLabel(APP_NAME, header)
+        name_lbl.setStyleSheet("border: none; background: transparent; color: #163B65; font-size: 14pt; font-weight: bold;")
+        ver_lbl = QLabel(f" {APP_VERSION} ", header)
+        ver_lbl.setStyleSheet(
+            "background-color: #005FB8; color: #FFFFFF; border: none; "
+            "border-radius: 9px; padding: 2px 9px; font-size: 9pt; font-weight: bold;"
+        )
+        name_row.addWidget(name_lbl)
+        name_row.addWidget(ver_lbl)
+        name_row.addStretch()
+        title_col.addLayout(name_row)
+
+        sub_lbl = QLabel("素早く書いて、相手に早く伝える画像・PDF注釈ツール", header)
+        sub_lbl.setStyleSheet("border: none; background: transparent; color: #3A5575; font-size: 9pt;")
+        title_col.addWidget(sub_lbl)
+        header_layout.addLayout(title_col, 1)
+        layout.addWidget(header)
+
+        # バージョンハイライトカード
+        info_browser = QTextBrowser(self)
+        info_browser.setStyleSheet(
+            "QTextBrowser { background-color: #FFFFFF; border: 1px solid #D5DBE2; border-radius: 6px; padding: 6px; }"
+        )
+        info_browser.setHtml(
+            f"""
+            <div style="font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: 9pt; color: #222222; line-height: 1.55;">
+              <div style="font-weight: bold; color: #005FB8; font-size: 10pt; margin-bottom: 6px;">
+                ✨ {APP_VERSION} の主なハイライト
+              </div>
+              <table width="100%" cellpadding="3" cellspacing="0">
+                <tr><td width="24" valign="top">🔒</td><td><b>上書き保護機能 ＆ 状態バッジ</b>：PDF・画像・.hwi の初期上書き保護を個別設定でき、赤色バッジやタブ🔒で一目で保護状態を確認可能</td></tr>
+                <tr><td valign="top">🧩</td><td><b>モジュール分割 ＆ 安定性強化</b>：画像・PDF・.hwi・設定・起動チケットの全経路でアトミック保存に対応し、安全性と保守性を向上</td></tr>
+                <tr><td valign="top">⚡</td><td><b>高速化 ＆ 複数ページPDF対応</b>：連続スクロール二分探索・描画キャッシュ・サムネイル・タブ並べ替えに対応</td></tr>
+                <tr><td valign="top">⚙️</td><td><b>設定の保存ボタン対応</b>：ツールバー右端等からアプリと同じフォルダへ専用JSON保存</td></tr>
+                <tr><td valign="top">📸</td><td><b>画面撮影 ＆ ワンクリック画像コピー</b>：マルチモニター対応、撮って即チャット貼付</td></tr>
+                <tr><td valign="top">💬</td><td><b>吹き出し・矢印・スタンプ・ルーペ・目隠し・切り抜き・余白調整</b>：すべての注釈機能を統合</td></tr>
+              </table>
+              <hr style="border: none; border-top: 1px solid #E5E9EF; margin: 8px 0;">
+              <div style="color: #666666; font-size: 8pt;">
+                動作環境: Windows 10 / Windows 11 &nbsp;|&nbsp; プロジェクト形式: .hwi ({PROJECT_FORMAT_VERSION})
+              </div>
+            </div>
+            """
+        )
+        layout.addWidget(info_browser, 1)
+
+        # フッターボタン
+        btn_row = QHBoxLayout()
+        help_btn = QPushButton("📖 ヘルプセンターを開く", self)
+        help_btn.clicked.connect(self._open_help_from_about)
+        close_btn = QPushButton("閉じる", self)
+        close_btn.setDefault(True)
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(help_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+    def _open_help_from_about(self):
+        parent = self.parent()
+        self.accept()
+        if parent is not None and hasattr(parent, "show_help_center"):
+            parent.show_help_center(0)
+
+class HelpCenterDialog(QDialog):
+    """検索対応・タブ切替式のわかりやすい統合ヘルプセンター"""
+
+    TOOL_GUIDE_DATA = [
+        (
+            "取り込み・共有（最短フロー）",
+            "#EAF3FC",
+            "#005FB8",
+            [
+                ("📸 画面撮影", "Ctrl+Shift+A", "画面上の好きな範囲をドラッグして撮影し、そのまま編集を始められます（Enterで全画面撮影）。"),
+                ("📋 画像コピー", "Ctrl+Shift+C", "完成した注釈画像をクリップボードにコピーします。Teams・Slack・メール・Wordへすぐ貼り付けできます。"),
+                ("📂 開く / タブ表示", "Ctrl+O / Ctrl+T", "PNG・JPG・BMP・GIF・WebP・PDF・プロジェクト(.hwi)をタブで複数同時に開けます。ウィンドウへのドラッグ＆ドロップや、タブのドラッグ並べ替えに加え、タブバー右上の「⇅」ボタン・タブ右クリック・「表示」メニューからファイル名・更新日時・種類・サイズ・フォルダ・ページ数（昇順/降順）や逆順で一括並べ替えできます。"),
+                ("🖼️ 画像挿入 / 連結", "Ctrl+ドロップ", "別の画像やPDFページを注釈として重ねて配置（右クリックで枠線・影表示も可）。編集メニューから2枚の画像を左右・上下に並べるBefore/After連結も可能です。"),
+                ("📄 新規 / 外周枠線・影", "Ctrl+N", "白紙キャンバスの作成に加え、編集メニューから白背景スクショが資料に埋もれない『外周の枠線・ドロップシャドウ』をワンクリックで追加できます。"),
+            ],
+        ),
+        (
+            "線・マーカー・図形・目隠し・強調",
+            "#EEF8F0",
+            "#2E7D32",
+            [
+                ("📏 直線 / 矢印 / 両矢印", "L / A", "ドラッグで描画します。Shiftキーを押しながら描くと水平・垂直・45°にきれいに揃います。右クリックで実線・破線・点線や両矢印へ変更できます。"),
+                ("↪️ カーブ矢印 / 折れ線矢印", "K / J", "途中の文字やボタンを避けて指し示せる曲線矢印・L字/クランク折れ線矢印です。選択して中央のオレンジ丸ハンドルをドラッグすると曲がり具合を自在に変えられます。"),
+                ("🖊️ 曲線(手描き) / マーカー", "P / H", "自由な手描き線や半透明の蛍光ペン（マーカー）を引けます。Shiftキーを押しながら引くと真っ直ぐな蛍光マーカーになります。"),
+                ("🧹 消しゴム", "E", "ドラッグして触れた手描き線や図形・スタンプをまとめて直感的に消去できます。太さ設定に合わせて消しゴムサイズも変わります。"),
+                ("🔲 四角 / 角丸 / 丸 / 三角 / 多角形 / 星 / 雲", "R / O", "枠のみ・塗りつぶし・半透明塗りの3モード対応。作成後は四隅ハンドルで変形、上部緑ハンドルで5°単位（Shiftで15°単位）に回転できます。"),
+                ("⌜⌟ カギ括弧 / 角括弧 / 波括弧 / 四隅枠", "図形メニュー", "日本語のカギ括弧「 」（ペア・片方）、角括弧 [ ]（左右/上下・片方）、波括弧 { }（左右/上下・片方）、四隅L字枠をドラッグ1発で配置。範囲や項目のグループ化に便利です。"),
+                ("✓ チェック / ✕ バツ", "図形メニュー", "OK・確認済みのチェックマークや、NG・削除箇所を示すバツ印をきれいに描画できます。"),
+                ("🔍 ルーペ（拡大鏡）", "Z", "細かい文字やUIボタンを丸型/角丸レンズで2倍〜4倍にクッキリ拡大表示します。水色ハンドルを引き出すと離れた場所を指す引き出しルーペにもなります。"),
+                ("🔦 スポットライト", "S", "ドラッグした範囲だけ明るく残し、周囲を暗くして見てほしい場所を一瞬で伝えます。右クリックで周囲の暗さを3段階調整できます。"),
+                ("🏁 モザイク / 💧 ぼかし", "M / U", "個人情報や機密部分を四角くドラッグするだけでモザイクまたは滑らかなすりガラス風ぼかしで目隠しできます。後から移動・削除も自由です。"),
+                ("🔢 連番 / 🏷️ 定型スタンプ", "N / G", "1, 2, 3... の丸数字スタンプ(N)に加え、『重要』『確認』『OK』『NG』『注意』『済』『👉 ここ』の定型ラベルスタンプ(G)を1クリックで押せます。"),
+            ],
+        ),
+        (
+            "文字・吹き出し・色・キャンバス調整",
+            "#FFF8EC",
+            "#C66A00",
+            [
+                ("💬 吹き出し", "B", "指したい場所からコメントを置きたい場所へドラッグ→文字入力で、矢印しっぽ付き吹き出しを1発作成。オレンジ丸ハンドルで先端だけ動かせます。"),
+                ("🔤 文字入力", "T", "定型文ボタン・入力履歴・Ctrl+Enter即確定に対応。「見やすい背景・枠を付ける」にチェックすれば背景写真の上でもくっきり読めます。"),
+                ("🎨 8色クイックカラー", "左/右クリック", "ツールバー上段の8色から1クリックで色変更。左クリックで線/枠色（文字選択中は文字色）、Shift+左で文字色、右クリックで背景/塗色が変わります。"),
+                ("💉 スポイト", "I", "画像上の任意の色を吸い取ります。左クリックで線/枠色、右クリック（またはShift+左クリック）で背景/塗色へセットします。"),
+                ("✂️ 切り抜き", "C", "必要な部分だけをドラッグ選択し、Enterキー・ダブルクリック・下部ボタンでトリミングします。既存注釈も自動で位置補正されます。"),
+                ("⏹️ 余白調整", "ドラッグ", "周囲の青いバーを外へドラッグすると余白が広がり、広げた余白は内へドラッグして削れます（元画像自体は保護されます）。"),
+            ],
+        ),
+        (
+            "PDF編集・保存・プロジェクト管理",
+            "#F5EFFA",
+            "#6A1B9A",
+            [
+                ("📑 複数ページPDF", "移動方法 ▾", "複数ページPDFは初期状態で全ページを縦に並べた連続スクロール表示で滑らかに移動・注釈できます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、連続スクロール・ボタン/番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べます。また、PDFを開いたときは初期設定で「🔒 上書き禁止」が有効になります。設定を次回も使う場合は「⚙️ 設定保存」ボタンを押してください。"),
+                ("⚙️ 設定の保存", "ツールバー / ステータスバー / メニュー", "設定は自動保存されません。ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイル・PDF/画像/プロジェクト(.hwi)を開いたときの上書き禁止初期設定や、線色・文字色・塗色・太さ・フォント等の描画初期設定を次回以降も引き継ぎたい場合は、ツールバー右端または画面右下の「⚙️ 設定保存」ボタン、「ファイル」→「⚙️ 設定を保存」、または上書き保護ボタン横の「▾」メニュー→「⚙️ 設定を保存」をクリックしてください（アプリと同じフォルダの HandwrittenImageMiya_settings.json に保存されます）。"),
+                ("🔒 上書き禁止 / 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "PDFを開いたときは初期設定で赤色の「🔒 上書き禁止中」バッジ（ツールバー左端・画面右下ステータスバー）とタブの「🔒」表示が有効になり、元ファイルへの直接上書き（Ctrl+S / Ctrl+P）を防いで「名前を付けて保存」を案内します。現在開いているタブだけ上書きを許可したい場合はツールバーまたは右下の「🔒 上書き禁止中」をクリックして「🔓 上書き可」へ切り替えでき、PDF・画像・プロジェクト(.hwi)を開いたときの初期動作自体は「▾」メニュー（または「ファイル」→「🔒 上書き保護の初期設定」）から個別に切り替えて「⚙️ 設定を保存」で保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
+                ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
+                ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
+            ],
+        ),
+    ]
+
+    SHORTCUT_DATA = [
+        (
+            "ファイル・画面撮影・すぐ共有",
+            [
+                ("Ctrl + Shift + A", "画面を範囲選択して撮影し、すぐ編集を開始"),
+                ("Ctrl + Shift + C", "完成画像をクリップボードにコピー（チャットや資料へ即貼付）"),
+                ("Ctrl + Shift + V", "クリップボードの画像を新規キャンバスとして開く"),
+                ("Ctrl + N", "新規白紙キャンバスを作成（新しいタブ）"),
+                ("Ctrl + T / Ctrl + W", "新しいタブを開く / 現在のタブを閉じる"),
+                ("Ctrl + Tab / Shift+Tab", "次のタブ / 前のタブへ切り替え"),
+                ("Ctrl + O", "画像・PDF・プロジェクト(.hwi)をタブで開く"),
+                ("Ctrl + S", "上書き保存"),
+                ("Ctrl + Shift + S", "名前を付けて保存（JPG / PNG / PDF）"),
+                ("Ctrl + P", "再編集用プロジェクト(.hwi)として保存"),
+                ("Ctrl + Shift + P", "開いている全タブを1つのPDF / .hwiにまとめて保存"),
+            ],
+        ),
+        (
+            "1キーで瞬時にツール切替（文字入力欄以外）",
+            [
+                ("V / Esc", "選択・移動ツールへ戻る（配置待ち・切り抜きキャンセルも可）"),
+                ("E", "消しゴムツール（ドラッグで触れた注釈を消去）"),
+                ("L / A / K / J", "直線 / 矢印 / カーブ矢印 / 折れ線(L字)矢印"),
+                ("P / H", "曲線（フリーハンド） / マーカー（蛍光ペン）"),
+                ("R / O", "四角 / 丸・楕円"),
+                ("T / B", "文字入力 / 吹き出し（コールアウト）"),
+                ("N / G", "連番スタンプ / 定型ラベルスタンプ（重要・確認・OK・NG等）"),
+                ("M / U", "モザイク（目隠し） / すりガラス風ぼかし"),
+                ("S / Z", "スポットライト（注目枠） / ルーペ（拡大鏡）"),
+                ("C / I", "切り抜き（トリミング） / スポイト（色取得）"),
+                ("[ / ]", "線の太さを1段階 細く / 太くする"),
+            ],
+        ),
+        (
+            "編集・配置・微調整",
+            [
+                ("Ctrl + Z / Ctrl + Y", "元に戻す / やり直す（Ctrl + Shift + Z も対応）"),
+                ("Ctrl + C / Ctrl + X / Ctrl + V", "選択注釈のコピー / 切り取り / 貼り付け（タブ間での移動・複製や外部スクショ貼付にも対応）"),
+                ("Ctrl + D", "選択中の注釈を複製"),
+                ("Ctrl + A / Delete", "すべての注釈を選択 / 選択中の注釈を削除（Backspaceも可）"),
+                ("矢印キー / Shift + 矢印", "選択中の注釈を 1px / 10px ずつ微調整移動"),
+                ("Ctrl + B / Ctrl + I", "テキスト・吹き出しの 太字 / 斜体 を切り替え"),
+                ("Ctrl + Enter", "テキスト・吹き出し入力ダイアログをすぐ確定"),
+                ("Enter", "切り抜き範囲を確定（切り抜きツール中）"),
+            ],
+        ),
+        (
+            "表示・ズーム・マウス便利操作",
+            [
+                ("Ctrl + ホイール", "マウスカーソル位置を中心に拡大・縮小"),
+                ("Shift + ホイール", "横スクロール"),
+                ("Space + ドラッグ / 中ボタン", "キャンバスを手のひらスクロール（パン移動）"),
+                ("Ctrl + + / Ctrl + -", "拡大 / 縮小"),
+                ("Ctrl + 0 / Ctrl + 9", "100%表示 / 画面サイズに合わせる"),
+                ("Ctrl + G", "位置合わせ用の補助グリッド表示を切り替え"),
+                ("PageUp / PageDown", "複数ページPDF / プロジェクトの前・次ページへ移動（表示メニューでON/OFF可）"),
+                ("Shift + ドラッグ描画", "線・矢印を水平/垂直/45°固定、図形を正方形/正円に固定"),
+                ("ダブルクリック", "文字・吹き出し・連番スタンプの内容をその場で編集"),
+                ("Ctrl + ファイルドロップ", "ドロップした画像を注釈として既存キャンバス内へ挿入"),
+                ("F1", "このヘルプセンターを開く"),
+            ],
+        ),
+    ]
+
+    TIPS_AND_FAQ_DATA = [
+        (
+            "⚡ レシピ1：5秒で画面を撮ってチャットに送る",
+            "1. ツールバーの「📸 画面撮影」（Ctrl+Shift+A）を押して欲しい範囲をドラッグします。\n"
+            "2. 「B」キーで吹き出し、または「A」キーで矢印をサッと描きます。\n"
+            "3. 「📋 画像コピー」（Ctrl+Shift+C）を1クリックして、Teams・Slack・メール上で Ctrl+V するだけで完了です！保存ファイルでデスクトップが散らかりません。",
+        ),
+        (
+            "🪄 レシピ2：修正液テクニック（画像上の不要文字を自然に消す）",
+            "1. 「I」キーでスポイトを選び、消したい文字の周りの背景色を「右クリック」で吸い取ります（背景/塗色が自動設定されます）。\n"
+            "2. 「R」キーで四角ツールを選び、線/枠色も背景色に合わせるか細くして、消したい部分を四角く囲めば綺麗に隠せます。",
+        ),
+        (
+            "🔦 レシピ3：複雑な画面で「ここを見て！」を一瞬で伝える",
+            "1. 「S」キー（スポットライト）で注目箇所をドラッグすると周囲が暗くなり視線が一点に集中します。\n"
+            "2. 「N」キー（連番スタンプ）で操作順に 1, 2, 3 と番号を打ち、「B」キー（吹き出し）で一言添えると、誰でも迷わない手順書が一瞬で完成します。",
+        ),
+        (
+            "📑 レシピ4：複数ページPDFを劣化させずまとめて注釈保存",
+            "PDFを開いてページをめくりながら注釈を入れていくと、全ページの編集内容が自動で記憶されます。"
+            "最後に「💾 保存」または「名前を付けて保存（PDF）」を実行すると、編集していないページは元の鮮明な文字データのまま保持して1つのPDFに書き出します。",
+        ),
+        (
+            "❓ Q. 後から文字を直したり矢印を動かしたりしたい",
+            "JPGやPNGで保存すると画像として焼き込まれます。後から修正する可能性がある資料は「📦 プロジェクト保存」（Ctrl+P）で .hwi 形式でも保存しておくと、いつでも注釈を編集できる状態で再開できます。",
+        ),
+        (
+            "❓ Q. 余白調整で元画像の内側まで切れないのはなぜ？",
+            "「⏹️ 余白調整」はうっかり元画像を削りすぎないよう元画像を保護する設計です。画像自体を切り詰めたい場合は、隣の「✂️ 切り抜き」（Cキー）をお使いください。",
+        ),
+        (
+            "❓ Q. 塗りつぶし図形の内側をクリックしても動かせますか？",
+            "はい。塗りつぶし・半透明塗りの図形は内側どこをクリックしても掴んで移動できます。透過（枠のみ）の図形は、枠の中にある別の文字を選びやすいよう枠線部分のみ掴める設計になっています。",
+        ),
+    ]
+
+    def __init__(self, parent=None, initial_tab=0):
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} ヘルプセンター ({APP_VERSION})")
+        self.resize(800, 600)
+        self.setMinimumSize(640, 480)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(10)
+
+        # 上部ヘッダーバナー＋リアルタイム検索欄
+        header = QFrame(self)
+        header.setStyleSheet(
+            "QFrame { background-color: #EAF3FC; border: 1px solid #C5DCF5; border-radius: 7px; }"
+        )
+        h_layout = QHBoxLayout(header)
+        h_layout.setContentsMargins(14, 10, 14, 10)
+        h_layout.setSpacing(12)
+
+        icon_lbl = QLabel(header)
+        icon_lbl.setStyleSheet("border: none; background: transparent;")
+        icon_path = resource_path("icon.ico")
+        if os.path.exists(icon_path):
+            icon_lbl.setPixmap(QIcon(icon_path).pixmap(34, 34))
+        else:
+            icon_lbl.setText("📖")
+            icon_lbl.setFont(QFont(DEFAULT_FONT_FAMILY, 18))
+        h_layout.addWidget(icon_lbl)
+
+        title_box = QVBoxLayout()
+        title_box.setSpacing(1)
+        t_lbl = QLabel(f"{APP_NAME} ヘルプセンター  ({APP_VERSION})", header)
+        t_lbl.setStyleSheet("border: none; background: transparent; color: #163B65; font-size: 12pt; font-weight: bold;")
+        s_lbl = QLabel("素早く書いて、相手に早く伝えるための操作ガイド", header)
+        s_lbl.setStyleSheet("border: none; background: transparent; color: #3A5575; font-size: 9pt;")
+        title_box.addWidget(t_lbl)
+        title_box.addWidget(s_lbl)
+        h_layout.addLayout(title_box, 1)
+
+        self.search_input = QLineEdit(header)
+        self.search_input.setPlaceholderText("🔍 キーワード検索（例: 吹き出し, PDF, 色, 切り抜き）")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.setFixedWidth(285)
+        self.search_input.textChanged.connect(self._on_search_changed)
+        h_layout.addWidget(self.search_input)
+
+        layout.addWidget(header)
+
+        # 5つのタブ構成
+        self.tabs = QTabWidget(self)
+        self.quick_browser = self._make_browser()
+        self.guide_browser = self._make_browser()
+        self.shortcut_browser = self._make_browser()
+        self.tips_browser = self._make_browser()
+        self.readme_browser = self._make_browser()
+
+        self.tabs.addTab(self.quick_browser, "🚀 かんたんスタート")
+        self.tabs.addTab(self.guide_browser, "🎨 ツール・機能ガイド")
+        self.tabs.addTab(self.shortcut_browser, "⌨️ ショートカット一覧")
+        self.tabs.addTab(self.tips_browser, "💡 活用コツ・Q&A")
+        self.tabs.addTab(self.readme_browser, "📄 Readme")
+
+        layout.addWidget(self.tabs, 1)
+
+        # フッター
+        footer = QHBoxLayout()
+        hint = QLabel("ヒント: F1キーでいつでもこのヘルプを開けます。上部検索欄でツールやショートカットを絞り込めます。", self)
+        hint.setStyleSheet("color: #666666; font-size: 9pt;")
+        footer.addWidget(hint, 1)
+
+        about_btn = QPushButton("ℹ️ バージョン情報", self)
+        about_btn.clicked.connect(self._open_about)
+        close_btn = QPushButton("閉じる", self)
+        close_btn.setDefault(True)
+        close_btn.clicked.connect(self.accept)
+        footer.addWidget(about_btn)
+        footer.addWidget(close_btn)
+        layout.addLayout(footer)
+
+        self._render_quick_start()
+        self._render_readme()
+        self._apply_filter("")
+
+        if 0 <= initial_tab < self.tabs.count():
+            self.tabs.setCurrentIndex(initial_tab)
+
+    def _make_browser(self):
+        b = QTextBrowser(self)
+        b.setOpenExternalLinks(True)
+        b.setFont(QFont(DEFAULT_FONT_FAMILY, 9))
+        b.setStyleSheet("QTextBrowser { background-color: #FFFFFF; border: none; padding: 8px; }")
+        return b
+
+    def _open_about(self):
+        dlg = AboutDialog(self.parent() or self)
+        dlg.exec()
+
+    def _render_quick_start(self):
+        html = f"""
+        <div style="font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: 9pt; color: #222222;">
+          <div style="font-size: 11pt; font-weight: bold; color: #163B65; margin-bottom: 8px;">
+            最短 3 ステップで「撮って・書いて・すぐ伝える」
+          </div>
+
+          <table width="100%" cellpadding="10" cellspacing="6">
+            <tr>
+              <td width="33%" valign="top" style="background-color: #EEF5FD; border: 1px solid #C6DDF5;">
+                <div style="font-size: 10pt; font-weight: bold; color: #005FB8; margin-bottom: 4px;">STEP 1. 用意する</div>
+                <div>
+                  ・<b>📸 画面撮影</b>（Ctrl+Shift+A）で画面を切り取り<br>
+                  ・<b>📂 開く</b> またはドラッグ＆ドロップで画像・PDFを開く<br>
+                  ・スクショ後に <b>Ctrl+V</b> で即貼り付け
+                </div>
+              </td>
+              <td width="33%" valign="top" style="background-color: #EEF8F0; border: 1px solid #C3E3C8;">
+                <div style="font-size: 10pt; font-weight: bold; color: #2E7D32; margin-bottom: 4px;">STEP 2. サッと書く</div>
+                <div>
+                  ・<b>💬 吹き出し (B)</b> や <b>矢印 (A)</b> で指し示す<br>
+                  ・<b>🔦 スポットライト (S)</b> で注目箇所を際立たせる<br>
+                  ・上段の<b>8色パレット</b>で1クリック色変更
+                </div>
+              </td>
+              <td width="33%" valign="top" style="background-color: #FFF6E8; border: 1px solid #F3D4A5;">
+                <div style="font-size: 10pt; font-weight: bold; color: #C66A00; margin-bottom: 4px;">STEP 3. すぐ送る</div>
+                <div>
+                  ・<b>📋 画像コピー</b>（Ctrl+Shift+C）を1クリック<br>
+                  ・チャットやメール・資料に <b>Ctrl+V</b> で送信完了<br>
+                  ・必要なら <b>💾 保存</b> や <b>📦 .hwi保存</b> で残す
+                </div>
+              </td>
+            </tr>
+          </table>
+
+          <div style="font-size: 10pt; font-weight: bold; color: #163B65; margin-top: 12px; margin-bottom: 6px;">
+            よく使うおすすめ機能ピックアップ
+          </div>
+          <table width="100%" cellpadding="6" cellspacing="0" style="border-collapse: collapse;">
+            <tr style="background-color: #F4F6F9;">
+              <td width="160" style="border-bottom: 1px solid #E1E5EB;"><b>💬 吹き出し (B)</b></td>
+              <td style="border-bottom: 1px solid #E1E5EB;">指したい場所からドラッグしてコメント入力。しっぽ先端は後からオレンジ丸ハンドルで自由に動かせます。</td>
+            </tr>
+            <tr>
+              <td style="border-bottom: 1px solid #E1E5EB;"><b>🔦 スポットライト (S)</b></td>
+              <td style="border-bottom: 1px solid #E1E5EB;">見せたい部分だけ明るく残して周囲を暗く強調。複雑な画面でも一目で伝わります。</td>
+            </tr>
+            <tr style="background-color: #F4F6F9;">
+              <td style="border-bottom: 1px solid #E1E5EB;"><b>🏁 モザイク (M)</b></td>
+              <td style="border-bottom: 1px solid #E1E5EB;">名前や住所・金額などの機密情報をドラッグするだけで手軽に目隠しできます。</td>
+            </tr>
+            <tr>
+              <td style="border-bottom: 1px solid #E1E5EB;"><b>🔢 連番スタンプ (N)</b></td>
+              <td style="border-bottom: 1px solid #E1E5EB;">クリックするだけで 1, 2, 3... の丸数字を順番に配置。手順説明に便利です。</td>
+            </tr>
+            <tr style="background-color: #F4F6F9;">
+              <td style="border-bottom: 1px solid #E1E5EB;"><b>✂️ 切り抜き (C)</b></td>
+              <td style="border-bottom: 1px solid #E1E5EB;">不要な余白や周辺部分をカットして、伝えたい部分だけをスッキリ送れます。</td>
+            </tr>
+            <tr>
+              <td style="border-bottom: 1px solid #E1E5EB;"><b>💉 スポイト (I)</b></td>
+              <td style="border-bottom: 1px solid #E1E5EB;">左クリックで線色、右クリックで背景/塗色に画像の色を取得。文字の消し込みにも活躍します。</td>
+            </tr>
+          </table>
+        </div>
+        """
+        self.quick_browser.setHtml(html)
+
+    def _render_readme(self):
+        readme_path = find_readme_path()
+        if os.path.exists(readme_path):
+            try:
+                with open(readme_path, encoding="utf-8") as f:
+                    content = f.read()
+            except Exception as e:
+                content = f"ファイルの読み込みに失敗しました:\n{e}"
+        else:
+            content = f"READMEファイルが見つかりませんでした。\n検索パス: {readme_path}"
+        self.readme_browser.setMarkdown(content)
+
+    def _on_search_changed(self, text):
+        query = text.strip()
+        g_cnt, s_cnt, t_cnt = self._apply_filter(query)
+        if query:
+            self.tabs.setTabText(1, f"🎨 ツールガイド ({g_cnt})")
+            self.tabs.setTabText(2, f"⌨️ ショートカット ({s_cnt})")
+            self.tabs.setTabText(3, f"💡 活用コツ・Q&A ({t_cnt})")
+            # かんたんスタートまたはReadmeタブで検索を始めたら最初にヒットしたタブへ自動誘導
+            cur = self.tabs.currentIndex()
+            if cur in (0, 4):
+                if g_cnt > 0:
+                    self.tabs.setCurrentIndex(1)
+                elif s_cnt > 0:
+                    self.tabs.setCurrentIndex(2)
+                elif t_cnt > 0:
+                    self.tabs.setCurrentIndex(3)
+        else:
+            self.tabs.setTabText(1, "🎨 ツール・機能ガイド")
+            self.tabs.setTabText(2, "⌨️ ショートカット一覧")
+            self.tabs.setTabText(3, "💡 活用コツ・Q&A")
+
+    def _apply_filter(self, query):
+        q = query.lower()
+
+        # 1. ツールガイド
+        guide_parts = [f"<div style=\"font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: 9pt; color: #222222;\">"]
+        guide_hits = 0
+        for cat_title, bg_hex, accent_hex, rows in self.TOOL_GUIDE_DATA:
+            matched = [
+                r for r in rows
+                if not q or q in cat_title.lower() or q in r[0].lower() or q in r[1].lower() or q in r[2].lower()
+            ]
+            if not matched:
+                continue
+            guide_hits += len(matched)
+            guide_parts.append(
+                f"<div style='background-color: {bg_hex}; border-left: 4px solid {accent_hex}; "
+                f"padding: 5px 10px; font-weight: bold; color: {accent_hex}; font-size: 10pt; margin-top: 8px;'>"
+                f"{cat_title}</div>"
+                "<table width='100%' cellpadding='6' cellspacing='0' style='border-collapse: collapse; margin-bottom: 6px;'>"
+            )
+            for name, key_hint, desc in matched:
+                guide_parts.append(
+                    f"<tr>"
+                    f"<td width='165' valign='top' style='border-bottom: 1px solid #E5E9EF;'><b>{name}</b></td>"
+                    f"<td width='105' valign='top' style='border-bottom: 1px solid #E5E9EF;'>"
+                    f"<span style='background-color: #EEF1F5; border: 1px solid #CFD6DF; padding: 1px 6px; color: #333333; font-size: 8pt;'>{key_hint}</span></td>"
+                    f"<td valign='top' style='border-bottom: 1px solid #E5E9EF;'>{desc}</td>"
+                    f"</tr>"
+                )
+            guide_parts.append("</table>")
+        if guide_hits == 0:
+            guide_parts.append("<p style='color: #777777; padding: 16px;'>該当するツール・機能が見つかりませんでした。</p>")
+        guide_parts.append("</div>")
+        self.guide_browser.setHtml("".join(guide_parts))
+
+        # 2. ショートカット一覧
+        sc_parts = [f"<div style=\"font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: 9pt; color: #222222;\">"]
+        sc_hits = 0
+        for cat_title, rows in self.SHORTCUT_DATA:
+            matched = [
+                r for r in rows
+                if not q or q in cat_title.lower() or q in r[0].lower() or q in r[1].lower()
+            ]
+            if not matched:
+                continue
+            sc_hits += len(matched)
+            sc_parts.append(
+                f"<div style='background-color: #F0F4F9; border-left: 4px solid #005FB8; "
+                f"padding: 5px 10px; font-weight: bold; color: #163B65; font-size: 10pt; margin-top: 8px;'>"
+                f"{cat_title}</div>"
+                "<table width='100%' cellpadding='5' cellspacing='0' style='border-collapse: collapse; margin-bottom: 6px;'>"
+            )
+            for idx, (keys, desc) in enumerate(matched):
+                row_bg = "#FAFBFD" if idx % 2 == 1 else "#FFFFFF"
+                sc_parts.append(
+                    f"<tr style='background-color: {row_bg};'>"
+                    f"<td width='205' style='border-bottom: 1px solid #E6EAEF;'>"
+                    f"<span style='background-color: #EEF2F7; border: 1px solid #C4CEDB; padding: 2px 7px; font-weight: bold; color: #1A3C66;'>{keys}</span></td>"
+                    f"<td style='border-bottom: 1px solid #E6EAEF;'>{desc}</td>"
+                    f"</tr>"
+                )
+            sc_parts.append("</table>")
+        if sc_hits == 0:
+            sc_parts.append("<p style='color: #777777; padding: 16px;'>該当するショートカットが見つかりませんでした。</p>")
+        sc_parts.append("</div>")
+        self.shortcut_browser.setHtml("".join(sc_parts))
+
+        # 3. 活用コツ・Q&A
+        tips_parts = [f"<div style=\"font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: 9pt; color: #222222;\">"]
+        tips_hits = 0
+        for title, body in self.TIPS_AND_FAQ_DATA:
+            if q and q not in title.lower() and q not in body.lower():
+                continue
+            tips_hits += 1
+            is_faq = title.startswith("❓")
+            bg = "#F8F9FB" if is_faq else "#F2F7FD"
+            accent = "#5C6BC0" if is_faq else "#005FB8"
+            body_html = body.replace("\n", "<br>")
+            tips_parts.append(
+                f"<table width='100%' cellpadding='8' cellspacing='0' style='margin-bottom: 8px; background-color: {bg}; border-left: 4px solid {accent}; border-top: 1px solid #E2E7EE; border-right: 1px solid #E2E7EE; border-bottom: 1px solid #E2E7EE;'>"
+                f"<tr><td>"
+                f"<div style='font-weight: bold; color: #163B65; font-size: 10pt; margin-bottom: 4px;'>{title}</div>"
+                f"<div style='color: #333333; line-height: 1.5;'>{body_html}</div>"
+                f"</td></tr></table>"
+            )
+        if tips_hits == 0:
+            tips_parts.append("<p style='color: #777777; padding: 16px;'>該当する活用コツ・Q&amp;Aが見つかりませんでした。</p>")
+        tips_parts.append("</div>")
+        self.tips_browser.setHtml("".join(tips_parts))
+
+        return guide_hits, sc_hits, tips_hits
+
+class PageThumbnailPanel(QFrame):
+    """複数ページPDF / プロジェクトのページ一覧サムネイルパネル（遅延描画・キャッシュ付き）"""
+    pageSelected = pyqtSignal(int)
+    closeRequested = pyqtSignal()
+
+    THUMB_W = 92
+    THUMB_H = 118
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(138)
+        self.setStyleSheet(
+            "PageThumbnailPanel { background-color: #F7F9FC; border-right: 1px solid #D0D4DA; }"
+        )
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        header = QFrame(self)
+        header.setStyleSheet(
+            "QFrame { background-color: #FFFFFF; border-bottom: 1px solid #E0E4EA; }"
+        )
+        h_layout = QHBoxLayout(header)
+        h_layout.setContentsMargins(8, 4, 4, 4)
+        self.title_label = QLabel("ページ", header)
+        self.title_label.setStyleSheet("border: none; font-size: 9pt; font-weight: bold; color: #163B65;")
+        close_btn = QToolButton(header)
+        close_btn.setText("×")
+        close_btn.setToolTip("サムネイル一覧を隠す")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            "QToolButton { border: none; color: #666666; font-size: 10pt; font-weight: bold; padding: 0px 4px; min-height: 16px; }"
+            "QToolButton:hover { background-color: #E2E6EC; color: #222222; border-radius: 3px; }"
+        )
+        close_btn.clicked.connect(self.closeRequested.emit)
+        h_layout.addWidget(self.title_label, 1)
+        h_layout.addWidget(close_btn)
+        layout.addWidget(header)
+
+        self.list_widget = QListWidget(self)
+        self.list_widget.setViewMode(QListView.ViewMode.IconMode)
+        self.list_widget.setFlow(QListView.Flow.TopToBottom)
+        self.list_widget.setWrapping(False)
+        self.list_widget.setMovement(QListView.Movement.Static)
+        self.list_widget.setResizeMode(QListView.ResizeMode.Adjust)
+        self.list_widget.setIconSize(QSize(self.THUMB_W, self.THUMB_H))
+        self.list_widget.setSpacing(6)
+        self.list_widget.setUniformItemSizes(False)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list_widget.setStyleSheet(
+            "QListWidget { background-color: #F7F9FC; border: none; outline: none; padding: 4px; }"
+            "QListWidget::item { background-color: #FFFFFF; border: 1px solid #D5DBE2; border-radius: 4px; "
+            "  padding: 4px; color: #222222; font-size: 8pt; }"
+            "QListWidget::item:hover { background-color: #EEF4FB; border-color: #7AAEE0; }"
+            "QListWidget::item:selected { background-color: #DCEBFA; border: 2px solid #005FB8; color: #00458A; font-weight: bold; }"
+        )
+        self.list_widget.currentRowChanged.connect(self._on_row_changed)
+        layout.addWidget(self.list_widget, 1)
+
+        placeholder_pix = QPixmap(self.THUMB_W, int(self.THUMB_H * 0.72))
+        placeholder_pix.fill(QColor("#F1F4F8"))
+        self._placeholder_icon = QIcon(placeholder_pix)
+
+        self._tab = None
+        self._syncing = False
+        self._pending_pages = []
+        self._render_timer = QTimer(self)
+        self._render_timer.setInterval(25)
+        self._render_timer.timeout.connect(self._render_next_batch)
+
+    def _on_row_changed(self, row):
+        if self._syncing or row < 0:
+            return
+        self.pageSelected.emit(row)
+
+    def clear_panel(self):
+        self._render_timer.stop()
+        self._tab = None
+        self._pending_pages.clear()
+        self._syncing = True
+        self.list_widget.clear()
+        self._syncing = False
+
+    def _page_label(self, idx, modified_pages):
+        return f"{idx + 1} ●" if idx in modified_pages else str(idx + 1)
+
+    def _make_thumb_icon(self, pixmap):
+        if pixmap is None or pixmap.isNull():
+            return self._placeholder_icon
+        scaled = pixmap.scaled(
+            self.THUMB_W,
+            self.THUMB_H,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        return QIcon(scaled)
+
+    def _render_single_page_icon(self, tab, idx):
+        cache = tab.pdf_thumbnail_cache
+        if idx in cache:
+            return cache[idx]
+        icon = None
+        if idx in tab.pdf_page_states:
+            bg = tab.pdf_page_states[idx].get("bg_pixmap")
+            if isinstance(bg, QPixmap) and not bg.isNull():
+                icon = self._make_thumb_icon(bg)
+        if (
+            icon is None
+            and tab.is_continuous_active
+            and _is_qt_alive(tab.scene)
+            and 0 <= idx < len(tab.scene.continuous_page_bg_items)
+        ):
+            bg_pix = tab.scene.continuous_page_bg_items[idx].pixmap()
+            if not bg_pix.isNull():
+                icon = self._make_thumb_icon(bg_pix)
+        if icon is None and tab.current_pdf_doc is not None and 0 <= idx < len(tab.current_pdf_doc):
+            try:
+                page = tab.current_pdf_doc.load_page(idx)
+                pix = render_pdf_page_to_pixmap(page, target_dpi=36.0, max_dim=260)
+                icon = self._make_thumb_icon(pix)
+            except Exception:
+                icon = self._placeholder_icon
+        if icon is None:
+            icon = self._placeholder_icon
+        else:
+            cache[idx] = icon
+        return icon
+
+    def _render_next_batch(self):
+        tab = self._tab
+        if tab is None or not _is_qt_alive(tab.scene) or not self._pending_pages:
+            self._render_timer.stop()
+            return
+        for _ in range(2):
+            if not self._pending_pages:
+                break
+            idx = self._pending_pages.pop(0)
+            if idx < 0 or idx >= self.list_widget.count():
+                continue
+            item = self.list_widget.item(idx)
+            if item is not None:
+                icon = self._render_single_page_icon(tab, idx)
+                item.setIcon(icon)
+        if not self._pending_pages:
+            self._render_timer.stop()
+
+    def sync_tab(self, tab):
+        """現在のアクティブタブとサムネイル一覧を高速同期する"""
+        if tab is None or not _is_qt_alive(tab.scene):
+            self.clear_panel()
+            return
+        total = tab.total_page_count()
+        if total <= 1:
+            self.clear_panel()
+            return
+
+        need_rebuild = (self._tab is not tab) or (self.list_widget.count() != total)
+        self._tab = tab
+        self.title_label.setText(f"ページ ({total})")
+
+        self._syncing = True
+        try:
+            if need_rebuild:
+                self._render_timer.stop()
+                self.list_widget.clear()
+                self._pending_pages.clear()
+                cache = tab.pdf_thumbnail_cache
+                for i in range(total):
+                    icon = cache.get(i, self._placeholder_icon)
+                    it = QListWidgetItem(icon, self._page_label(i, tab.pdf_modified_pages))
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.list_widget.addItem(it)
+                    if i not in cache:
+                        self._pending_pages.append(i)
+                # 現在表示中のページ周辺を最優先で描画する
+                cur = max(0, min(total - 1, tab.current_pdf_page))
+                self._pending_pages.sort(key=lambda idx: abs(idx - cur))
+                if self._pending_pages:
+                    self._render_timer.start()
+            else:
+                for i in range(total):
+                    it = self.list_widget.item(i)
+                    if it is not None:
+                        lbl = self._page_label(i, tab.pdf_modified_pages)
+                        if it.text() != lbl:
+                            it.setText(lbl)
+
+            cur = max(0, min(total - 1, tab.current_pdf_page))
+            if self.list_widget.currentRow() != cur:
+                self.list_widget.setCurrentRow(cur)
+                cur_item = self.list_widget.item(cur)
+                if cur_item is not None:
+                    self.list_widget.scrollToItem(cur_item)
+        finally:
+            self._syncing = False

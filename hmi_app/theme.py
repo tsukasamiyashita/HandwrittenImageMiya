@@ -1,0 +1,391 @@
+"""ライトモード固定テーマ定義"""
+
+import contextlib
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QColor, QFont, QPalette
+from hmi_app.constants import DEFAULT_FONT_FAMILY
+
+
+def apply_light_theme(app):
+    """OSがダークモードであってもアプリ全体を常に完全なライトモードに固定する"""
+    app.setStyle("Fusion")
+    app.setFont(QFont(DEFAULT_FONT_FAMILY, 9))
+
+    # Qt 6.8以降ではカラースキームも明示的にLightへ固定
+    hints = app.styleHints()
+    if hasattr(hints, "setColorScheme") and hasattr(Qt, "ColorScheme"):
+        with contextlib.suppress(Exception):
+            hints.setColorScheme(Qt.ColorScheme.Light)
+
+    palette = QPalette()
+    window_bg = QColor("#F3F5F8")
+    base_bg = QColor("#FFFFFF")
+    alt_bg = QColor("#EEF2F6")
+    text_fg = QColor("#1B2430")
+    disabled_fg = QColor("#9AA3AE")
+    disabled_bg = QColor("#EBEEF2")
+    highlight_bg = QColor("#005FB8")
+    highlight_fg = QColor("#FFFFFF")
+    button_bg = QColor("#FFFFFF")
+
+    for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive):
+        palette.setColor(group, QPalette.ColorRole.Window, window_bg)
+        palette.setColor(group, QPalette.ColorRole.WindowText, text_fg)
+        palette.setColor(group, QPalette.ColorRole.Base, base_bg)
+        palette.setColor(group, QPalette.ColorRole.AlternateBase, alt_bg)
+        palette.setColor(group, QPalette.ColorRole.ToolTipBase, QColor("#FFFFFF"))
+        palette.setColor(group, QPalette.ColorRole.ToolTipText, text_fg)
+        palette.setColor(group, QPalette.ColorRole.Text, text_fg)
+        palette.setColor(group, QPalette.ColorRole.Button, button_bg)
+        palette.setColor(group, QPalette.ColorRole.ButtonText, text_fg)
+        palette.setColor(group, QPalette.ColorRole.BrightText, QColor("#CC0000"))
+        palette.setColor(group, QPalette.ColorRole.Link, highlight_bg)
+        palette.setColor(group, QPalette.ColorRole.Highlight, highlight_bg)
+        palette.setColor(group, QPalette.ColorRole.HighlightedText, highlight_fg)
+        if hasattr(QPalette.ColorRole, "PlaceholderText"):
+            palette.setColor(group, QPalette.ColorRole.PlaceholderText, QColor("#8592A3"))
+
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Window, window_bg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.WindowText, disabled_fg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, disabled_bg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, disabled_fg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, disabled_bg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, disabled_fg)
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Highlight, QColor("#B8D4F0"))
+    palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+
+    app.setPalette(palette)
+
+    bg_main = "#F3F5F8"
+    bg_toolbar = "#FFFFFF"
+    bg_view = "#CBD4DF"
+    text_main = "#1B2430"
+    text_muted = "#5E6B7D"
+    border_toolbar = "#D4DCE5"
+    selection_bg = "#005FB8"
+    selection_hover = "#004E98"
+    selection_pressed = "#003F7D"
+    selection_text = "#FFFFFF"
+    hover_bg = "#E8F1FA"
+    pressed_bg = "#D6E6F7"
+    combo_bg = "#FFFFFF"
+    dialog_bg = "#F3F5F8"
+
+    style = f"""
+    QMainWindow {{
+        background-color: {bg_main};
+        color: {text_main};
+    }}
+    QMenuBar {{
+        background-color: {bg_toolbar};
+        border-bottom: 1px solid {border_toolbar};
+        font-size: 9.5pt;
+        color: {text_main};
+        padding: 1px 4px;
+    }}
+    QMenuBar::item {{
+        background-color: transparent;
+        padding: 5px 11px;
+        border-radius: 4px;
+        margin: 1px 1px;
+    }}
+    QMenuBar::item:selected {{
+        background-color: {hover_bg};
+        color: {selection_bg};
+    }}
+    QMenuBar::item:pressed {{
+        background-color: {selection_bg};
+        color: {selection_text};
+    }}
+    QMenu {{
+        background-color: {bg_toolbar};
+        color: {text_main};
+        border: 1px solid #C6D1DE;
+        border-radius: 6px;
+        font-size: 9.5pt;
+        padding: 5px 4px;
+    }}
+    QMenu::item {{
+        padding: 6px 26px 6px 20px;
+        border-radius: 4px;
+        margin: 1px 2px;
+    }}
+    QMenu::item:selected {{
+        background-color: {selection_bg};
+        color: {selection_text};
+    }}
+    QMenu::item:disabled {{
+        color: #A0A8B3;
+        background-color: transparent;
+    }}
+    QMenu::separator {{
+        height: 1px;
+        background: #E4E9EF;
+        margin: 4px 8px;
+    }}
+    QToolBar {{
+        background-color: {bg_toolbar};
+        border-bottom: 1px solid {border_toolbar};
+        spacing: 2px;
+        padding: 3px 5px;
+    }}
+    QToolBar::separator {{
+        width: 1px;
+        background-color: #DCE3EC;
+        margin: 4px 4px;
+    }}
+    QToolButton {{
+        color: {text_main};
+        font-size: 9pt;
+        border: 1px solid transparent;
+        border-radius: 5px;
+        padding: 3px 6px;
+        min-height: 20px;
+        background-color: transparent;
+    }}
+    QToolButton:hover {{
+        background-color: {hover_bg};
+        border: 1px solid #B5CCE5;
+    }}
+    QToolButton:pressed {{
+        background-color: {pressed_bg};
+        border: 1px solid #96BCE3;
+    }}
+    QToolButton:checked {{
+        background-color: {selection_bg};
+        border: 1px solid {selection_bg};
+        color: {selection_text};
+        font-weight: bold;
+    }}
+    QToolButton:checked:hover {{
+        background-color: {selection_hover};
+        border: 1px solid {selection_hover};
+    }}
+    QToolButton:disabled {{
+        color: #A6B0BC;
+        background-color: transparent;
+        border: 1px solid transparent;
+    }}
+    QComboBox {{
+        border: 1px solid {border_toolbar};
+        border-radius: 5px;
+        padding: 2px 6px;
+        background-color: {combo_bg};
+        color: {text_main};
+        font-size: 9pt;
+        min-height: 20px;
+        min-width: 48px;
+    }}
+    QComboBox:hover {{
+        border: 1px solid #8FB5DE;
+        background-color: #FAFCFF;
+    }}
+    QComboBox:focus {{
+        border: 1px solid {selection_bg};
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {combo_bg};
+        color: {text_main};
+        selection-background-color: {selection_bg};
+        selection-color: {selection_text};
+        border: 1px solid #C6D1DE;
+        border-radius: 4px;
+        padding: 2px;
+        outline: none;
+    }}
+    QToolBar QLabel {{
+        color: #344356;
+        font-weight: bold;
+        padding-left: 3px;
+        padding-right: 2px;
+        font-size: 9pt;
+    }}
+    QGraphicsView {{
+        background-color: {bg_view};
+        border: none;
+    }}
+    QStatusBar {{
+        background-color: {bg_toolbar};
+        color: {text_main};
+        border-top: 1px solid {border_toolbar};
+        font-size: 9pt;
+    }}
+    QStatusBar::item {{
+        border: none;
+    }}
+    QStatusBar QLabel {{
+        color: {text_muted};
+        padding: 2px 8px;
+        font-size: 9pt;
+    }}
+    QDialog, QMessageBox, QInputDialog {{
+        background-color: {dialog_bg};
+        color: {text_main};
+    }}
+    QDialog QLabel, QMessageBox QLabel, QInputDialog QLabel {{
+        color: {text_main};
+        font-size: 9.5pt;
+        font-weight: normal;
+    }}
+    QGroupBox {{
+        background-color: {combo_bg};
+        border: 1px solid {border_toolbar};
+        border-radius: 6px;
+        margin-top: 10px;
+        padding: 12px 10px 10px 10px;
+        font-size: 9.5pt;
+        font-weight: bold;
+        color: #163B65;
+    }}
+    QGroupBox::title {{
+        subcontrol-origin: margin;
+        subcontrol-position: top left;
+        left: 10px;
+        padding: 0 5px;
+        background-color: {dialog_bg};
+        border-radius: 3px;
+    }}
+    QLineEdit, QSpinBox, QTextEdit, QTextBrowser {{
+        background-color: {combo_bg};
+        color: {text_main};
+        border: 1px solid {border_toolbar};
+        border-radius: 5px;
+        padding: 4px 7px;
+        selection-background-color: {selection_bg};
+        selection-color: {selection_text};
+    }}
+    QLineEdit:hover, QSpinBox:hover, QTextEdit:hover {{
+        border: 1px solid #9EBAD9;
+    }}
+    QLineEdit:focus, QSpinBox:focus, QTextEdit:focus {{
+        border: 1px solid {selection_bg};
+    }}
+    QPushButton {{
+        background-color: {combo_bg};
+        color: {text_main};
+        border: 1px solid #C8D2DE;
+        border-radius: 5px;
+        padding: 6px 16px;
+        min-width: 68px;
+        font-size: 9.5pt;
+    }}
+    QPushButton:hover {{
+        background-color: {hover_bg};
+        color: {selection_bg};
+        border: 1px solid #8FB5DE;
+    }}
+    QPushButton:pressed {{
+        background-color: {pressed_bg};
+        border: 1px solid {selection_bg};
+    }}
+    QPushButton:default {{
+        background-color: {selection_bg};
+        color: {selection_text};
+        border: 1px solid {selection_bg};
+        font-weight: bold;
+    }}
+    QPushButton:default:hover {{
+        background-color: {selection_hover};
+        border: 1px solid {selection_hover};
+    }}
+    QPushButton:default:pressed {{
+        background-color: {selection_pressed};
+        border: 1px solid {selection_pressed};
+    }}
+    QPushButton:disabled {{
+        background-color: #EBEEF2;
+        color: #9AA3AE;
+        border: 1px solid #DCE1E8;
+    }}
+    QToolTip {{
+        background-color: #FFFFFF;
+        color: {text_main};
+        border: 1px solid #BFCBD9;
+        border-radius: 5px;
+        padding: 5px 8px;
+        font-size: 9pt;
+    }}
+    QTabWidget::pane {{
+        border: 1px solid {border_toolbar};
+        background-color: {combo_bg};
+        border-radius: 4px;
+        top: -1px;
+    }}
+    QTabBar {{
+        background-color: #EDF1F6;
+    }}
+    QTabBar::tab {{
+        background-color: #E5EBF2;
+        color: #485668;
+        border: 1px solid {border_toolbar};
+        border-bottom: none;
+        border-top-left-radius: 6px;
+        border-top-right-radius: 6px;
+        padding: 6px 13px;
+        margin-right: 2px;
+        margin-top: 2px;
+        font-size: 9pt;
+    }}
+    QTabBar::tab:hover {{
+        background-color: #EEF4FB;
+        color: {text_main};
+    }}
+    QTabBar::tab:selected {{
+        background-color: {combo_bg};
+        color: {selection_bg};
+        font-weight: bold;
+        border-top: 2px solid {selection_bg};
+        border-bottom: 1px solid {combo_bg};
+        margin-top: 0px;
+        padding-top: 7px;
+    }}
+    QCheckBox, QRadioButton {{
+        color: {text_main};
+        font-size: 9.5pt;
+        spacing: 6px;
+    }}
+    QCheckBox:disabled, QRadioButton:disabled {{
+        color: #9AA3AE;
+    }}
+    QScrollBar:vertical {{
+        background: #EEF1F5;
+        width: 11px;
+        margin: 0px;
+    }}
+    QScrollBar::handle:vertical {{
+        background: #BEC7D2;
+        min-height: 28px;
+        border-radius: 4px;
+        margin: 2px;
+    }}
+    QScrollBar::handle:vertical:hover {{
+        background: #92A0B2;
+    }}
+    QScrollBar::handle:vertical:pressed {{
+        background: #6F8299;
+    }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+        height: 0px;
+    }}
+    QScrollBar:horizontal {{
+        background: #EEF1F5;
+        height: 11px;
+        margin: 0px;
+    }}
+    QScrollBar::handle:horizontal {{
+        background: #BEC7D2;
+        min-width: 28px;
+        border-radius: 4px;
+        margin: 2px;
+    }}
+    QScrollBar::handle:horizontal:hover {{
+        background: #92A0B2;
+    }}
+    QScrollBar::handle:horizontal:pressed {{
+        background: #6F8299;
+    }}
+    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+        width: 0px;
+    }}
+    """
+    app.setStyleSheet(style)
