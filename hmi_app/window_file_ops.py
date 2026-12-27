@@ -799,7 +799,7 @@ class FileOpsMixin:
                     def _reopen_conflicting():
                         for t, kp in saved_pages:
                             t.current_pdf_doc = pdf_mod.open(file_path)
-                            t.current_pdf_page = min(kp, len(t.current_pdf_doc) - 1)
+                            t.current_pdf_page = max(0, min(kp, len(t.current_pdf_doc) - 1))
 
                     def _restore_conflicting():
                         for t, _ in saved_pages:
@@ -815,6 +815,23 @@ class FileOpsMixin:
                         on_error=_restore_conflicting,
                     )
                     out_doc = None
+                    # まとめ保存で上書きされた開中タブの旧ページキャッシュ・サムネイルを破棄して整合性を維持
+                    for t in conflicting_tabs:
+                        was_tab_cont = t.is_continuous_active
+                        t.pdf_page_states.clear()
+                        t.pdf_modified_pages.clear()
+                        t.pdf_thumbnail_cache.clear()
+                        t.clear_continuous_meta()
+                        if t.current_pdf_doc is not None and len(t.current_pdf_doc) > 0:
+                            if t is self._active_doc_tab:
+                                if was_tab_cont and len(t.current_pdf_doc) > 1:
+                                    self._enter_continuous_mode(t)
+                                else:
+                                    self.load_pdf_page()
+                            else:
+                                pix = render_pdf_page_to_pixmap(t.current_pdf_doc.load_page(t.current_pdf_page))
+                                t.scene.set_background(pix, reset_stamp_counter=False)
+                                self._update_tab_title(t)
                 else:
                     self._save_pdf_doc_atomic(out_doc, file_path)
                     out_doc = None
@@ -893,7 +910,7 @@ class FileOpsMixin:
 
                 def _reopen_open_pdf():
                     self.current_pdf_doc = pdf_mod.open(file_path)
-                    self.current_pdf_page = min(keep_page, len(self.current_pdf_doc) - 1)
+                    self.current_pdf_page = max(0, min(keep_page, len(self.current_pdf_doc) - 1))
 
                 def _restore_open_pdf():
                     if self.current_pdf_doc is None and os.path.exists(file_path):
@@ -916,16 +933,17 @@ class FileOpsMixin:
                 keep_page = self.current_pdf_page if self.current_pdf_doc is not None else 0
                 self._close_current_pdf()
                 self.current_pdf_doc = pdf_mod.open(file_path)
-                self.current_pdf_page = min(keep_page, len(self.current_pdf_doc) - 1)
+                self.current_pdf_page = max(0, min(keep_page, len(self.current_pdf_doc) - 1))
         finally:
             if out_doc is not None and not getattr(out_doc, "is_closed", False):
                 out_doc.close()
 
         self.pdf_page_states.clear()
         self.pdf_modified_pages.clear()
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.pdf_thumbnail_cache.clear()
         if was_continuous and self._active_doc_tab is not None:
             self._active_doc_tab.clear_continuous_meta()
-            self._active_doc_tab.pdf_thumbnail_cache.clear()
             if self._total_page_count() > 1:
                 self._enter_continuous_mode(self._active_doc_tab)
         else:

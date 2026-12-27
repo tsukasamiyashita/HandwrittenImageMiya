@@ -1,0 +1,33 @@
+{
+  "app_name": "HandwrittenImageMiya",
+  "version": "v2.4.0",
+  "settings_format_version": 1,
+  "show_quick_hint_bar": true,
+  "show_grid": false,
+  "pdf_nav_wheel_mode": "continuous",
+  "pdf_nav_thumbnails": false,
+  "pdf_nav_page_keys": true,
+  "pdf_overwrite_protected": true,
+  "image_overwrite_protected": true,
+  "hwi_overwrite_protected": true,
+  "pen_color": "#ffff0000",
+  "text_color": "#ffff0000",
+  "brush_color": "#ffffffff",
+  "fill_mode": 0,
+  "pen_width": 5.0,
+  "pen_style": 1,
+  "line_type": "line",
+  "shape_type": "rect",
+  "font_family": "Meiryo UI",
+  "font_size": 24.0,
+  "font_bold": false,
+  "font_italic": false,
+  "label_stamp": [
+    "重要",
+    "#D32F2F",
+    "#FFFFFF"
+  ],
+  "recent_files": [
+    "G:\\マイドライブ\\python\\テスト\\2026-02-22ペイント\\工事工程説明.hwi"
+  ]
+}

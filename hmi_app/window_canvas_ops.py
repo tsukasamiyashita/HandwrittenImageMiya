@@ -934,9 +934,20 @@ class CanvasOpsMixin:
             w2, h2 = second_pix.width(), second_pix.height()
             direction = opts["direction"]
             gap = int(opts["gap"])
+            is_horizontal = direction in ("right", "left")
 
             if opts["match_size"]:
-                total_h = max(h1, h2)
+                if is_horizontal and h2 > 0 and h2 != h1:
+                    second_pix = second_pix.scaledToHeight(h1, Qt.TransformationMode.SmoothTransformation)
+                elif (not is_horizontal) and w2 > 0 and w2 != w1:
+                    second_pix = second_pix.scaledToWidth(w1, Qt.TransformationMode.SmoothTransformation)
+                if second_pix.isNull():
+                    raise RuntimeError("2枚目の画像のリサイズに失敗しました。")
+                w2, h2 = second_pix.width(), second_pix.height()
+
+            if is_horizontal:
+                total_w = max(1, w1 + gap + w2)
+                total_h = max(1, h1, h2)
                 y1 = (total_h - h1) // 2
                 y2 = (total_h - h2) // 2
                 if direction == "right":
@@ -944,8 +955,8 @@ class CanvasOpsMixin:
                 else:
                     x2, x1 = 0, w2 + gap
             else:
-                total_w = max(w1, w2)
-                total_h = h1 + gap + h2
+                total_w = max(1, w1, w2)
+                total_h = max(1, h1 + gap + h2)
                 x1 = (total_w - w1) // 2
                 x2 = (total_w - w2) // 2
                 if direction == "bottom":
@@ -955,13 +966,17 @@ class CanvasOpsMixin:
 
             bg_fill = self.scene.current_brush_color if self.scene.use_fill else QColor(Qt.GlobalColor.white)
             combined = QPixmap(total_w, total_h)
+            if combined.isNull():
+                raise RuntimeError("連結キャンバスの作成に失敗しました（画像サイズが大きすぎる可能性があります）。")
             combined.fill(bg_fill)
 
             painter = QPainter(combined)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            painter.drawPixmap(x1, y1, first_pix)
-            painter.drawPixmap(x2, y2, second_pix)
-            painter.end()
+            try:
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+                painter.drawPixmap(x1, y1, first_pix)
+                painter.drawPixmap(x2, y2, second_pix)
+            finally:
+                painter.end()
 
             for item in self.scene.annotation_items():
                 item.moveBy(float(x1), float(y1))
@@ -1016,50 +1031,58 @@ class CanvasOpsMixin:
             rad = 8.0 if rounded else 0.0
 
             out_pix = QPixmap(new_w, new_h)
+            if out_pix.isNull():
+                raise RuntimeError("装飾キャンバスの作成に失敗しました（画像サイズが大きすぎる可能性があります）。")
             out_pix.fill(QColor(Qt.GlobalColor.white))
 
             if has_shadow and pad > 0:
                 # 黒シルエットを多段バイリニアぼかしで滑らかな自然ドロップシャドウに変換
                 shadow_canvas = QPixmap(new_w, new_h)
+                if shadow_canvas.isNull():
+                    raise RuntimeError("影描画用キャンバスの作成に失敗しました。")
                 shadow_canvas.fill(QColor(Qt.GlobalColor.white))
                 sp = QPainter(shadow_canvas)
-                sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                sp.setPen(Qt.PenStyle.NoPen)
-                sp.setBrush(QBrush(QColor(15, 23, 42, 115)))
-                shadow_rect = QRectF(float(pad), float(pad) + max(2.0, pad * 0.16), float(w), float(h))
-                if rad > 0.0:
-                    sp.drawRoundedRect(shadow_rect, rad, rad)
-                else:
-                    sp.drawRect(shadow_rect)
-                sp.end()
+                try:
+                    sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    sp.setPen(Qt.PenStyle.NoPen)
+                    sp.setBrush(QBrush(QColor(15, 23, 42, 115)))
+                    shadow_rect = QRectF(float(pad), float(pad) + max(2.0, pad * 0.16), float(w), float(h))
+                    if rad > 0.0:
+                        sp.drawRoundedRect(shadow_rect, rad, rad)
+                    else:
+                        sp.drawRect(shadow_rect)
+                finally:
+                    sp.end()
                 out_pix = create_blur_pixmap(shadow_canvas, strength=max(8, int(round(pad * 0.65))))
 
             painter = QPainter(out_pix)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            try:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-            img_rect = QRectF(float(pad), float(pad), float(w), float(h))
-            clip_path = QPainterPath()
-            if rad > 0.0:
-                clip_path.addRoundedRect(img_rect, rad, rad)
-            else:
-                clip_path.addRect(img_rect)
-
-            painter.save()
-            painter.setClipPath(clip_path)
-            painter.drawPixmap(img_rect, src_pix, QRectF(src_pix.rect()))
-            painter.restore()
-
-            if has_border:
-                border_pen = QPen(QColor("#CBD5E1"), 1.5)
-                painter.setPen(border_pen)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                inset = img_rect.adjusted(0.75, 0.75, -0.75, -0.75)
+                img_rect = QRectF(float(pad), float(pad), float(w), float(h))
+                clip_path = QPainterPath()
                 if rad > 0.0:
-                    painter.drawRoundedRect(inset, rad, rad)
+                    clip_path.addRoundedRect(img_rect, rad, rad)
                 else:
-                    painter.drawRect(inset)
-            painter.end()
+                    clip_path.addRect(img_rect)
+
+                painter.save()
+                painter.setClipPath(clip_path)
+                painter.drawPixmap(img_rect, src_pix, QRectF(src_pix.rect()))
+                painter.restore()
+
+                if has_border:
+                    border_pen = QPen(QColor("#CBD5E1"), 1.5)
+                    painter.setPen(border_pen)
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    inset = img_rect.adjusted(0.75, 0.75, -0.75, -0.75)
+                    if rad > 0.0:
+                        painter.drawRoundedRect(inset, rad, rad)
+                    else:
+                        painter.drawRect(inset)
+            finally:
+                painter.end()
 
             if pad != 0:
                 for item in self.scene.annotation_items():

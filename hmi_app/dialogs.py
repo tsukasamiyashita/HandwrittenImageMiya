@@ -489,7 +489,10 @@ class ScreenCaptureOverlay(QWidget):
         self.deleteLater()
 
     def paintEvent(self, event):
+        if self.full_pixmap.isNull():
+            return
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         painter.drawPixmap(self.rect(), self.full_pixmap)
 
         if not self._current_rect.isNull() and self._current_rect.width() > 1 and self._current_rect.height() > 1:

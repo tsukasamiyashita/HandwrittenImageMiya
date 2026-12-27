@@ -74,7 +74,7 @@ def pixmap_to_base64(pixmap, cache=None, allow_jpeg=False):
     return encoded
 
 def base64_to_pixmap(base64_str):
-    if not base64_str:
+    if not isinstance(base64_str, str) or not base64_str:
         return QPixmap()
     byte_array = QByteArray.fromBase64(base64_str.encode("utf-8"))
     # PNG / JPEG の両フォーマットをヘッダから自動判別（既存.hwiとも100%後方互換）

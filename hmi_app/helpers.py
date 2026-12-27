@@ -226,20 +226,22 @@ def create_color_icon(color, size=14):
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pix)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
 
-    # 半透明色も識別できるよう市松模様を下地に描画
-    if color.alpha() < 255:
-        cell = max(3, size // 4)
-        for y in range(0, size, cell):
-            for x in range(0, size, cell):
-                is_light = ((x // cell) + (y // cell)) % 2 == 0
-                painter.fillRect(x, y, cell, cell, QColor("#FFFFFF") if is_light else QColor("#CCCCCC"))
+        # 半透明色も識別できるよう市松模様を下地に描画
+        if color.alpha() < 255:
+            cell = max(3, size // 4)
+            for y in range(0, size, cell):
+                for x in range(0, size, cell):
+                    is_light = ((x // cell) + (y // cell)) % 2 == 0
+                    painter.fillRect(x, y, cell, cell, QColor("#FFFFFF") if is_light else QColor("#CCCCCC"))
 
-    painter.fillRect(1, 1, size - 2, size - 2, color)
-    painter.setPen(QPen(QColor("#555555"), 1))
-    painter.drawRect(0, 0, size - 1, size - 1)
-    painter.end()
+        painter.fillRect(1, 1, size - 2, size - 2, color)
+        painter.setPen(QPen(QColor("#555555"), 1))
+        painter.drawRect(0, 0, size - 1, size - 1)
+    finally:
+        painter.end()
     icon = QIcon(pix)
     if len(_COLOR_ICON_CACHE) >= 256:
         _COLOR_ICON_CACHE.clear()

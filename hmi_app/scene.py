@@ -641,6 +641,16 @@ class AnnotationScene(QGraphicsScene):
             "next_stamp_number": self.next_stamp_number,
         }
 
+    def _add_bg_pixmap_item(self, pixmap, pos=None):
+        """滑らかな補間モードを有効にした背景QGraphicsPixmapItemを生成してシーンへ追加する"""
+        bg_it = self.addPixmap(pixmap)
+        if pos is not None:
+            bg_it.setPos(pos)
+        bg_it.setZValue(-1.0)
+        bg_it.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        bg_it.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        return bg_it
+
     def restore_scene_state(self, state):
         """保存された状態からシーンを高速に復元"""
         self._cancel_transient_operations()
@@ -674,9 +684,7 @@ class AnnotationScene(QGraphicsScene):
             # 背景画像が同一なら再設定をスキップして高速化
             if bg_pixmap is not None and not bg_pixmap.isNull():
                 if self.bg_item is None:
-                    self.bg_item = self.addPixmap(bg_pixmap)
-                    self.bg_item.setZValue(-1.0)
-                    self.bg_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                    self.bg_item = self._add_bg_pixmap_item(bg_pixmap)
                 elif self.bg_item.pixmap().cacheKey() != bg_pixmap.cacheKey():
                     self.bg_item.setPixmap(bg_pixmap)
             if bg_rect is not None and not bg_rect.isEmpty() and bg_rect != self.sceneRect():
@@ -908,9 +916,7 @@ class AnnotationScene(QGraphicsScene):
         self._continuous_page_bottoms = []
         self._pix_size_cache.clear()
         self.clear()
-        self.bg_item = self.addPixmap(pixmap)
-        self.bg_item.setZValue(-1.0)
-        self.bg_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.bg_item = self._add_bg_pixmap_item(pixmap)
         self.setSceneRect(QRectF(pixmap.rect()))
 
         self.original_image_rect = QRectF(0, 0, pixmap.width(), pixmap.height())
@@ -933,10 +939,10 @@ class AnnotationScene(QGraphicsScene):
         self._sync_continuous_page_index()
 
         for r, pix in zip(self.continuous_page_rects, page_pixmaps, strict=False):
-            bg_it = self.addPixmap(pix if (pix is not None and not pix.isNull()) else QPixmap())
-            bg_it.setPos(r.topLeft())
-            bg_it.setZValue(-1.0)
-            bg_it.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            bg_it = self._add_bg_pixmap_item(
+                pix if (pix is not None and not pix.isNull()) else QPixmap(),
+                pos=r.topLeft(),
+            )
             self.continuous_page_bg_items.append(bg_it)
 
         self.bg_item = self.continuous_page_bg_items[0] if self.continuous_page_bg_items else None
