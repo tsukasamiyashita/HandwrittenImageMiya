@@ -11148,6 +11148,13 @@ class AdvancedAnnotationApp(QMainWindow):
                 self.open_file_path(file_path, skip_confirm=True)
             self.sort_tabs_by_filename()
 
+    def _finalize_opened_document(self, file_path):
+        """ファイル読み込み成功後の履歴登録・UI同期・保護通知を共通実行する"""
+        self._add_recent_file(file_path)
+        self.update_ui_state()
+        if self._overwrite_protected:
+            self.show_toast("🔒 「上書き禁止中」で開きました（元ファイルを保護します）", 2800)
+
     def _rollback_failed_new_tab(self, created_new_tab, target_tab, prev_tab):
         """ファイル読み込み失敗時に新規作成した空タブを閉じ、元のタブへ正確に戻す"""
         if created_new_tab:
@@ -11255,10 +11262,7 @@ class AdvancedAnnotationApp(QMainWindow):
                         self._enter_continuous_mode(self._active_doc_tab)
                     else:
                         self.fit_to_view()
-                    self._add_recent_file(file_path)
-                    self.update_ui_state()
-                    if self._overwrite_protected:
-                        self.show_toast("🔒 「上書き禁止中」で開きました（元ファイルを保護します）", 2800)
+                    self._finalize_opened_document(file_path)
                 finally:
                     QApplication.restoreOverrideCursor()
 
@@ -11291,10 +11295,7 @@ class AdvancedAnnotationApp(QMainWindow):
                     self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
                     self.current_ext = ".pdf"
                     self._confirm_overwrite_original = True
-                    self._overwrite_protected = self.pdf_overwrite_protected
-                    self.zoom_reset()
-                    self.load_pdf_page()
-                        self.show_toast("🔒 「上書き禁止中」で開きました（元ファイルを保護します）", 2800)
+                    self._finalize_opened_document(file_path)
                 finally:
                     QApplication.restoreOverrideCursor()
 
@@ -11316,10 +11317,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 self.zoom_reset()
                 self.scene.set_background(QPixmap.fromImage(image))
                 self.fit_to_view()
-                self._add_recent_file(file_path)
-                self.update_ui_state()
-                if self._overwrite_protected:
-                    self.show_toast("🔒 「上書き禁止中」で開きました（元ファイルを保護します）", 2800)
+                self._finalize_opened_document(file_path)
 
         except Exception as e:
             self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
