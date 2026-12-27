@@ -7291,8 +7291,8 @@ class HelpCenterDialog(QDialog):
             "#6A1B9A",
             [
                 ("📑 複数ページPDF", "移動方法 ▾", "複数ページPDFは初期状態で全ページを縦に並べた連続スクロール表示で滑らかに移動・注釈できます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、連続スクロール・ボタン/番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べます。また、PDFを開いたときは初期設定で「🔒 上書き禁止」が有効になります。設定を次回も使う場合は「⚙️ 設定保存」ボタンを押してください。"),
-                ("⚙️ 設定の保存", "ツールバー / ステータスバー / メニュー", "設定は自動保存されません。ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイル・PDF/画像を開いたときの上書き禁止初期設定や、線色・文字色・塗色・太さ・フォント等の描画初期設定を次回以降も引き継ぎたい場合は、ツールバー右端または画面右下の「⚙️ 設定保存」ボタン、「ファイル」→「⚙️ 設定を保存」、または「🔒 上書き禁止」横の「▾」メニュー→「⚙️ 設定を保存」をクリックしてください（アプリと同じフォルダの HandwrittenImageMiya_settings.json に保存されます）。"),
-                ("🔒 上書き禁止 / 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "PDFを開いたときは初期設定で「🔒 上書き禁止」がONになり、元ファイルへの直接上書き（Ctrl+S）を防いで「名前を付けて保存」を案内します。現在開いているタブだけ上書きを許可したい場合はツールバーの「🔒 上書き禁止」をクリックして解除でき、PDF/画像を開いたときの初期動作自体は横の「▾」メニュー（または「ファイル」→「🔒 上書き保護の初期設定」）から切り替えて「⚙️ 設定を保存」で保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
+                ("⚙️ 設定の保存", "ツールバー / ステータスバー / メニュー", "設定は自動保存されません。ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイル・PDF/画像を開いたときの上書き禁止初期設定や、線色・文字色・塗色・太さ・フォント等の描画初期設定を次回以降も引き継ぎたい場合は、ツールバー右端または画面右下の「⚙️ 設定保存」ボタン、「ファイル」→「⚙️ 設定を保存」、または上書き保護ボタン横の「▾」メニュー→「⚙️ 設定を保存」をクリックしてください（アプリと同じフォルダの HandwrittenImageMiya_settings.json に保存されます）。"),
+                ("🔒 上書き禁止 / 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "PDFを開いたときは初期設定で赤色の「🔒 上書き禁止中」バッジ（ツールバー左端・画面右下ステータスバー）とタブの「🔒」表示が有効になり、元ファイルへの直接上書き（Ctrl+S）を防いで「名前を付けて保存」を案内します。現在開いているタブだけ上書きを許可したい場合はツールバーまたは右下の「🔒 上書き禁止中」をクリックして「🔓 上書き可」へ切り替えでき、PDF/画像を開いたときの初期動作自体は「▾」メニュー（または「ファイル」→「🔒 上書き保護の初期設定」）から変更して「⚙️ 設定を保存」で保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
                 ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
                 ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
             ],
@@ -7953,6 +7953,8 @@ class DocumentTab:
             title = f"{name} ({self.current_pdf_page + 1}/{shown_total})"
         else:
             title = name
+        if self.overwrite_protected:
+            title = f"🔒 {title}"
         if self.has_any_unsaved_changes():
             title = f"* {title}"
         return title
@@ -8408,6 +8410,13 @@ class AdvancedAnnotationApp(QMainWindow):
         """ファイル名に&が含まれていてもQtのニーモニック誤解釈を防ぐ"""
         return text.replace("&", "&&")
 
+    @staticmethod
+    def _format_tab_tooltip(tab, raw_title):
+        base_tip = tab.current_file_path if tab.current_file_path else raw_title
+        if tab.overwrite_protected:
+            return f"{base_tip}\n状態: 🔒 上書き禁止中（元のファイルを保護）"
+        return base_tip
+
     def _update_tab_title(self, tab):
         idx = self._tab_index_of(tab)
         if idx >= 0:
@@ -8415,7 +8424,7 @@ class AdvancedAnnotationApp(QMainWindow):
             label = self._escape_tab_label(raw_title)
             if self.doc_tabs.tabText(idx) != label:
                 self.doc_tabs.setTabText(idx, label)
-            tip = tab.current_file_path if tab.current_file_path else raw_title
+            tip = self._format_tab_tooltip(tab, raw_title)
             if self.doc_tabs.tabToolTip(idx) != tip:
                 self.doc_tabs.setTabToolTip(idx, tip)
 
@@ -8428,7 +8437,7 @@ class AdvancedAnnotationApp(QMainWindow):
                 label = self._escape_tab_label(raw_title)
                 if self.doc_tabs.tabText(i) != label:
                     self.doc_tabs.setTabText(i, label)
-                tip = tab.current_file_path if tab.current_file_path else raw_title
+                tip = self._format_tab_tooltip(tab, raw_title)
                 if self.doc_tabs.tabToolTip(i) != tip:
                     self.doc_tabs.setTabToolTip(i, tip)
 
@@ -8981,25 +8990,25 @@ class AdvancedAnnotationApp(QMainWindow):
         )
         self.save_settings_action.triggered.connect(lambda: self.save_app_settings(notify=True))
 
-        self.overwrite_protect_action = QAction("🔒 上書き禁止", self)
+        self.overwrite_protect_action = QAction("🔒 このタブを上書き禁止にする", self)
         self.overwrite_protect_action.setCheckable(True)
         self.overwrite_protect_action.setChecked(False)
-        self.overwrite_protect_action.setToolTip("現在のタブへの上書き保存を禁止します（右側の「▾」から初期設定を変更可能）")
+        self.overwrite_protect_action.setToolTip("現在のタブへの上書き保存を禁止します")
         self.overwrite_protect_action.triggered.connect(self.toggle_overwrite_protection)
 
-        self.pdf_overwrite_default_action = QAction("PDFを開いたときは初期状態で上書き禁止にする", self)
+        self.pdf_overwrite_default_action = QAction("PDFを開いたときの初期設定: 🔒 上書き禁止にする", self)
         self.pdf_overwrite_default_action.setCheckable(True)
         self.pdf_overwrite_default_action.setChecked(self.pdf_overwrite_protected)
         self.pdf_overwrite_default_action.setToolTip(
-            "オンにすると、PDFファイルを開いたときに自動で「🔒 上書き禁止」が有効になります（「⚙️ 設定保存」で次回起動時も維持）"
+            "オンにすると、PDFファイルを開いたときに自動で「🔒 上書き禁止中」が有効になります（「⚙️ 設定保存」で次回起動時も維持）"
         )
         self.pdf_overwrite_default_action.triggered.connect(self.set_pdf_overwrite_default)
 
-        self.image_overwrite_default_action = QAction("画像を開いたときは初期状態で上書き禁止にする", self)
+        self.image_overwrite_default_action = QAction("画像を開いたときの初期設定: 🔒 上書き禁止にする", self)
         self.image_overwrite_default_action.setCheckable(True)
         self.image_overwrite_default_action.setChecked(self.image_overwrite_protected)
         self.image_overwrite_default_action.setToolTip(
-            "オンにすると、PNG/JPG等の画像を開いたときも自動で「🔒 上書き禁止」が有効になります（「⚙️ 設定保存」で次回起動時も維持）"
+            "オンにすると、PNG/JPG等の画像を開いたときも自動で「🔒 上書き禁止中」が有効になります（「⚙️ 設定保存」で次回起動時も維持）"
         )
         self.image_overwrite_default_action.triggered.connect(self.set_image_overwrite_default)
 
@@ -9346,17 +9355,13 @@ class AdvancedAnnotationApp(QMainWindow):
         # 1. ファイル操作（メニューバーと同一QActionインスタンスを共有）
         toolbar1.addAction(self.save_action)
         self.overwrite_protect_btn = QToolButton(toolbar1)
-        self.overwrite_protect_btn.setDefaultAction(self.overwrite_protect_action)
+        self.overwrite_protect_btn.setCheckable(True)
+        self.overwrite_protect_btn.setChecked(False)
+        self.overwrite_protect_btn.setText("🔓 上書き可")
         self.overwrite_protect_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         self.overwrite_protect_btn.setMenu(self.overwrite_protect_menu)
         self.overwrite_protect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.overwrite_protect_btn.setStyleSheet(
-            "QToolButton { padding: 3px 20px 3px 6px; }"
-            "QToolButton::menu-button { width: 16px; border-left: 1px solid rgba(27, 36, 48, 0.14); border-top-right-radius: 5px; border-bottom-right-radius: 5px; }"
-            "QToolButton::menu-button:hover { background-color: rgba(0, 95, 184, 0.12); }"
-            "QToolButton:checked::menu-button { border-left: 1px solid rgba(255, 255, 255, 0.35); }"
-            "QToolButton:checked::menu-button:hover { background-color: rgba(255, 255, 255, 0.18); }"
-        )
+        self.overwrite_protect_btn.clicked.connect(self.toggle_overwrite_protection)
         toolbar1.addWidget(self.overwrite_protect_btn)
         toolbar1.addAction(self.save_as_action)
         toolbar1.addAction(self.save_project_action)
@@ -10089,6 +10094,14 @@ class AdvancedAnnotationApp(QMainWindow):
         self.status_zoom_label = QLabel("ズーム: 100%")
         sb.addPermanentWidget(self.status_zoom_label)
 
+        self.status_overwrite_btn = QToolButton(sb)
+        self.status_overwrite_btn.setCheckable(True)
+        self.status_overwrite_btn.setChecked(False)
+        self.status_overwrite_btn.setText("🔓 上書き可")
+        self.status_overwrite_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_overwrite_btn.clicked.connect(self.toggle_overwrite_protection)
+        sb.addPermanentWidget(self.status_overwrite_btn)
+
         self.status_fit_btn = QToolButton(sb)
         self.status_fit_btn.setText("🖥️ 全体表示")
         self.status_fit_btn.setToolTip("画面サイズに合わせて全体を表示 (Ctrl+9)")
@@ -10192,6 +10205,8 @@ class AdvancedAnnotationApp(QMainWindow):
 
         if self._has_any_unsaved_changes():
             title = f"* {title}"
+        if self._overwrite_protected:
+            title = f"{title} [🔒 上書き禁止中]"
         if title != self._last_window_title:
             self._last_window_title = title
             self.setWindowTitle(title)
@@ -10269,43 +10284,88 @@ class AdvancedAnnotationApp(QMainWindow):
         if hasattr(self, "tab_sort_menu"):
             self.tab_sort_menu.setEnabled(has_multi_tabs)
 
+        self._sync_overwrite_protect_ui()
+        self.update_window_title()
+
+    def _sync_overwrite_protect_ui(self):
+        """上書き禁止の現在状態をツールバー・ステータスバー・メニュー・保存ボタンへ分かりやすく同期"""
+        has_tab = self._active_doc_tab is not None
         is_protected = self._overwrite_protected
+
+        if is_protected:
+            btn_text = "🔒 上書き禁止中"
+            tip_text = "上書き禁止中: 元のファイルへの上書きは禁止されています（クリックで許可に切替 / 右「▾」で初期設定変更）"
+            tb_style = (
+                "QToolButton { background-color: #C62828; border: 1px solid #991B1B; border-radius: 5px; "
+                "color: #FFFFFF; font-size: 9pt; font-weight: bold; padding: 3px 20px 3px 7px; min-height: 20px; }"
+                "QToolButton:hover { background-color: #B71C1C; border-color: #7F1D1D; }"
+                "QToolButton::menu-button { width: 16px; border-left: 1px solid rgba(255, 255, 255, 0.38); "
+                "border-top-right-radius: 5px; border-bottom-right-radius: 5px; }"
+                "QToolButton::menu-button:hover { background-color: rgba(255, 255, 255, 0.22); }"
+            )
+            sb_style = (
+                "QToolButton { background-color: #FDECEA; border: 1px solid #E57373; border-radius: 3px; "
+                "color: #B71C1C; font-size: 8.5pt; font-weight: bold; padding: 1px 7px; min-height: 18px; }"
+                "QToolButton:hover { background-color: #FADBD8; border-color: #C62828; }"
+            )
+        else:
+            btn_text = "🔓 上書き可"
+            tip_text = "上書き許可中: Ctrl+S等で上書き保存できます（クリックでこのタブを上書き禁止 / 右「▾」で初期設定変更）"
+            tb_style = (
+                "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; border-radius: 5px; "
+                "color: #4A5568; font-size: 9pt; font-weight: normal; padding: 3px 20px 3px 7px; min-height: 20px; }"
+                "QToolButton:hover { background-color: #E8F1FA; border-color: #8FB5DE; color: #1B2430; }"
+                "QToolButton::menu-button { width: 16px; border-left: 1px solid #D0D7DE; "
+                "border-top-right-radius: 5px; border-bottom-right-radius: 5px; }"
+                "QToolButton::menu-button:hover { background-color: rgba(0, 95, 184, 0.14); }"
+            )
+            sb_style = (
+                "QToolButton { background-color: #F6F8FA; border: 1px solid #D0D7DE; border-radius: 3px; "
+                "color: #57606A; font-size: 8.5pt; font-weight: normal; padding: 1px 7px; min-height: 18px; }"
+                "QToolButton:hover { background-color: #E8F1FA; border-color: #8FB5DE; color: #1B2430; }"
+            )
+
         if hasattr(self, "overwrite_protect_action"):
-            self.overwrite_protect_action.setEnabled(self._active_doc_tab is not None)
+            self.overwrite_protect_action.setEnabled(has_tab)
             self.overwrite_protect_action.blockSignals(True)
             try:
                 self.overwrite_protect_action.setChecked(is_protected)
             finally:
                 self.overwrite_protect_action.blockSignals(False)
-            if is_protected:
-                self.overwrite_protect_action.setToolTip(
-                    "上書き禁止: ON（元ファイルへの上書きを防止中 / クリックで解除・右「▾」で初期設定変更）"
-                )
-            else:
-                self.overwrite_protect_action.setToolTip(
-                    "上書き禁止: OFF（クリックでこのタブを上書き禁止 / 右「▾」でPDF・画像の初期設定変更）"
-                )
+            self.overwrite_protect_action.setToolTip(tip_text)
+
+        for attr, st in (("overwrite_protect_btn", tb_style), ("status_overwrite_btn", sb_style)):
+            btn = getattr(self, attr, None)
+            if _is_qt_alive(btn):
+                btn.setEnabled(has_tab)
+                btn.blockSignals(True)
+                try:
+                    btn.setChecked(is_protected)
+                finally:
+                    btn.blockSignals(False)
+                btn.setText(btn_text)
+                btn.setToolTip(tip_text)
+                btn.setStyleSheet(st)
+
         if hasattr(self, "save_action"):
             if is_protected and self.current_file_path:
-                self.save_action.setToolTip("上書き禁止中のため別名保存を案内します (Ctrl+S)")
+                self.save_action.setToolTip("上書き禁止中のため「名前を付けて保存」を案内します (Ctrl+S)")
             else:
                 self.save_action.setToolTip("上書き保存 (Ctrl+S)")
 
-        self.update_window_title()
-
-    def toggle_overwrite_protection(self, checked=False):
+    def toggle_overwrite_protection(self, checked=None):
         """現在アクティブなタブの上書き禁止状態を切り替える"""
         tab = self._active_doc_tab
         if tab is None:
             return
-        tab.overwrite_protected = bool(checked)
+        tab.overwrite_protected = (not tab.overwrite_protected) if checked is None else bool(checked)
         self.update_ui_state()
         if tab.overwrite_protected:
-            self.show_toast("このタブを上書き禁止にしました")
+            self.show_toast("🔒 このタブを上書き禁止にしました")
         elif self.current_ext == ".pdf":
-            self.show_toast("このタブの上書き禁止を解除しました（PDF既定の変更は「🔒 ▾」→設定保存）", 3000)
+            self.show_toast("🔓 このタブの上書き禁止を解除しました（PDF既定の変更は「▾」→設定保存）", 3000)
         else:
-            self.show_toast("このタブの上書き禁止を解除しました")
+            self.show_toast("🔓 このタブの上書き禁止を解除しました")
 
     def _abort_if_overwrite_protected(self, file_path):
         """保存先に上書き禁止中の開かれたファイルがあれば警告を出してTrueを返す"""
@@ -11208,6 +11268,8 @@ class AdvancedAnnotationApp(QMainWindow):
                     self.load_pdf_page()
                     self._add_recent_file(file_path)
                     self.update_ui_state()
+                    if self._overwrite_protected:
+                        self.show_toast("🔒 「上書き禁止中」で開きました（元ファイルを保護します）", 2800)
                 finally:
                     QApplication.restoreOverrideCursor()
 
@@ -11231,6 +11293,8 @@ class AdvancedAnnotationApp(QMainWindow):
                 self.fit_to_view()
                 self._add_recent_file(file_path)
                 self.update_ui_state()
+                if self._overwrite_protected:
+                    self.show_toast("🔒 「上書き禁止中」で開きました（元ファイルを保護します）", 2800)
 
         except Exception as e:
             self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
