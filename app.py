@@ -7291,8 +7291,8 @@ class HelpCenterDialog(QDialog):
             "#6A1B9A",
             [
                 ("📑 複数ページPDF", "移動方法 ▾", "複数ページPDFは初期状態で全ページを縦に並べた連続スクロール表示で滑らかに移動・注釈できます。ツールバー右端の「移動方法 ▾」または「表示」メニューから、連続スクロール・ボタン/番号指定・スクロール端ホイール・Alt+ホイール・常時ホイール・左サムネイル一覧・PageUp/PageDownキーを自由に選べます。また、PDFを開いたときは初期設定で「🔒 上書き禁止」が有効になります。設定を次回も使う場合は「⚙️ 設定保存」ボタンを押してください。"),
-                ("⚙️ 設定の保存", "ツールバー / ステータスバー / メニュー", "設定は自動保存されません。ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイル・PDF/画像を開いたときの上書き禁止初期設定や、線色・文字色・塗色・太さ・フォント等の描画初期設定を次回以降も引き継ぎたい場合は、ツールバー右端または画面右下の「⚙️ 設定保存」ボタン、「ファイル」→「⚙️ 設定を保存」、または上書き保護ボタン横の「▾」メニュー→「⚙️ 設定を保存」をクリックしてください（アプリと同じフォルダの HandwrittenImageMiya_settings.json に保存されます）。"),
-                ("🔒 上書き禁止 / 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "PDFを開いたときは初期設定で赤色の「🔒 上書き禁止中」バッジ（ツールバー左端・画面右下ステータスバー）とタブの「🔒」表示が有効になり、元ファイルへの直接上書き（Ctrl+S）を防いで「名前を付けて保存」を案内します。現在開いているタブだけ上書きを許可したい場合はツールバーまたは右下の「🔒 上書き禁止中」をクリックして「🔓 上書き可」へ切り替えでき、PDF/画像を開いたときの初期動作自体は「▾」メニュー（または「ファイル」→「🔒 上書き保護の初期設定」）から変更して「⚙️ 設定を保存」で保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
+                ("⚙️ 設定の保存", "ツールバー / ステータスバー / メニュー", "設定は自動保存されません。ページ移動方法・サムネイル表示・PageUp/PageDown・ヒントバー・グリッド・最近使ったファイル・PDF/画像/プロジェクト(.hwi)を開いたときの上書き禁止初期設定や、線色・文字色・塗色・太さ・フォント等の描画初期設定を次回以降も引き継ぎたい場合は、ツールバー右端または画面右下の「⚙️ 設定保存」ボタン、「ファイル」→「⚙️ 設定を保存」、または上書き保護ボタン横の「▾」メニュー→「⚙️ 設定を保存」をクリックしてください（アプリと同じフォルダの HandwrittenImageMiya_settings.json に保存されます）。"),
+                ("🔒 上書き禁止 / 保存 / 名前を付けて保存", "Ctrl+S / Shift+S", "PDFを開いたときは初期設定で赤色の「🔒 上書き禁止中」バッジ（ツールバー左端・画面右下ステータスバー）とタブの「🔒」表示が有効になり、元ファイルへの直接上書き（Ctrl+S / Ctrl+P）を防いで「名前を付けて保存」を案内します。現在開いているタブだけ上書きを許可したい場合はツールバーまたは右下の「🔒 上書き禁止中」をクリックして「🔓 上書き可」へ切り替えでき、PDF・画像・プロジェクト(.hwi)を開いたときの初期動作自体は「▾」メニュー（または「ファイル」→「🔒 上書き保護の初期設定」）から個別に切り替えて「⚙️ 設定を保存」で保存できます。複数ページPDFは編集していないページも元の高画質のまま維持して1つのPDFに保存します。"),
                 ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
                 ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
             ],
@@ -8013,6 +8013,7 @@ class AdvancedAnnotationApp(QMainWindow):
         self.pdf_nav_page_keys = bool(self._app_settings["pdf_nav_page_keys"])
         self.pdf_overwrite_protected = bool(self._app_settings.get("pdf_overwrite_protected", True))
         self.image_overwrite_protected = bool(self._app_settings.get("image_overwrite_protected", False))
+        self.hwi_overwrite_protected = bool(self._app_settings.get("hwi_overwrite_protected", False))
         self._continuous_scroll_syncing = False
         self._continuous_render_timer = QTimer(self)
         self._continuous_render_timer.setSingleShot(True)
@@ -9012,9 +9013,18 @@ class AdvancedAnnotationApp(QMainWindow):
         )
         self.image_overwrite_default_action.triggered.connect(self.set_image_overwrite_default)
 
+        self.hwi_overwrite_default_action = QAction("プロジェクト(.hwi)を開いたときの初期設定: 🔒 上書き禁止にする", self)
+        self.hwi_overwrite_default_action.setCheckable(True)
+        self.hwi_overwrite_default_action.setChecked(self.hwi_overwrite_protected)
+        self.hwi_overwrite_default_action.setToolTip(
+            "オンにすると、プロジェクトファイル(.hwi)を開いたときも自動で「🔒 上書き禁止中」が有効になり上書きを防ぎます（「⚙️ 設定保存」で次回起動時も維持）"
+        )
+        self.hwi_overwrite_default_action.triggered.connect(self.set_hwi_overwrite_default)
+
         self.overwrite_protect_menu = QMenu(self)
         self.overwrite_protect_menu.addAction(self.pdf_overwrite_default_action)
         self.overwrite_protect_menu.addAction(self.image_overwrite_default_action)
+        self.overwrite_protect_menu.addAction(self.hwi_overwrite_default_action)
         self.overwrite_protect_menu.addSeparator()
         self.overwrite_protect_menu.addAction(self.save_settings_action)
 
@@ -9113,6 +9123,7 @@ class AdvancedAnnotationApp(QMainWindow):
         overwrite_default_menu = file_menu.addMenu("🔒 上書き保護の初期設定")
         overwrite_default_menu.addAction(self.pdf_overwrite_default_action)
         overwrite_default_menu.addAction(self.image_overwrite_default_action)
+        overwrite_default_menu.addAction(self.hwi_overwrite_default_action)
         overwrite_default_menu.addSeparator()
         overwrite_default_menu.addAction(self.save_settings_action)
 
@@ -9699,6 +9710,7 @@ class AdvancedAnnotationApp(QMainWindow):
             "pdf_nav_page_keys": True,
             "pdf_overwrite_protected": True,
             "image_overwrite_protected": False,
+            "hwi_overwrite_protected": False,
             "pen_color": color_to_hex(QColor(Qt.GlobalColor.red)),
             "text_color": color_to_hex(QColor(Qt.GlobalColor.red)),
             "brush_color": color_to_hex(QColor(Qt.GlobalColor.white)),
@@ -9732,6 +9744,7 @@ class AdvancedAnnotationApp(QMainWindow):
             "pdf_nav_page_keys",
             "pdf_overwrite_protected",
             "image_overwrite_protected",
+            "hwi_overwrite_protected",
             "font_bold",
             "font_italic",
         ):
@@ -9975,6 +9988,7 @@ class AdvancedAnnotationApp(QMainWindow):
             "pdf_nav_page_keys": bool(self.pdf_nav_page_keys),
             "pdf_overwrite_protected": bool(self.pdf_overwrite_protected),
             "image_overwrite_protected": bool(self.image_overwrite_protected),
+            "hwi_overwrite_protected": bool(self.hwi_overwrite_protected),
             "recent_files": _normalize_recent_files(self.recent_files),
         })
         sc = self.scene
@@ -10048,22 +10062,20 @@ class AdvancedAnnotationApp(QMainWindow):
                     self.pdf_page_keys_action.blockSignals(True)
                     self.pdf_page_keys_action.setChecked(self.pdf_nav_page_keys)
                     self.pdf_page_keys_action.blockSignals(False)
-            if isinstance(data.get("pdf_overwrite_protected"), bool):
-                self.pdf_overwrite_protected = data["pdf_overwrite_protected"]
-                if hasattr(self, "pdf_overwrite_default_action"):
-                    self.pdf_overwrite_default_action.blockSignals(True)
-                    try:
-                        self.pdf_overwrite_default_action.setChecked(self.pdf_overwrite_protected)
-                    finally:
-                        self.pdf_overwrite_default_action.blockSignals(False)
-            if isinstance(data.get("image_overwrite_protected"), bool):
-                self.image_overwrite_protected = data["image_overwrite_protected"]
-                if hasattr(self, "image_overwrite_default_action"):
-                    self.image_overwrite_default_action.blockSignals(True)
-                    try:
-                        self.image_overwrite_default_action.setChecked(self.image_overwrite_protected)
-                    finally:
-                        self.image_overwrite_default_action.blockSignals(False)
+            for key, attr, act_attr in (
+                ("pdf_overwrite_protected", "pdf_overwrite_protected", "pdf_overwrite_default_action"),
+                ("image_overwrite_protected", "image_overwrite_protected", "image_overwrite_default_action"),
+                ("hwi_overwrite_protected", "hwi_overwrite_protected", "hwi_overwrite_default_action"),
+            ):
+                if isinstance(data.get(key), bool):
+                    setattr(self, attr, data[key])
+                    act = getattr(self, act_attr, None)
+                    if act is not None:
+                        act.blockSignals(True)
+                        try:
+                            act.setChecked(data[key])
+                        finally:
+                            act.blockSignals(False)
 
             self._apply_scene_settings(self.scene, data)
             if hasattr(self, "grid_action") and self.scene is not None:
@@ -10362,8 +10374,9 @@ class AdvancedAnnotationApp(QMainWindow):
         self.update_ui_state()
         if tab.overwrite_protected:
             self.show_toast("🔒 このタブを上書き禁止にしました")
-        elif self.current_ext == ".pdf":
-            self.show_toast("🔓 このタブの上書き禁止を解除しました（PDF既定の変更は「▾」→設定保存）", 3000)
+        elif self.current_ext in (".pdf", ".hwi"):
+            kind = "PDF" if self.current_ext == ".pdf" else "プロジェクト(.hwi)"
+            self.show_toast(f"🔓 このタブの上書き禁止を解除しました（{kind}既定の変更は「▾」→設定保存）", 3000)
         else:
             self.show_toast("🔓 このタブの上書き禁止を解除しました")
 
@@ -10414,6 +10427,17 @@ class AdvancedAnnotationApp(QMainWindow):
             "image_overwrite_protected",
             "image_overwrite_default_action",
             "画像",
+            enabled,
+            persist=persist,
+        )
+
+    def set_hwi_overwrite_default(self, enabled, persist=True):
+        """プロジェクト(.hwi)を開いたときの初期上書き禁止設定を変更する"""
+        self._set_overwrite_default_flag(
+            "hwi_overwrite_protected",
+            "hwi_overwrite_protected",
+            "hwi_overwrite_default_action",
+            "プロジェクト(.hwi)",
             enabled,
             persist=persist,
         )
@@ -10538,6 +10562,8 @@ class AdvancedAnnotationApp(QMainWindow):
         if tool_id in ("margin", "crop") and self._active_doc_tab is not None and self._active_doc_tab.is_continuous_active:
             label = "切り抜き" if tool_id == "crop" else "余白調整"
             if not self._ensure_single_page_for_canvas_op(label):
+                for tid, action in self.tool_actions.items():
+                    action.setChecked(tid == self.scene.current_tool)
                 return
         if tool_id in ("margin", "crop", "eyedropper", "eraser") and self.scene.bg_item is None:
             tool_names = {"margin": "余白調整", "crop": "切り抜き", "eyedropper": "スポイト", "eraser": "消しゴム"}
@@ -11224,13 +11250,15 @@ class AdvancedAnnotationApp(QMainWindow):
                     if self._active_doc_tab is not None:
                         self._active_doc_tab.custom_title = ""
                     self._confirm_overwrite_original = False
-                    self._overwrite_protected = False
+                    self._overwrite_protected = self.hwi_overwrite_protected
                     if len(states) > 1 and self.pdf_nav_wheel_mode == "continuous":
                         self._enter_continuous_mode(self._active_doc_tab)
                     else:
                         self.fit_to_view()
                     self._add_recent_file(file_path)
                     self.update_ui_state()
+                    if self._overwrite_protected:
+                        self.show_toast("🔒 「上書き禁止中」で開きました（元ファイルを保護します）", 2800)
                 finally:
                     QApplication.restoreOverrideCursor()
 
@@ -11266,9 +11294,6 @@ class AdvancedAnnotationApp(QMainWindow):
                     self._overwrite_protected = self.pdf_overwrite_protected
                     self.zoom_reset()
                     self.load_pdf_page()
-                    self._add_recent_file(file_path)
-                    self.update_ui_state()
-                    if self._overwrite_protected:
                         self.show_toast("🔒 「上書き禁止中」で開きました（元ファイルを保護します）", 2800)
                 finally:
                     QApplication.restoreOverrideCursor()
@@ -12037,6 +12062,7 @@ class AdvancedAnnotationApp(QMainWindow):
             self.scene.save_state()
             self.set_tool("select")
             self.fit_to_view()
+            self.update_ui_state()
             self.show_toast(f"切り抜きました ({w} × {h} px)")
         except Exception as e:
             QMessageBox.critical(self, "エラー", f"切り抜き処理中にエラーが発生しました。\n{e}")
@@ -12911,6 +12937,7 @@ class AdvancedAnnotationApp(QMainWindow):
             if saved:
                 # 複数ページドキュメントを編集中に単ページ画像へエクスポートした場合はページ状態を壊さない
                 if self._total_page_count() <= 1:
+                    self._close_current_pdf()
                     self.scene.mark_as_saved()
                     self.current_file_path = file_path
                     self.current_dir = os.path.dirname(file_path)
@@ -13108,33 +13135,34 @@ class AdvancedAnnotationApp(QMainWindow):
 
     def closeEvent(self, event):
         self._commit_pending_property_state()
-        unsaved_tabs = []
-        for i in range(self.doc_tabs.count()):
-            w = self.doc_tabs.widget(i)
-            tab = self._tab_map.get(w)
-            if tab is not None and tab.has_any_unsaved_changes():
-                unsaved_tabs.append(tab)
+        if not self._is_closing:
+            unsaved_tabs = []
+            for i in range(self.doc_tabs.count()):
+                w = self.doc_tabs.widget(i)
+                tab = self._tab_map.get(w)
+                if tab is not None and tab.has_any_unsaved_changes():
+                    unsaved_tabs.append(tab)
 
-        if unsaved_tabs:
-            if len(unsaved_tabs) == 1:
-                name = unsaved_tabs[0].base_display_name()
-                msg = f"「{name}」に保存されていない変更があります。\n変更を破棄して終了してもよろしいですか？"
-            else:
-                names = "\n".join(
-                    f"・{t.base_display_name()}"
-                    for t in unsaved_tabs[:8]
+            if unsaved_tabs:
+                if len(unsaved_tabs) == 1:
+                    name = unsaved_tabs[0].base_display_name()
+                    msg = f"「{name}」に保存されていない変更があります。\n変更を破棄して終了してもよろしいですか？"
+                else:
+                    names = "\n".join(
+                        f"・{t.base_display_name()}"
+                        for t in unsaved_tabs[:8]
+                    )
+                    if len(unsaved_tabs) > 8:
+                        names += f"\n（他 {len(unsaved_tabs) - 8} 件）"
+                    msg = f"以下のタブに保存されていない変更があります。\n{names}\n\n変更を破棄して終了してもよろしいですか？"
+                reply = QMessageBox.question(
+                    self, "確認", msg,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No
                 )
-                if len(unsaved_tabs) > 8:
-                    names += f"\n（他 {len(unsaved_tabs) - 8} 件）"
-                msg = f"以下のタブに保存されていない変更があります。\n{names}\n\n変更を破棄して終了してもよろしいですか？"
-            reply = QMessageBox.question(
-                self, "確認", msg,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No
-            )
-            if reply != QMessageBox.StandardButton.Yes:
-                event.ignore()
-                return
+                if reply != QMessageBox.StandardButton.Yes:
+                    event.ignore()
+                    return
 
         self._continuous_render_timer.stop()
         self._is_closing = True
