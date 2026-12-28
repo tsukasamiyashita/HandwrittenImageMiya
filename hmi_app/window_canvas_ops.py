@@ -1,11 +1,20 @@
 """ツール切替・色/プロパティ調整・画像挿入・変形・画面撮影・コピー機能"""
 
 import os
-from PyQt6.QtCore import QLineF, QPointF, QRectF, QTimer, Qt
-from PyQt6.QtGui import QBrush, QColor, QCursor, QFont, QGuiApplication, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
-from PyQt6.QtWidgets import QApplication, QColorDialog, QDialog, QFileDialog, QFontDialog, QGraphicsScene, QInputDialog, QLineEdit, QMessageBox, QSpinBox, QTextEdit
-from hmi_app.constants import LINE_TYPES, SHAPE_TYPES
-from hmi_app.helpers import _get_pymupdf, _is_qt_alive, create_blur_pixmap, create_color_icon, render_pdf_page_to_pixmap
+from PyQt6.QtCore import QLineF, QPoint, QPointF, QRectF, QTimer, Qt
+from PyQt6.QtGui import QBrush, QColor, QCursor, QFont, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
+from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QFontDialog, QGraphicsScene, QInputDialog, QLineEdit, QMessageBox, QSpinBox, QTextEdit
+from hmi_app.color_picker import (
+    MAX_RECENT_COLORS,
+    ColorPopupMenu,
+    SimpleColorDialog,
+    create_role_color_icon,
+    pick_color_simple,
+)
+from hmi_app.constants import FILE_DIALOG_IMAGE_PDF_FILTER, LINE_TYPES, SHAPE_TYPES
+from hmi_app.helpers import _get_pymupdf, _is_qt_alive, create_blur_pixmap, render_pdf_page_to_pixmap
+from hmi_app.image_io import load_qimage_any
+from hmi_app.serializer import color_to_hex
 from hmi_app.items import ArrowItem, CalloutItem, CurvedArrowItem, CustomEllipseItem, CustomLineItem, CustomPathItem, CustomPixmapItem, CustomPolygonItem, CustomRectItem, CustomTextItem, LabelStampItem, MagnifierItem, MarginHandleItem, NumberStampItem, SpotlightItem
 from hmi_app.view import CustomGraphicsView
 from hmi_app.dialogs import CanvasFrameDialog, QuickTextDialog, ScreenCaptureOverlay, StitchImageDialog
@@ -17,10 +26,24 @@ class CanvasOpsMixin:
 
     def _active_undo(self):
         if self.scene is not None:
+            self._commit_pending_property_state()
             self.scene.undo()
     def _active_redo(self):
         if self.scene is not None:
+            self._commit_pending_property_state()
             self.scene.redo()
+    def _property_target_items(self):
+        """選択中アイテムに加え、配置待ちテキスト(pending_text_item)を (item, is_pending) で返す"""
+        pending = self.scene.pending_text_item if self.scene is not None else None
+        targets = []
+        seen = set()
+        if self.scene is not None:
+            for item in self.scene.selectedItems():
+                targets.append((item, item is pending))
+                seen.add(id(item))
+        if pending is not None and pending.scene() is self.scene and id(pending) not in seen:
+            targets.append((pending, True))
+        return targets
     def _select_line_combo_type(self, line_type):
         if line_type in LINE_TYPES:
             idx = LINE_TYPES.index(line_type)
@@ -60,16 +83,195 @@ class CanvasOpsMixin:
         self._clipboard_source = "scene"
         if hasattr(self, "paste_action"):
             self.update_ui_state()
+    def _update_context_toolbar(self):
+        """今選んでいるツールや選択注釈に必要な色・太さ・サイズだけを表示する動的コンテキスト欄を更新"""
+        if self._is_closing or not hasattr(self, "_ctx_actions") or not _is_qt_alive(self.scene):
+            return
+        tool = self.scene.current_tool
+        show = set()
+        hint_text = ""
+        pen_label = "枠の色"
+        brush_label = "塗りの色"
+        pen_icon_role = "pen"
+
+        if tool == "line":
+            show = {"line_combo", "pen_color", "width_lbl", "width_combo"}
+            pen_label = "線の色"
+        elif tool == "shape":
+            st = self.scene.current_shape_type
+            show.add("shape_combo")
+            if st in ("mosaic", "blur"):
+                hint_text = "ドラッグで範囲を指定"
+                show.add("hint_lbl")
+            elif st in ("stamp", "label_stamp"):
+                pen_label = "スタンプ色"
+                pen_icon_role = "brush"
+                show |= {"pen_color", "text_color"}
+            elif st in ("spotlight", "magnifier"):
+                pen_label = "枠の色"
+                show |= {"pen_color", "width_lbl", "width_combo"}
+            else:
+                pen_label = "枠の色"
+                brush_label = "塗りの色"
+                show |= {"pen_color", "width_lbl", "width_combo", "brush_color", "fill_combo"}
+        elif tool == "text":
+            brush_label = "背景の色"
+            show = {"text_color", "size_lbl", "size_combo", "brush_color", "fill_combo"}
+            pending = self.scene.pending_text_item
+            if pending is not None:
+                if pending.pen().style() != Qt.PenStyle.NoPen:
+                    pen_label = "枠の色"
+                    show |= {"pen_color", "width_lbl", "width_combo"}
+            elif self.scene.use_fill:
+                pen_label = "枠の色"
+                show |= {"pen_color", "width_lbl", "width_combo"}
+        elif tool == "callout":
+            pen_label = "枠の色"
+            brush_label = "背景の色"
+            show = {"text_color", "size_lbl", "size_combo", "pen_color", "brush_color"}
+        elif tool == "margin":
+            brush_label = "余白の色"
+            show = {"brush_color"}
+        elif tool == "eraser":
+            show = {"width_lbl", "width_combo"}
+        elif tool == "crop":
+            hint_text = "残したい範囲をドラッグして選択"
+            show = {"hint_lbl"}
+        elif tool == "eyedropper":
+            hint_text = "左クリック: 線/枠色  /  右クリック: 背景/塗色"
+            show = {"hint_lbl"}
+        else:
+            sel_items = [
+                it for it in self.scene.selectedItems()
+                if it != self.scene.bg_item and not isinstance(it, MarginHandleItem)
+            ]
+            if not sel_items:
+                hint_text = "ツールを選ぶか、注釈をクリックするとここに色やサイズが表示されます"
+                show = {"hint_lbl"}
+            else:
+                for it in sel_items:
+                    if isinstance(it, (CustomLineItem, ArrowItem, CurvedArrowItem)):
+                        if "pen_color" not in show:
+                            pen_label = "線の色"
+                        show |= {"pen_color", "width_lbl", "width_combo"}
+                    elif isinstance(it, (SpotlightItem, MagnifierItem)):
+                        pen_label = "枠の色"
+                        show |= {"pen_color", "width_lbl", "width_combo"}
+                    elif isinstance(it, (CustomRectItem, CustomEllipseItem, CustomPolygonItem, CustomPathItem)):
+                        pen_label = "枠の色"
+                        brush_label = "塗りの色"
+                        show |= {"pen_color", "width_lbl", "width_combo", "brush_color", "fill_combo"}
+                    elif isinstance(it, CalloutItem):
+                        pen_label = "枠の色"
+                        brush_label = "背景の色"
+                        show |= {"text_color", "size_lbl", "size_combo", "pen_color", "brush_color"}
+                    elif isinstance(it, CustomTextItem):
+                        brush_label = "背景の色"
+                        show |= {"text_color", "size_lbl", "size_combo", "brush_color", "fill_combo"}
+                        if it.pen().style() != Qt.PenStyle.NoPen:
+                            pen_label = "枠の色"
+                            show |= {"pen_color", "width_lbl", "width_combo"}
+                    elif isinstance(it, (NumberStampItem, LabelStampItem)):
+                        if "pen_color" not in show:
+                            pen_label = "スタンプ色"
+                            pen_icon_role = "brush"
+                        show |= {"pen_color", "text_color"}
+                if not show:
+                    hint_text = "ツールを選ぶか、注釈をクリックするとここに色やサイズが表示されます"
+                    show = {"hint_lbl"}
+
+        if _is_qt_alive(getattr(self, "_ctx_pen_btn", None)):
+            self._ctx_pen_btn.setText(pen_label)
+            self._ctx_pen_btn.setProperty("color_role_base_tip", f"{pen_label}を変更")
+            self._ctx_pen_btn.setProperty("color_icon_role", pen_icon_role)
+        if _is_qt_alive(getattr(self, "_ctx_brush_btn", None)):
+            self._ctx_brush_btn.setText(brush_label)
+            self._ctx_brush_btn.setProperty("color_role_base_tip", f"{brush_label}を変更")
+        if _is_qt_alive(getattr(self, "_ctx_hint_lbl", None)) and hint_text:
+            self._ctx_hint_lbl.setText(hint_text)
+
+        for key, act in self._ctx_actions.items():
+            if _is_qt_alive(act):
+                act.setVisible(key in show)
+        self.update_color_icons()
+
+    def _show_color_popup(self, role_key, anchor_btn):
+        """色ボタン真下にワンクリック16色＋最近/お気に入り＋詳細画面ポップアップを開く"""
+        if self.scene is None or not _is_qt_alive(anchor_btn):
+            return
+        cur_map = {
+            "pen": (self.scene.current_pen_color, self._ctx_pen_btn.text() if _is_qt_alive(getattr(self, "_ctx_pen_btn", None)) else "線・枠の色"),
+            "text": (self.scene.current_text_color, "文字の色"),
+            "brush": (self.scene.current_brush_color, self._ctx_brush_btn.text() if _is_qt_alive(getattr(self, "_ctx_brush_btn", None)) else "塗りの色"),
+        }
+        cur_col, target_label = cur_map.get(role_key, cur_map["pen"])
+        role_defs = [
+            ("pen", "線・枠色", self.scene.current_pen_color),
+            ("text", "文字色", self.scene.current_text_color),
+            ("brush", "塗色", self.scene.current_brush_color),
+        ]
+        other_roles = [(k, lbl, c) for k, lbl, c in role_defs if k != role_key]
+
+        menu = ColorPopupMenu(
+            self,
+            current_color=cur_col,
+            target_label=target_label,
+            recent_colors=getattr(self, "recent_colors", []),
+            favorite_colors=getattr(self, "favorite_colors", []),
+            other_roles=other_roles,
+        )
+
+        def _apply_one(picked_color):
+            self._record_recent_color(picked_color)
+            if role_key == "pen":
+                self._apply_pen_color_value(picked_color)
+            elif role_key == "text":
+                self._apply_text_color_value(picked_color)
+            else:
+                self._apply_brush_color_value(picked_color, enable_fill_if_needed=True)
+
+        menu.colorPicked.connect(_apply_one)
+        menu.moreRequested.connect(lambda: self._open_role_color_dialog(role_key))
+        pos = anchor_btn.mapToGlobal(QPoint(0, anchor_btn.height() + 2))
+        menu.exec(pos)
+
     def update_color_icons(self):
-        """ツールバーの色ボタンに現在の選択色をリアルタイム反映する"""
-        self.pen_color_action.setIcon(create_color_icon(self.scene.current_pen_color, 14))
-        self.text_color_action.setIcon(create_color_icon(self.scene.current_text_color, 14))
-        self.brush_color_action.setIcon(create_color_icon(self.scene.current_brush_color, 14))
+        """メニューおよびコンテキスト欄の全色ボタンへ役割別アイコン（枠 / A / 塗り）と現在色コードを同期反映する"""
+        pen_c = self.scene.current_pen_color
+        txt_c = self.scene.current_text_color
+        br_c = self.scene.current_brush_color
+        pen_icon_role = "pen"
+        ctx_pen = getattr(self, "_ctx_pen_btn", None)
+        if _is_qt_alive(ctx_pen):
+            pen_icon_role = ctx_pen.property("color_icon_role") or "pen"
+        pen_icon = create_role_color_icon(pen_c, pen_icon_role, 15)
+        menu_pen_icon = create_role_color_icon(pen_c, "pen", 15)
+        txt_icon = create_role_color_icon(txt_c, "text", 15)
+        br_icon = create_role_color_icon(br_c, "brush", 15)
+
+        self.pen_color_action.setIcon(menu_pen_icon)
+        self.text_color_action.setIcon(txt_icon)
+        self.brush_color_action.setIcon(br_icon)
+
+        for attr, icon, col in (
+            ("_pen_color_btns", pen_icon, pen_c),
+            ("_text_color_btns", txt_icon, txt_c),
+            ("_brush_color_btns", br_icon, br_c),
+        ):
+            hx = col.name(QColor.NameFormat.HexRgb).upper()
+            alpha_note = f" / 不透明度 {round(col.alpha() / 255.0 * 100.0)}%" if col.alpha() < 255 else ""
+            for btn in getattr(self, attr, ()):
+                if _is_qt_alive(btn):
+                    btn.setIcon(icon)
+                    base_tip = btn.property("color_role_base_tip") or ""
+                    if base_tip:
+                        btn.setToolTip(f"{base_tip}（現在: {hx}{alpha_note}）")
     def _is_text_input_focused(self):
         w = QApplication.focusWidget()
         return isinstance(w, (QLineEdit, QTextEdit, QSpinBox))
     def _safe_delete_selected(self):
         if not self._is_text_input_focused():
+            self._commit_pending_property_state()
             self.scene.delete_selected_items()
     def _shortcut_copy(self):
         if self._is_text_input_focused():
@@ -85,6 +287,7 @@ class CanvasOpsMixin:
             if hasattr(w, "cut"):
                 w.cut()
             return
+        self._commit_pending_property_state()
         if self.scene.cut_selected_items():
             self.show_toast("選択した注釈を切り取りました（別タブへも貼付可）", 1500)
     def _shortcut_paste(self):
@@ -136,6 +339,7 @@ class CanvasOpsMixin:
             self._ensure_canvas_for_annotation_paste()
             self.scene.paste_items(scene_pos)
     def set_tool(self, tool_id):
+        self._commit_pending_property_state()
         if tool_id != "text" and self.scene.pending_text_item is not None:
             self.scene.removeItem(self.scene.pending_text_item)
             self.scene.pending_text_item = None
@@ -213,6 +417,7 @@ class CanvasOpsMixin:
         if tool_id != "select":
             self.scene.clearSelection()
         self._sync_view_mode_for_tool(self._active_doc_tab)
+        self._update_context_toolbar()
 
         self.status_hint_label.setText(self.TOOL_HINTS.get(tool_id, ""))
         self.view.setFocus()
@@ -225,11 +430,13 @@ class CanvasOpsMixin:
             self.scene.current_shape_type = SHAPE_TYPES[index]
             self.set_tool("shape")
     def change_pen_style(self, pen_style):
+        self._commit_pending_property_state()
         self.scene.apply_pen_style_to_selected(pen_style)
         act = self.pen_style_actions.get(pen_style)
         if act:
             act.setChecked(True)
     def choose_default_font(self):
+        self._commit_pending_property_state()
         current = QFont(self.scene.current_font_family)
         current.setPointSizeF(max(4.0, self.scene.current_font_size))
         current.setBold(self.scene.current_font_bold)
@@ -249,36 +456,51 @@ class CanvasOpsMixin:
             self.italic_action.setChecked(font.italic())
 
             changed = False
-            for item in self.scene.selectedItems():
-                if isinstance(item, (CustomTextItem, CalloutItem)):
+            for item, is_pending in self._property_target_items():
+                if isinstance(item, (CustomTextItem, CalloutItem)) and item.font() != font:
                     item.setFont(font)
-                    changed = True
+                    if isinstance(item, CalloutItem) and not item.is_manual_box_size():
+                        item.fit_box_to_text()
+                    if not is_pending:
+                        changed = True
             if changed:
                 self.scene.has_unsaved_changes = True
                 self.scene.save_state()
                 self.scene.invalidate_handles()
     def toggle_text_bold(self, checked):
-        self.scene.current_font_bold = bool(checked)
+        self._commit_pending_property_state()
+        val = bool(checked)
+        self.scene.current_font_bold = val
         changed = False
-        for item in self.scene.selectedItems():
+        for item, is_pending in self._property_target_items():
             if isinstance(item, (CustomTextItem, CalloutItem)):
                 f = item.font()
-                f.setBold(bool(checked))
-                item.setFont(f)
-                changed = True
+                if f.bold() != val:
+                    f.setBold(val)
+                    item.setFont(f)
+                    if isinstance(item, CalloutItem) and not item.is_manual_box_size():
+                        item.fit_box_to_text()
+                    if not is_pending:
+                        changed = True
         if changed:
             self.scene.has_unsaved_changes = True
             self.scene.save_state()
             self.scene.invalidate_handles()
     def toggle_text_italic(self, checked):
-        self.scene.current_font_italic = bool(checked)
+        self._commit_pending_property_state()
+        val = bool(checked)
+        self.scene.current_font_italic = val
         changed = False
-        for item in self.scene.selectedItems():
+        for item, is_pending in self._property_target_items():
             if isinstance(item, (CustomTextItem, CalloutItem)):
                 f = item.font()
-                f.setItalic(bool(checked))
-                item.setFont(f)
-                changed = True
+                if f.italic() != val:
+                    f.setItalic(val)
+                    item.setFont(f)
+                    if isinstance(item, CalloutItem) and not item.is_manual_box_size():
+                        item.fit_box_to_text()
+                    if not is_pending:
+                        changed = True
         if changed:
             self.scene.has_unsaved_changes = True
             self.scene.save_state()
@@ -333,11 +555,13 @@ class CanvasOpsMixin:
         """選択アイテムからの各種プロパティ（色・線スタイル・太さ・文字サイズ・書式）同期処理"""
         if self._is_closing or not _is_qt_alive(self.scene):
             return
+        self._commit_pending_property_state()
         items = [
             it for it in self.scene.selectedItems()
             if it != self.scene.bg_item and not isinstance(it, MarginHandleItem)
         ]
         if not items:
+            self._update_context_toolbar()
             return
 
         item = items[-1]
@@ -421,12 +645,17 @@ class CanvasOpsMixin:
             self.font_size_combo.blockSignals(False)
             self.fill_combo.blockSignals(False)
         self.update_color_icons()
+        self._update_context_toolbar()
     def _apply_quick_color_left(self, color, shift_held):
         selected = [
             it for it in self.scene.selectedItems()
             if it != self.scene.bg_item and not isinstance(it, MarginHandleItem)
         ]
-        if shift_held or (selected and all(isinstance(it, CustomTextItem) for it in selected)):
+        if (
+            shift_held
+            or (selected and all(isinstance(it, CustomTextItem) for it in selected))
+            or (not selected and self.scene.current_tool == "text")
+        ):
             self._apply_text_color_value(color)
             self.show_toast(f"文字色を {color.name().upper()} に変更しました", 1200)
         else:
@@ -444,10 +673,14 @@ class CanvasOpsMixin:
             self.show_toast(f"スポイト: 線/枠色に {color.name().upper()} を取得しました", 2000)
         self.set_tool(self._prev_tool_before_eyedropper or "select")
     def _apply_pen_color_value(self, color):
-        self.scene.current_pen_color = QColor(color)
+        qc = QColor(color)
+        if not qc.isValid():
+            return False
+        self._commit_pending_property_state()
+        self.scene.current_pen_color = qc
         self.update_color_icons()
         changed = False
-        for item in self.scene.selectedItems():
+        for item, is_pending in self._property_target_items():
             if isinstance(
                 item,
                 (
@@ -463,99 +696,231 @@ class CanvasOpsMixin:
                     MagnifierItem,
                 ),
             ):
-                pen = QPen(item.pen())
-                pen.setColor(color)
-                item.setPen(pen)
-                changed = True
-            elif isinstance(item, CustomTextItem):
-                if item.pen().style() != Qt.PenStyle.NoPen:
+                if item.pen().color().rgba() != qc.rgba():
                     pen = QPen(item.pen())
-                    pen.setColor(color)
+                    pen.setColor(qc)
                     item.setPen(pen)
-                    changed = True
+                    if not is_pending:
+                        changed = True
+            elif isinstance(item, CustomTextItem):
+                if item.pen().style() != Qt.PenStyle.NoPen and item.pen().color().rgba() != qc.rgba():
+                    pen = QPen(item.pen())
+                    pen.setColor(qc)
+                    item.setPen(pen)
+                    if not is_pending:
+                        changed = True
             elif isinstance(item, (NumberStampItem, LabelStampItem)):
-                item.setBgColor(color)
-                changed = True
+                if item.bg_color().rgba() != qc.rgba():
+                    item.setBgColor(qc)
+                    if not is_pending:
+                        changed = True
         if changed:
             self.scene.has_unsaved_changes = True
             self.scene.save_state()
+        return changed
     def _apply_text_color_value(self, color):
-        self.scene.current_text_color = QColor(color)
+        qc = QColor(color)
+        if not qc.isValid():
+            return False
+        self._commit_pending_property_state()
+        self.scene.current_text_color = qc
         self.update_color_icons()
         changed = False
-        for item in self.scene.selectedItems():
+        for item, is_pending in self._property_target_items():
             if isinstance(item, (CustomTextItem, CalloutItem)):
-                item.setDefaultTextColor(color)
-                changed = True
+                if item.defaultTextColor().rgba() != qc.rgba():
+                    item.setDefaultTextColor(qc)
+                    if not is_pending:
+                        changed = True
             elif isinstance(item, (NumberStampItem, LabelStampItem)):
-                item.setTextColor(color)
-                changed = True
+                if item.text_color().rgba() != qc.rgba():
+                    item.setTextColor(qc)
+                    if not is_pending:
+                        changed = True
         if changed:
             self.scene.has_unsaved_changes = True
             self.scene.save_state()
+        return changed
     def _apply_brush_color_value(self, color, enable_fill_if_needed=False):
-        self.scene.current_brush_color = QColor(color)
+        qc = QColor(color)
+        if not qc.isValid():
+            return False
+        self._commit_pending_property_state()
+        self.scene.current_brush_color = qc
+        fill_toggled = False
         if enable_fill_if_needed and not self.scene.use_fill:
             self.scene.current_fill_mode = 1
             self.fill_combo.blockSignals(True)
             self.fill_combo.setCurrentIndex(1)
             self.fill_combo.blockSignals(False)
+            fill_toggled = True
         self.update_color_icons()
+        if fill_toggled and self.scene.current_tool == "text":
+            self._update_context_toolbar()
+        new_brush = self.scene.get_current_brush()
         changed = False
-        for item in self.scene.selectedItems():
+        for item, is_pending in self._property_target_items():
             if (
                 isinstance(item, (CustomRectItem, CustomEllipseItem, CustomPolygonItem, CustomPathItem, CustomTextItem, CalloutItem))
                 and (item.brush().style() != Qt.BrushStyle.NoBrush or self.scene.use_fill)
             ):
-                item.setBrush(self.scene.get_current_brush())
-                changed = True
+                cur_brush = item.brush()
+                if cur_brush.style() != new_brush.style() or cur_brush.color().rgba() != new_brush.color().rgba():
+                    item.setBrush(new_brush)
+                    if not is_pending:
+                        changed = True
         if changed:
             self.scene.has_unsaved_changes = True
             self.scene.save_state()
+        return changed
+    def _set_favorite_colors(self, fav_list):
+        self.favorite_colors = self._normalize_color_hex_list(fav_list)
+        self._update_app_settings({"favorite_colors": list(self.favorite_colors)})
+
+    def _record_recent_color(self, color):
+        qc = QColor(color)
+        if not qc.isValid():
+            return
+        hx = color_to_hex(qc)
+        norm = hx.upper()
+        cur = list(getattr(self, "recent_colors", []))
+        updated = [hx, *[x for x in cur if x.upper() != norm]][:MAX_RECENT_COLORS]
+        self.recent_colors = updated
+        self._update_app_settings({"recent_colors": list(updated)})
+
+    def _pick_app_color(self, initial_color, title="色を選択", *, target_label="", target_desc=""):
+        """単一対象向けの日本語シンプル色選択ダイアログを開く"""
+        used = []
+        if self.scene is not None:
+            used = [
+                ("線/枠色", self.scene.current_pen_color),
+                ("文字色", self.scene.current_text_color),
+                ("背景/塗色", self.scene.current_brush_color),
+            ]
+        color = pick_color_simple(
+            self,
+            initial_color,
+            title=title,
+            target_label=target_label,
+            target_desc=target_desc,
+            used_colors=used,
+            recent_colors=getattr(self, "recent_colors", []),
+            favorite_colors=getattr(self, "favorite_colors", []),
+            on_favorites_changed=self._set_favorite_colors,
+        )
+        if color is not None and color.isValid():
+            self._record_recent_color(color)
+            return color
+        return QColor()
+
+    def _open_role_color_dialog(self, initial_role):
+        """線・枠色 / 文字色 / 背景・塗色を1画面で明示切替しながら変更できる色選択ダイアログを開く"""
+        roles = [
+            {
+                "key": "pen",
+                "label": "線・枠の色",
+                "desc": "矢印・直線・図形の枠線・吹き出しの枠・スタンプ背景の色が変わります",
+                "color": self.scene.current_pen_color,
+            },
+            {
+                "key": "text",
+                "label": "文字の色",
+                "desc": "テキスト・吹き出しの文字・スタンプ文字の色が変わります",
+                "color": self.scene.current_text_color,
+            },
+            {
+                "key": "brush",
+                "label": "背景・塗色",
+                "desc": "図形や吹き出しの中・文字の背景・余白の塗りつぶし色が変わります",
+                "color": self.scene.current_brush_color,
+            },
+        ]
+        dlg = SimpleColorDialog(
+            parent=self,
+            title="色の変更（線・枠 / 文字 / 背景・塗色）",
+            roles=roles,
+            initial_role=initial_role,
+            recent_colors=getattr(self, "recent_colors", []),
+            favorite_colors=getattr(self, "favorite_colors", []),
+            on_favorites_changed=self._set_favorite_colors,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        changed = dlg.get_changed_roles()
+        if not changed:
+            active_key = dlg.active_role_key()
+            active_col = dlg.selected_color()
+            applied = False
+            if active_key == "pen":
+                applied = self._apply_pen_color_value(active_col)
+            elif active_key == "text":
+                applied = self._apply_text_color_value(active_col)
+            elif active_key == "brush":
+                applied = self._apply_brush_color_value(active_col, enable_fill_if_needed=True)
+            if applied:
+                self._record_recent_color(active_col)
+            return
+        for role_key, col in changed.items():
+            self._record_recent_color(col)
+            if role_key == "pen":
+                self._apply_pen_color_value(col)
+            elif role_key == "text":
+                self._apply_text_color_value(col)
+            elif role_key == "brush":
+                self._apply_brush_color_value(col, enable_fill_if_needed=True)
+
     def choose_pen_color(self):
         """線や枠・スタンプの色を変更"""
-        color = QColorDialog.getColor(
-            self.scene.current_pen_color, self, "線・枠の色を選択",
-            QColorDialog.ColorDialogOption.ShowAlphaChannel
-        )
-        if color.isValid():
-            self._apply_pen_color_value(color)
+        self._open_role_color_dialog("pen")
+
     def choose_text_color(self):
         """文字の色を変更"""
-        color = QColorDialog.getColor(
-            self.scene.current_text_color, self, "文字の色を選択",
-            QColorDialog.ColorDialogOption.ShowAlphaChannel
-        )
-        if color.isValid():
-            self._apply_text_color_value(color)
+        self._open_role_color_dialog("text")
+
     def choose_brush_color(self):
         """背景や塗りつぶしの色を変更"""
-        color = QColorDialog.getColor(
-            self.scene.current_brush_color, self, "背景・塗りつぶしの色を選択",
-            QColorDialog.ColorDialogOption.ShowAlphaChannel
-        )
-        if color.isValid():
-            self._apply_brush_color_value(color)
+        self._open_role_color_dialog("brush")
     def change_fill_mode(self, index):
         """透過モード・塗りつぶしモード・半透明塗りを切り替え"""
+        self._commit_pending_property_state()
         self.scene.current_fill_mode = index
         brush = self.scene.get_current_brush()
         changed = False
-        for item in self.scene.selectedItems():
+        for item, is_pending in self._property_target_items():
             if isinstance(item, (CustomRectItem, CustomEllipseItem, CustomPolygonItem, CustomPathItem, CalloutItem)):
-                item.setBrush(brush)
-                changed = True
+                cur_b = item.brush()
+                if cur_b.style() != brush.style() or cur_b.color().rgba() != brush.color().rgba():
+                    item.setBrush(brush)
+                    if not is_pending:
+                        changed = True
             elif isinstance(item, CustomTextItem):
+                cur_b = item.brush()
+                item_changed = cur_b.style() != brush.style() or cur_b.color().rgba() != brush.color().rgba()
                 item.setBrush(brush)
                 if self.scene.use_fill:
                     pen = QPen(self.scene.current_pen_color)
                     pen.setWidthF(self.scene.pen_width)
                     pen.setStyle(self.scene.current_pen_style)
-                    item.setPen(pen)
                 else:
-                    item.setPen(QPen(Qt.PenStyle.NoPen))
-                changed = True
+                    pen = QPen(Qt.PenStyle.NoPen)
+                cur_p = item.pen()
+                pen_diff = (
+                    cur_p.style() != pen.style()
+                    or (
+                        pen.style() != Qt.PenStyle.NoPen
+                        and (
+                            cur_p.color().rgba() != pen.color().rgba()
+                            or abs(cur_p.widthF() - pen.widthF()) > 1e-6
+                        )
+                    )
+                )
+                if pen_diff:
+                    item.setPen(pen)
+                    item_changed = True
+                if item_changed and not is_pending:
+                    changed = True
 
+        self._update_context_toolbar()
         if changed:
             self.scene.has_unsaved_changes = True
             self.scene.save_state()
@@ -582,7 +947,7 @@ class CanvasOpsMixin:
         """図形や線の太さ（枠線）を更新（手入力時はUndo履歴をデバウンス）"""
         self.scene.pen_width = value
         changed = False
-        for item in self.scene.selectedItems():
+        for item, is_pending in self._property_target_items():
             if isinstance(
                 item,
                 (
@@ -598,19 +963,23 @@ class CanvasOpsMixin:
                     MagnifierItem,
                 ),
             ):
-                pen = QPen(item.pen())
-                pen.setWidthF(value)
-                item.setPen(pen)
-                changed = True
-            elif isinstance(item, CustomTextItem):
-                if item.pen().style() != Qt.PenStyle.NoPen:
+                if abs(item.pen().widthF() - value) > 1e-6:
                     pen = QPen(item.pen())
                     pen.setWidthF(value)
                     item.setPen(pen)
-                    changed = True
+                    if not is_pending:
+                        changed = True
+            elif isinstance(item, CustomTextItem):
+                if item.pen().style() != Qt.PenStyle.NoPen and abs(item.pen().widthF() - value) > 1e-6:
+                    pen = QPen(item.pen())
+                    pen.setWidthF(value)
+                    item.setPen(pen)
+                    if not is_pending:
+                        changed = True
         if changed:
             self._pending_property_commit = True
             self._pen_width_save_timer.start()
+            self.scene.invalidate_handles()
     def change_font_size_text(self, text):
         """文字サイズ（テキスト）用コンボボックスの変更ハンドラ"""
         try:
@@ -624,12 +993,16 @@ class CanvasOpsMixin:
         """テキスト・吹き出しのフォントサイズを更新（図形の太さとは独立）"""
         self.scene.current_font_size = value
         changed = False
-        for item in self.scene.selectedItems():
+        for item, is_pending in self._property_target_items():
             if isinstance(item, (CustomTextItem, CalloutItem)):
                 font = item.font()
-                font.setPointSizeF(value)
-                item.setFont(font)
-                changed = True
+                if abs(font.pointSizeF() - value) > 1e-6:
+                    font.setPointSizeF(value)
+                    item.setFont(font)
+                    if isinstance(item, CalloutItem) and not item.is_manual_box_size():
+                        item.fit_box_to_text()
+                    if not is_pending:
+                        changed = True
         if changed:
             self._pending_property_commit = True
             self._pen_width_save_timer.start()
@@ -638,8 +1011,7 @@ class CanvasOpsMixin:
         """外部画像またはPDFページを注釈としてキャンバスの中に挿入する"""
         default_dir = self.current_dir if self.current_dir else os.path.expanduser("~")
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "挿入する画像またはPDFを選択", default_dir,
-            "Images/PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf)"
+            self, "挿入する画像またはPDFを選択", default_dir, FILE_DIALOG_IMAGE_PDF_FILTER
         )
         if file_path:
             self._insert_image_from_path(file_path)
@@ -676,9 +1048,7 @@ class CanvasOpsMixin:
                 finally:
                     doc.close()
             else:
-                reader = QImageReader(file_path)
-                reader.setAutoTransform(True)
-                image = reader.read()
+                image = load_qimage_any(file_path, page_index=0)
                 if not image.isNull():
                     pixmap = QPixmap.fromImage(image)
 
@@ -902,9 +1272,7 @@ class CanvasOpsMixin:
                 return render_pdf_page_to_pixmap(doc.load_page(page_num))
             finally:
                 doc.close()
-        reader = QImageReader(file_path)
-        reader.setAutoTransform(True)
-        img = reader.read()
+        img = load_qimage_any(file_path, page_index=0)
         return QPixmap.fromImage(img) if not img.isNull() else QPixmap()
     def stitch_canvas_image(self):
         """現在のキャンバスにもう1枚の画像を左右または上下に並べて連結する（Undo完全対応）"""

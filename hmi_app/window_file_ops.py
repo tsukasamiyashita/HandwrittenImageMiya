@@ -8,9 +8,10 @@ import sys
 import tempfile
 import time
 from PyQt6.QtCore import QRectF, Qt
-from PyQt6.QtGui import QGuiApplication, QImage, QImageReader, QPixmap
+from PyQt6.QtGui import QGuiApplication, QImage, QPixmap
 from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QLineEdit, QMessageBox
-from hmi_app.constants import APP_NAME, SUPPORTED_OPEN_EXTS
+from hmi_app.constants import APP_NAME, FILE_DIALOG_OPEN_FILTER, SUPPORTED_OPEN_EXTS
+from hmi_app.image_io import load_qimage_with_page_count, save_qimage_any_atomic
 from hmi_app.helpers import (
     _calc_pdf_page_pixel_size,
     _get_pymupdf,
@@ -22,6 +23,7 @@ from hmi_app.helpers import (
     render_pdf_page_to_pixmap,
 )
 from hmi_app.dialogs import NewCanvasDialog
+from hmi_app.file_tools import FileToolsDialog, SUPPORTED_TOOL_EXTS
 from hmi_app.save_options import (
     SAVE_FORMAT_OPTIONS,
     SaveOptionsDialog,
@@ -109,32 +111,32 @@ class FileOpsMixin:
             btn_text = "🔒 上書き禁止中"
             tip_text = "上書き禁止中: 元のファイルへの上書きは禁止されています（クリックで許可に切替 / 右「▾」で初期設定変更）"
             tb_style = (
-                "QToolButton { background-color: #C62828; border: 1px solid #991B1B; border-radius: 5px; "
-                "color: #FFFFFF; font-size: 9pt; font-weight: bold; padding: 3px 20px 3px 7px; min-height: 20px; }"
+                "QToolButton { background-color: #C62828; border: 1px solid #991B1B; border-radius: 4px; "
+                "color: #FFFFFF; font-size: 8.5pt; font-weight: bold; padding: 1px 18px 1px 6px; min-height: 18px; }"
                 "QToolButton:hover { background-color: #B71C1C; border-color: #7F1D1D; }"
-                "QToolButton::menu-button { width: 16px; border-left: 1px solid rgba(255, 255, 255, 0.38); "
-                "border-top-right-radius: 5px; border-bottom-right-radius: 5px; }"
+                "QToolButton::menu-button { width: 15px; border-left: 1px solid rgba(255, 255, 255, 0.38); "
+                "border-top-right-radius: 4px; border-bottom-right-radius: 4px; }"
                 "QToolButton::menu-button:hover { background-color: rgba(255, 255, 255, 0.22); }"
             )
             sb_style = (
                 "QToolButton { background-color: #FDECEA; border: 1px solid #E57373; border-radius: 3px; "
-                "color: #B71C1C; font-size: 8.5pt; font-weight: bold; padding: 1px 7px; min-height: 18px; }"
+                "color: #B71C1C; font-size: 8pt; font-weight: bold; padding: 0px 6px; min-height: 15px; }"
                 "QToolButton:hover { background-color: #FADBD8; border-color: #C62828; }"
             )
         else:
             btn_text = "🔓 上書き可"
             tip_text = "上書き許可中: Ctrl+S等で上書き保存できます（クリックでこのタブを上書き禁止 / 右「▾」で初期設定変更）"
             tb_style = (
-                "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; border-radius: 5px; "
-                "color: #4A5568; font-size: 9pt; font-weight: normal; padding: 3px 20px 3px 7px; min-height: 20px; }"
+                "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; border-radius: 4px; "
+                "color: #4A5568; font-size: 8.5pt; font-weight: normal; padding: 1px 18px 1px 6px; min-height: 18px; }"
                 "QToolButton:hover { background-color: #E8F1FA; border-color: #8FB5DE; color: #1B2430; }"
-                "QToolButton::menu-button { width: 16px; border-left: 1px solid #D0D7DE; "
-                "border-top-right-radius: 5px; border-bottom-right-radius: 5px; }"
+                "QToolButton::menu-button { width: 15px; border-left: 1px solid #D0D7DE; "
+                "border-top-right-radius: 4px; border-bottom-right-radius: 4px; }"
                 "QToolButton::menu-button:hover { background-color: rgba(0, 95, 184, 0.14); }"
             )
             sb_style = (
                 "QToolButton { background-color: #F6F8FA; border: 1px solid #D0D7DE; border-radius: 3px; "
-                "color: #57606A; font-size: 8.5pt; font-weight: normal; padding: 1px 7px; min-height: 18px; }"
+                "color: #57606A; font-size: 8pt; font-weight: normal; padding: 0px 6px; min-height: 15px; }"
                 "QToolButton:hover { background-color: #E8F1FA; border-color: #8FB5DE; color: #1B2430; }"
             )
 
@@ -316,10 +318,7 @@ class FileOpsMixin:
     def open_file(self):
         default_dir = self.current_dir if self.current_dir else os.path.expanduser("~")
         file_paths, _ = QFileDialog.getOpenFileNames(
-            self, "ファイルを開く（複数選択可）", default_dir,
-            "Supported Files (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf *.hwi);;"
-            "Images/PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf);;"
-            "HandwrittenImage Projects (*.hwi)"
+            self, "ファイルを開く（複数選択可）", default_dir, FILE_DIALOG_OPEN_FILTER
         )
         if file_paths:
             for file_path in sorted(file_paths, key=_natural_sort_key):
@@ -483,11 +482,9 @@ class FileOpsMixin:
                             doc.close()
 
             else:
-                reader = QImageReader(file_path)
-                reader.setAutoTransform(True)
-                image = reader.read()
+                image, tif_pages = load_qimage_with_page_count(file_path, page_index=0)
                 if image.isNull():
-                    QMessageBox.warning(self, "エラー", f"画像の読み込みに失敗しました。\n{reader.errorString()}")
+                    QMessageBox.warning(self, "エラー", "画像の読み込みに失敗しました。")
                     self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
                     return
                 self._close_current_pdf()
@@ -501,6 +498,11 @@ class FileOpsMixin:
                 self.scene.set_background(QPixmap.fromImage(image))
                 self.fit_to_view()
                 self._finalize_opened_document(file_path)
+                if tif_pages > 1:
+                    self.show_toast(
+                        f"全{tif_pages}ページのTIFFの先頭を表示しました（全頁処理は「回転/分割/結合」をご利用ください）",
+                        3800,
+                    )
 
         except Exception as e:
             self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
@@ -802,6 +804,66 @@ class FileOpsMixin:
             self._reveal_file_in_explorer(file_path)
         return bool(saved_ok)
 
+    def open_file_tools_dialog(self, initial_tab=None):
+        """PDF・JPEG・画像ファイルの回転・反転・分割・抽出・並べ替え・結合・変換ダイアログを開く"""
+        open_entries = []
+        for tab in self._content_tabs():
+            fp = tab.current_file_path
+            if fp and os.path.exists(fp) and os.path.splitext(fp)[1].lower() in SUPPORTED_TOOL_EXTS:
+                open_entries.append(os.path.abspath(fp))
+
+        active_fp = self.current_file_path if (self.current_file_path and os.path.exists(self.current_file_path)) else ""
+        active_unsaved = bool(self._active_doc_tab is not None and self._active_doc_tab.has_any_unsaved_changes())
+        if initial_tab is None:
+            initial_tab = 1 if (active_fp and os.path.splitext(active_fp)[1].lower() == ".pdf") else 0
+
+        closed_pdf_tabs = {}  # norm_path -> [(tab, keep_page, was_cont)]
+
+        def _is_protected(target_path):
+            return self._find_overwrite_protected_tab(target_path) is not None
+
+        def _prepare_overwrite(target_path):
+            norm = os.path.normcase(os.path.abspath(target_path))
+            matches = []
+            for tab in self._content_tabs():
+                if (
+                    tab.current_pdf_doc is not None
+                    and tab.current_file_path
+                    and os.path.normcase(os.path.abspath(tab.current_file_path)) == norm
+                ):
+                    matches.append((tab, tab.current_pdf_page, tab.is_continuous_active))
+                    with contextlib.suppress(Exception):
+                        tab.current_pdf_doc.close()
+                    tab.current_pdf_doc = None
+            if matches:
+                closed_pdf_tabs[norm] = matches
+
+        def _refresh_open_tabs(target_path):
+            norm = os.path.normcase(os.path.abspath(target_path))
+            entries = closed_pdf_tabs.pop(norm, None)
+            if not entries:
+                return
+            pdf_mod = _get_pymupdf()
+            for tab, keep_page, was_cont in entries:
+                if os.path.exists(target_path):
+                    with contextlib.suppress(Exception):
+                        tab.current_pdf_doc = pdf_mod.open(target_path)
+                        tab.current_pdf_page = max(0, min(keep_page, len(tab.current_pdf_doc) - 1))
+                        self._refresh_reopened_pdf_tab(tab, was_cont)
+
+        dlg = FileToolsDialog(
+            self,
+            initial_tab=initial_tab,
+            open_file_entries=open_entries,
+            active_file_path=active_fp,
+            active_has_unsaved=active_unsaved,
+            is_protected_fn=_is_protected,
+            prepare_overwrite_cb=_prepare_overwrite,
+            refresh_open_tabs_cb=_refresh_open_tabs,
+            open_result_cb=lambda p: self.open_file_path(p, skip_confirm=True),
+        )
+        dlg.exec()
+
     def save_file_as(self, adjust_size=False):
         """名前を付けて保存（adjust_size=True 時は容量設定を先に表示する専用フローを実行）"""
         if adjust_size:
@@ -992,15 +1054,17 @@ class FileOpsMixin:
             scale_pct=opts["scale_pct"],
             grayscale=opts["grayscale"],
         )
-        if save_ext in (".jpg", ".jpeg"):
+        ext_l = str(save_ext or "").lower()
+        if ext_l in (".webp", ".avif", ".tif", ".tiff", ".heic", ".heif", ".jfif"):
+            save_qimage_any_atomic(out_img, file_path, ext_l, jpeg_quality=opts["jpeg_quality"])
+            return True
+        if ext_l in (".jpg", ".jpeg"):
             fmt, quality = "JPEG", opts["jpeg_quality"]
-        elif save_ext == ".png":
+        elif ext_l == ".png":
             fmt, quality = "PNG", (0 if opts["png_max_compress"] else -1)
-        elif save_ext == ".bmp":
+        elif ext_l == ".bmp":
             fmt, quality = "BMP", -1
-        elif save_ext == ".webp":
-            fmt, quality = "WEBP", opts["jpeg_quality"]
-        elif save_ext == ".gif":
+        elif ext_l == ".gif":
             fmt, quality = "GIF", -1
         else:
             fmt, quality = None, -1

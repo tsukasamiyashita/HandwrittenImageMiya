@@ -49,6 +49,7 @@ class ArrowItem(CustomLineItem):
         super().setLine(*args)
 
     def setPen(self, pen):
+        self.prepareGeometryChange()
         self._cached_head_polys = None
         self._cached_head_pen = None
         super().setPen(pen)
@@ -315,7 +316,7 @@ class CustomTextItem(QGraphicsTextItem):
         return self._bg_brush
 
     def setBrush(self, brush):
-        self._bg_brush = brush
+        self._bg_brush = QBrush(brush)
         self.update()
 
     def pen(self):
@@ -323,7 +324,7 @@ class CustomTextItem(QGraphicsTextItem):
 
     def setPen(self, pen):
         self.prepareGeometryChange()
-        self._border_pen = pen
+        self._border_pen = QPen(pen)
         self.update()
 
     def paint(self, painter, option, widget):

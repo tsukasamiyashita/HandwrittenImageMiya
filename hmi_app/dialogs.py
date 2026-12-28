@@ -4,8 +4,9 @@ import contextlib
 import os
 from PyQt6.QtCore import QRect, QRectF, QSize, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PyQt6.QtWidgets import QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QSpinBox, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout, QWidget
-from hmi_app.constants import APP_NAME, APP_VERSION, DEFAULT_FONT_FAMILY, PROJECT_FORMAT_VERSION, QUICK_TEXT_TEMPLATES
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QSpinBox, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout, QWidget
+from hmi_app.color_picker import pick_color_simple
+from hmi_app.constants import APP_NAME, APP_VERSION, DEFAULT_FONT_FAMILY, FILE_DIALOG_IMAGE_PDF_FILTER, PROJECT_FORMAT_VERSION, QUICK_TEXT_TEMPLATES
 from hmi_app.helpers import _is_qt_alive, create_color_icon, find_readme_path, render_pdf_page_to_pixmap, resource_path
 
 
@@ -72,10 +73,23 @@ class NewCanvasDialog(QDialog):
             self.height_spin.setValue(h)
 
     def _choose_color(self):
-        color = QColorDialog.getColor(
-            self.bg_color, self, "キャンバスの背景色を選択",
-            QColorDialog.ColorDialogOption.ShowAlphaChannel
-        )
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "_pick_app_color"):
+            color = parent._pick_app_color(
+                self.bg_color,
+                "新規キャンバスの背景色を選択",
+                target_label="新規キャンバスの背景色",
+                target_desc="新しく作成する白紙キャンバスの背景の色が変わります",
+            )
+        else:
+            picked = pick_color_simple(
+                self,
+                self.bg_color,
+                title="新規キャンバスの背景色を選択",
+                target_label="新規キャンバスの背景色",
+                target_desc="新しく作成する白紙キャンバスの背景の色が変わります",
+            )
+            color = picked if picked is not None else QColor()
         if color.isValid():
             self.bg_color = color
             self.color_btn.setIcon(create_color_icon(self.bg_color, 16))
@@ -359,7 +373,7 @@ class StitchImageDialog(QDialog):
             self,
             "連結する画像またはPDFを選択",
             self._default_dir,
-            "Images/PDF (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.pdf)",
+            FILE_DIALOG_IMAGE_PDF_FILTER,
         )
         if path:
             self._selected_path = path
@@ -692,12 +706,13 @@ class AboutDialog(QDialog):
                 ✨ {APP_VERSION} の主なハイライト
               </div>
               <table width="100%" cellpadding="3" cellspacing="0">
-                <tr><td width="24" valign="top">🖨️</td><td><b>印刷 ＆ 印刷プレビュー対応</b>：用紙サイズ・向き自動判定・余白・拡大縮小・ページ指定・全タブ一括印刷をライブプレビュー付きで快適に操作可能</td></tr>
+                <tr><td width="24" valign="top">🗂️</td><td><b>PDF・画像の回転 / 分割 / 結合・変換</b>：複数ファイルのPDF結合・画像連結、PDFページ分割・抽出・並べ替え・回転、一括回転・反転・形式変換に対応</td></tr>
+                <tr><td valign="top">📱</td><td><b>幅広いファイル形式に対応</b>：iPhone標準の HEIC / HEIF、AVIF、WebP、TIFF（複数ページ対応）、JFIF、ICO、SVG を含む主要形式の読み書きに対応</td></tr>
+                <tr><td valign="top">📉</td><td><b>容量を変更して保存</b>：形式・画質・解像度・目標容量を先に設定し、容量入りファイル名で保存後にエクスプローラーで表示</td></tr>
+                <tr><td valign="top">🖨️</td><td><b>印刷 ＆ 印刷プレビュー対応</b>：用紙サイズ・向き自動判定・余白・拡大縮小・ページ指定・全タブ一括印刷をライブプレビュー付きで快適に操作可能</td></tr>
                 <tr><td valign="top">✨</td><td><b>滑らかな背景表示 ＆ 安定性向上</b>：縮小/拡大時の背景補間を改善し、画像連結・PDF保存・描画リソース管理を強化</td></tr>
                 <tr><td valign="top">🔒</td><td><b>上書き保護機能 ＆ 状態バッジ</b>：PDF・画像・.hwi の初期上書き保護を個別設定でき、赤色バッジやタブ🔒で一目で保護状態を確認可能</td></tr>
                 <tr><td valign="top">⚡</td><td><b>高速化 ＆ 複数ページPDF対応</b>：連続スクロール二分探索・描画キャッシュ・サムネイル・タブ並べ替えに対応</td></tr>
-                <tr><td valign="top">⚙️</td><td><b>設定の保存ボタン対応</b>：ツールバー右端等からアプリと同じフォルダへ専用JSON保存</td></tr>
-                <tr><td valign="top">📸</td><td><b>画面撮影 ＆ ワンクリック画像コピー</b>：マルチモニター対応、撮って即チャット貼付</td></tr>
               </table>
               <hr style="border: none; border-top: 1px solid #E5E9EF; margin: 8px 0;">
               <div style="color: #666666; font-size: 8pt;">
@@ -767,7 +782,7 @@ class HelpCenterDialog(QDialog):
             [
                 ("💬 吹き出し", "B", "指したい場所からコメントを置きたい場所へドラッグ→文字入力で、矢印しっぽ付き吹き出しを1発作成。オレンジ丸ハンドルで先端だけ動かせます。"),
                 ("🔤 文字入力", "T", "定型文ボタン・入力履歴・Ctrl+Enter即確定に対応。「見やすい背景・枠を付ける」にチェックすれば背景写真の上でもくっきり読めます。"),
-                ("🎨 8色クイックカラー", "左/右クリック", "ツールバー上段の8色から1クリックで色変更。左クリックで線/枠色（文字選択中は文字色）、Shift+左で文字色、右クリックで背景/塗色が変わります。"),
+                ("🎨 8色クイックカラー ＆ 色選択", "左/右クリック", "ツールバー上段の8色から1クリックで色変更（左: 線/枠色、Shift+左: 文字色、右: 背景/塗色）。さらに「線/枠色」「文字色」「背景/塗色」を押すと日本語のシンプルな色選択画面が開き、整理された48色・今使っている色・最近使った色・お気に入り（右クリック削除可）・色コード・不透明度から同じ色をすぐ揃えられ、「自由に色を作る」タブから細かい色も自在に作成できます。"),
                 ("💉 スポイト", "I", "画像上の任意の色を吸い取ります。左クリックで線/枠色、右クリック（またはShift+左クリック）で背景/塗色へセットします。"),
                 ("✂️ 切り抜き", "C", "必要な部分だけをドラッグ選択し、Enterキー・ダブルクリック・下部ボタンでトリミングします。既存注釈も自動で位置補正されます。"),
                 ("⏹️ 余白調整", "ドラッグ", "周囲の青いバーを外へドラッグすると余白が広がり、広げた余白は内へドラッグして削れます（元画像自体は保護されます）。"),
@@ -784,6 +799,7 @@ class HelpCenterDialog(QDialog):
                 ("📦 プロジェクト保存 (.hwi)", "Ctrl+P", "すべての注釈を動かせる状態のまま高速保存します。複数ページPDFを開いている場合も全ページ分の注釈を丸ごと保存・再開できます。"),
                 ("📑 全タブをまとめて保存", "Ctrl+Shift+P", "開いている全タブを1つのPDF（閲覧・共有用）または1つの.hwi（全タブと注釈をそのまま復元できる編集用）にまとめて名前を付けて保存できます。"),
                 ("🖨️ 印刷 / 印刷プレビュー", "Ctrl+Alt+P", "ツールバーの「🖨️ 印刷」または「ファイル」メニューからライブ印刷プレビュー画面を開き、そのままプリンター選択・部数・カラー/白黒・両面印刷・PDF出力まで完結できます。縦と横のページが混在していても「向きが違うページを自動で90°回転して収める」（初期ON）により、どのプリンターでも用紙いっぱいに揃えて印刷できます（Windows 11標準の印刷画面側にはOS仕様上プレビューが表示されないため、通常はこの画面から直接「印刷を実行」してください）。"),
+                ("🗂️ 回転 / 分割 / 結合 / 変換", "ツールバー / ファイルメニュー", "「🗂️ 回転/分割/結合」画面から3つの機能が使えます。(1) 結合・連結: 複数のPDF・画像（HEIC/HEIF/AVIF/WebP/TIFF/JFIF/ICO/SVG含む）を順序・ページ範囲・回転・反転付きで1つのPDF（劣化なし）や縦/横1枚の画像へ結合。(2) PDF分割・抽出・整理: サムネイルを見ながらページごとの回転・順序入替・逆順・削除を行い、1ページずつ分割・指定枚数ごと分割・範囲/選択抽出・整理後PDF保存・画像書き出しを実行。(3) 一括回転・反転・変換: 複数ファイルをまとめて回転・反転・形式変換（PDF / JPG / PNG / WebP / TIFF / AVIF / HEIC / BMP）します（GIF/ICO/SVG維持はPNGで保存）。"),
             ],
         ),
     ]

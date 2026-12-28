@@ -2799,27 +2799,35 @@ class AnnotationScene(QGraphicsScene):
 
     def apply_pen_style_to_selected(self, pen_style):
         self.current_pen_style = pen_style
+        targets = list(self.selectedItems())
+        pending = self.pending_text_item
+        if pending is not None and pending.scene() is self and pending not in targets:
+            targets.append(pending)
         changed = False
-        for item in self.selectedItems():
-            if isinstance(
-                item,
-                (
-                    CustomLineItem,
-                    ArrowItem,
-                    CurvedArrowItem,
-                    CustomRectItem,
-                    CustomEllipseItem,
-                    CustomPolygonItem,
-                    CustomPathItem,
-                    CalloutItem,
-                    SpotlightItem,
-                    MagnifierItem,
-                ),
-            ) or (isinstance(item, CustomTextItem) and item.pen().style() != Qt.PenStyle.NoPen):
+        for item in targets:
+            if (
+                isinstance(
+                    item,
+                    (
+                        CustomLineItem,
+                        ArrowItem,
+                        CurvedArrowItem,
+                        CustomRectItem,
+                        CustomEllipseItem,
+                        CustomPolygonItem,
+                        CustomPathItem,
+                        CalloutItem,
+                        SpotlightItem,
+                        MagnifierItem,
+                    ),
+                )
+                or (isinstance(item, CustomTextItem) and item.pen().style() != Qt.PenStyle.NoPen)
+            ) and item.pen().style() != pen_style:
                 pen = QPen(item.pen())
                 pen.setStyle(pen_style)
                 item.setPen(pen)
-                changed = True
+                if item is not pending:
+                    changed = True
         if changed:
             self.has_unsaved_changes = True
             self.save_state()
@@ -3061,12 +3069,19 @@ class AnnotationScene(QGraphicsScene):
         if isinstance(item, CalloutItem):
             font, ok = QFontDialog.getFont(item.font(), self.parent(), "フォントと書式を選択")
             if ok:
+                main_win = self.parent()
+                if hasattr(main_win, "_commit_pending_property_state"):
+                    main_win._commit_pending_property_state()
                 item.setFont(font)
+                if not item.is_manual_box_size():
+                    item.fit_box_to_text()
                 self.current_font_family = font.family()
                 if font.pointSizeF() > 0:
                     self.current_font_size = font.pointSizeF()
                 self.current_font_bold = font.bold()
                 self.current_font_italic = font.italic()
+                if hasattr(main_win, "_sync_toolbar_from_active_scene"):
+                    main_win._sync_toolbar_from_active_scene()
                 self.has_unsaved_changes = True
                 self.save_state()
                 self.invalidate_handles()
@@ -3075,12 +3090,17 @@ class AnnotationScene(QGraphicsScene):
         if isinstance(item, CustomTextItem):
             font, ok = QFontDialog.getFont(item.font(), self.parent(), "フォントと書式を選択")
             if ok:
+                main_win = self.parent()
+                if hasattr(main_win, "_commit_pending_property_state"):
+                    main_win._commit_pending_property_state()
                 item.setFont(font)
                 self.current_font_family = font.family()
                 if font.pointSizeF() > 0:
                     self.current_font_size = font.pointSizeF()
                 self.current_font_bold = font.bold()
                 self.current_font_italic = font.italic()
+                if hasattr(main_win, "_sync_toolbar_from_active_scene"):
+                    main_win._sync_toolbar_from_active_scene()
                 self.has_unsaved_changes = True
                 self.save_state()
                 self.invalidate_handles()

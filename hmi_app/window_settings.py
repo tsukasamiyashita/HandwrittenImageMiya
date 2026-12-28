@@ -42,7 +42,30 @@ class SettingsMixin:
             "font_italic": False,
             "label_stamp": list(STAMP_PRESETS[0]),
             "recent_files": [],
+            "recent_colors": [],
+            "favorite_colors": [],
         }
+
+    @staticmethod
+    def _normalize_color_hex_list(raw_list, max_count=12):
+        if not isinstance(raw_list, list):
+            return []
+        out = []
+        seen = set()
+        for item in raw_list:
+            if not isinstance(item, str):
+                continue
+            col = hex_to_color(item)
+            if not col.isValid():
+                continue
+            hx = color_to_hex(col)
+            norm = hx.upper()
+            if norm not in seen:
+                seen.add(norm)
+                out.append(hx)
+            if len(out) >= max_count:
+                break
+        return out
     def _sanitize_settings_dict(self, raw_data):
         """読み込んだJSON辞書を厳格に型・範囲検証し、安全な設定値のみを抽出する"""
         if not isinstance(raw_data, dict):
@@ -77,6 +100,10 @@ class SettingsMixin:
                 col = hex_to_color(val)
                 if col.isValid():
                     cleaned[color_key] = color_to_hex(col)
+
+        for list_key in ("recent_colors", "favorite_colors"):
+            if isinstance(raw_data.get(list_key), list):
+                cleaned[list_key] = self._normalize_color_hex_list(raw_data[list_key])
 
         fill_mode = raw_data.get("fill_mode")
         if _is_strict_int(fill_mode) and fill_mode in (0, 1, 2):
@@ -237,8 +264,8 @@ class SettingsMixin:
             tip = f"{base_tip}\n（未保存の設定変更があります）"
             style = (
                 "QToolButton { background-color: #EBF4FC; border: 1px solid #005FB8; "
-                "border-radius: 3px; color: #005FB8; font-size: 8.5pt; font-weight: bold; "
-                "padding: 1px 7px; min-height: 18px; }"
+                "border-radius: 3px; color: #005FB8; font-size: 8pt; font-weight: bold; "
+                "padding: 0px 6px; min-height: 15px; }"
                 "QToolButton:hover { background-color: #DCEBFA; border-color: #004A94; color: #004A94; }"
             )
         else:
@@ -247,7 +274,7 @@ class SettingsMixin:
             tip = base_tip
             style = (
                 "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; "
-                "border-radius: 3px; color: #163B65; font-size: 8.5pt; padding: 1px 7px; min-height: 18px; }"
+                "border-radius: 3px; color: #163B65; font-size: 8pt; padding: 0px 6px; min-height: 15px; }"
                 "QToolButton:hover { background-color: #E3EEF9; border-color: #005FB8; color: #005FB8; }"
             )
 
@@ -298,6 +325,8 @@ class SettingsMixin:
             "image_overwrite_protected": bool(self.image_overwrite_protected),
             "hwi_overwrite_protected": bool(self.hwi_overwrite_protected),
             "recent_files": _normalize_recent_files(self.recent_files),
+            "recent_colors": self._normalize_color_hex_list(getattr(self, "recent_colors", [])),
+            "favorite_colors": self._normalize_color_hex_list(getattr(self, "favorite_colors", [])),
         })
         sc = self.scene
         if sc is not None:
@@ -345,6 +374,10 @@ class SettingsMixin:
             if "recent_files" in data:
                 self.recent_files = _normalize_recent_files(data["recent_files"])
                 self._rebuild_recent_menu()
+            if "recent_colors" in data:
+                self.recent_colors = self._normalize_color_hex_list(data["recent_colors"])
+            if "favorite_colors" in data:
+                self.favorite_colors = self._normalize_color_hex_list(data["favorite_colors"])
             if isinstance(data.get("show_quick_hint_bar"), bool):
                 self._apply_quick_hint_bar_ui(data["show_quick_hint_bar"])
 

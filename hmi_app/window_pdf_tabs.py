@@ -281,6 +281,7 @@ class PdfAndTabMixin:
                 action.setChecked(tid == sc.current_tool)
         self._sync_view_mode_for_tool(self._active_doc_tab)
         self.update_color_icons()
+        self._update_context_toolbar()
     def _sync_view_mode_for_tool(self, tab):
         """現在のツールに応じてビューのドラッグモード（ラバーバンド範囲選択等）とカーソルを同期する"""
         if tab is None or tab.view is None or tab.scene is None:

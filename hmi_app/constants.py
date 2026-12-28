@@ -6,13 +6,32 @@ from PyQt6.QtCore import Qt
 
 
 APP_NAME = "HandwrittenImageMiya"
-APP_VERSION = "v2.5.0"
+APP_VERSION = "v3.0.0"
 PROJECT_FORMAT_VERSION = "2.1.0"
 SINGLE_INSTANCE_MUTEX_NAME = f"Local\\{APP_NAME}_SingleInstance_Mutex_v1"
 SINGLE_INSTANCE_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"{APP_NAME}_SingleInstance.lock")
 DEFAULT_FONT_FAMILY = "Meiryo UI"
-SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
+SUPPORTED_IMAGE_EXTS = {
+    ".png", ".jpg", ".jpeg", ".jfif", ".bmp", ".gif", ".webp",
+    ".heic", ".heif", ".avif", ".tif", ".tiff", ".ico", ".svg", ".svgz",
+}
 SUPPORTED_OPEN_EXTS = SUPPORTED_IMAGE_EXTS | {".pdf", ".hwi"}
+IMAGE_FILTER_PATTERNS = (
+    "*.png *.jpg *.jpeg *.jfif *.bmp *.gif *.webp "
+    "*.heic *.heif *.avif *.tif *.tiff *.ico *.svg *.svgz"
+)
+FILE_DIALOG_OPEN_FILTER = (
+    f"対応ファイル ({IMAGE_FILTER_PATTERNS} *.pdf *.hwi);;"
+    f"画像/PDF ({IMAGE_FILTER_PATTERNS} *.pdf);;"
+    "iPhone・高効率画像 (*.heic *.heif *.avif *.webp);;"
+    "スキャン/TIFF (*.tif *.tiff);;"
+    "HandwrittenImage Projects (*.hwi)"
+)
+FILE_DIALOG_IMAGE_PDF_FILTER = (
+    f"画像/PDF ({IMAGE_FILTER_PATTERNS} *.pdf);;"
+    "iPhone・高効率画像 (*.heic *.heif *.avif *.webp);;"
+    "スキャン/TIFF (*.tif *.tiff)"
+)
 MAX_UNDO_STEPS = 30
 MAX_UNDO_MEMORY_BYTES = 256 * 1024 * 1024
 MAX_RECENT_FILES = 10

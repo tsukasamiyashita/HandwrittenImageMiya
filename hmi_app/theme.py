@@ -79,15 +79,15 @@ def apply_light_theme(app):
     QMenuBar {{
         background-color: {bg_toolbar};
         border-bottom: 1px solid {border_toolbar};
-        font-size: 9.5pt;
+        font-size: 8.8pt;
         color: {text_main};
-        padding: 1px 4px;
+        padding: 0px 3px;
     }}
     QMenuBar::item {{
         background-color: transparent;
-        padding: 5px 11px;
-        border-radius: 4px;
-        margin: 1px 1px;
+        padding: 3px 9px;
+        border-radius: 3px;
+        margin: 0px 1px;
     }}
     QMenuBar::item:selected {{
         background-color: {hover_bg};
@@ -126,21 +126,21 @@ def apply_light_theme(app):
     QToolBar {{
         background-color: {bg_toolbar};
         border-bottom: 1px solid {border_toolbar};
-        spacing: 2px;
-        padding: 3px 5px;
+        spacing: 1px;
+        padding: 1px 4px;
     }}
     QToolBar::separator {{
         width: 1px;
         background-color: #DCE3EC;
-        margin: 4px 4px;
+        margin: 3px 3px;
     }}
     QToolButton {{
         color: {text_main};
-        font-size: 9pt;
+        font-size: 8.5pt;
         border: 1px solid transparent;
-        border-radius: 5px;
-        padding: 3px 6px;
-        min-height: 20px;
+        border-radius: 4px;
+        padding: 1px 4px;
+        min-height: 18px;
         background-color: transparent;
     }}
     QToolButton:hover {{
@@ -168,12 +168,12 @@ def apply_light_theme(app):
     }}
     QComboBox {{
         border: 1px solid {border_toolbar};
-        border-radius: 5px;
-        padding: 2px 6px;
+        border-radius: 4px;
+        padding: 1px 5px;
         background-color: {combo_bg};
         color: {text_main};
-        font-size: 9pt;
-        min-height: 20px;
+        font-size: 8.5pt;
+        min-height: 18px;
         min-width: 48px;
     }}
     QComboBox:hover {{
@@ -196,9 +196,9 @@ def apply_light_theme(app):
     QToolBar QLabel {{
         color: #344356;
         font-weight: bold;
-        padding-left: 3px;
-        padding-right: 2px;
-        font-size: 9pt;
+        padding-left: 2px;
+        padding-right: 1px;
+        font-size: 8.5pt;
     }}
     QGraphicsView {{
         background-color: {bg_view};
@@ -208,15 +208,15 @@ def apply_light_theme(app):
         background-color: {bg_toolbar};
         color: {text_main};
         border-top: 1px solid {border_toolbar};
-        font-size: 9pt;
+        font-size: 8.2pt;
     }}
     QStatusBar::item {{
         border: none;
     }}
     QStatusBar QLabel {{
         color: {text_muted};
-        padding: 2px 8px;
-        font-size: 9pt;
+        padding: 1px 6px;
+        font-size: 8.2pt;
     }}
     QDialog, QMessageBox, QInputDialog {{
         background-color: {dialog_bg};
@@ -338,6 +338,18 @@ def apply_light_theme(app):
         border-bottom: 1px solid {combo_bg};
         margin-top: 0px;
         padding-top: 7px;
+    }}
+    QTabWidget#docTabs > QTabBar::tab {{
+        padding: 3px 10px;
+        margin-right: 2px;
+        margin-top: 1px;
+        font-size: 8.5pt;
+        border-top-left-radius: 5px;
+        border-top-right-radius: 5px;
+    }}
+    QTabWidget#docTabs > QTabBar::tab:selected {{
+        padding-top: 4px;
+        margin-top: 0px;
     }}
     QCheckBox, QRadioButton {{
         color: {text_main};
