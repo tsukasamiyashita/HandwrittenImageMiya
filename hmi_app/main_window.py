@@ -12,10 +12,11 @@ from hmi_app.dialogs import AboutDialog, ColorSwatchButton, CropActionBar, HelpC
 from hmi_app.window_canvas_ops import CanvasOpsMixin
 from hmi_app.window_file_ops import FileOpsMixin
 from hmi_app.window_pdf_tabs import PdfAndTabMixin
+from hmi_app.window_print import PrintMixin
 from hmi_app.window_settings import SettingsMixin
 
 
-class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, SettingsMixin, QMainWindow):
+class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintMixin, SettingsMixin, QMainWindow):
     TOOL_HINTS = {
         "select": "クリックで選択・移動 / ダブルクリックで文字編集 / 複数選択→右クリックで整列 / 上部緑丸で回転",
         "line": "ドラッグで描画 / Shiftで水平・垂直・45°固定 / カーブ・折れ線矢印は選択後に中央オレンジ丸で変形",
@@ -425,6 +426,15 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, Settin
         self.save_all_tabs_action.setToolTip("開いている全タブを1つのPDFまたはプロジェクト(.hwi)にまとめて保存 (Ctrl+Shift+P)")
         self.save_all_tabs_action.triggered.connect(self.save_all_tabs_as)
 
+        self.print_preview_action = QAction("🖨️ 印刷", self)
+        self.print_preview_action.setShortcut(QKeySequence("Ctrl+Alt+P"))
+        self.print_preview_action.setToolTip("ライブ印刷プレビュー画面でプリンター・部数・用紙を選んで印刷 (Ctrl+Alt+P)")
+        self.print_preview_action.triggered.connect(self.open_print_preview)
+
+        self.print_direct_action = QAction("🖨️ OSの印刷画面（詳細設定）...", self)
+        self.print_direct_action.setToolTip("Windows標準の印刷画面を開きます（OS仕様により画面内にプレビューは表示されません）")
+        self.print_direct_action.triggered.connect(self.print_document)
+
         self.save_settings_action = QAction("⚙️ 設定を保存", self)
         self.save_settings_action.setToolTip(
             f"現在の表示・移動方法・上書き保護・描画初期設定をアプリと同じ場所に保存します ({SETTINGS_FILENAME})"
@@ -556,6 +566,11 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, Settin
         self.copy_canvas_action.setShortcut(QKeySequence("Ctrl+Shift+C"))
         self.copy_canvas_action.triggered.connect(self.copy_canvas_to_clipboard)
         file_menu.addAction(self.copy_canvas_action)
+
+        file_menu.addSeparator()
+
+        file_menu.addAction(self.print_preview_action)
+        file_menu.addAction(self.print_direct_action)
 
         file_menu.addSeparator()
 
@@ -822,6 +837,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, Settin
         copy_img_toolbar_action.setToolTip("完成画像をクリップボードへコピーして即貼り付け共有 (Ctrl+Shift+C)")
         copy_img_toolbar_action.triggered.connect(self.copy_canvas_to_clipboard)
         toolbar1.addAction(copy_img_toolbar_action)
+
+        toolbar1.addAction(self.print_preview_action)
 
         toolbar1.addSeparator()
 
@@ -1265,6 +1282,10 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, Settin
         has_any_content = bool(self._content_tabs())
         if hasattr(self, "save_all_tabs_action"):
             self.save_all_tabs_action.setEnabled(has_any_content)
+        if hasattr(self, "print_preview_action"):
+            self.print_preview_action.setEnabled(has_any_content)
+        if hasattr(self, "print_direct_action"):
+            self.print_direct_action.setEnabled(has_any_content)
 
         total = self._total_page_count()
         has_multi = total > 1

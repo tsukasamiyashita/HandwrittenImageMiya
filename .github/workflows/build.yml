@@ -34,18 +34,19 @@ jobs:
         --onefile 
         --noconsole 
         --clean 
-        --name "HandwrittenImageMiya-v2.4.0" 
+        --name "HandwrittenImageMiya-v2.5.0" 
         --icon "icon.ico" 
         --add-data "README.MD;."
         --add-data "icon.ico;."
         --collect-all pymupdf 
         --hidden-import pymupdf 
         --hidden-import PyQt6 
+        --hidden-import PyQt6.QtPrintSupport 
         app.py
 
     # 完成したexeファイルをGitHub上にアップロード
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: HandwrittenImageMiya-v2.4.0
-        path: dist/HandwrittenImageMiya-v2.4.0.exe
+        name: HandwrittenImageMiya-v2.5.0
+        path: dist/HandwrittenImageMiya-v2.5.0.exe
