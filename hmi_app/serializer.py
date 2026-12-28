@@ -52,21 +52,22 @@ def deserialize_brush(data):
         brush.setStyle(Qt.BrushStyle.NoBrush)
     return brush
 
-def pixmap_to_base64(pixmap, cache=None, allow_jpeg=False):
+def pixmap_to_base64(pixmap, cache=None, allow_jpeg=False, jpeg_quality=95):
     if pixmap.isNull():
         return ""
     use_jpeg = bool(allow_jpeg and not pixmap.hasAlphaChannel())
+    q = max(20, min(95, int(jpeg_quality)))
     fmt = "JPEG" if use_jpeg else "PNG"
-    key = (pixmap.cacheKey(), fmt)
+    key = (pixmap.cacheKey(), fmt, q if use_jpeg else 0)
     if cache is not None and key in cache:
         return cache[key]
     byte_array = QByteArray()
     buffer = QBuffer(byte_array)
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)
     if use_jpeg:
-        pixmap.save(buffer, "JPEG", 95)
+        pixmap.save(buffer, "JPEG", q)
     else:
-        pixmap.save(buffer, "PNG")
+        pixmap.save(buffer, "PNG", 0)
     buffer.close()
     encoded = byte_array.toBase64().data().decode("utf-8")
     if cache is not None:
@@ -119,7 +120,7 @@ def deserialize_path(elements):
             i += 1
     return path
 
-def serialize_scene_state_dict(state, pix_cache=None):
+def serialize_scene_state_dict(state, pix_cache=None, jpeg_quality=95):
     """1ページ分のシーン状態辞書をJSON保存用データへ高速変換する"""
     if pix_cache is None:
         pix_cache = {}
@@ -233,8 +234,8 @@ def serialize_scene_state_dict(state, pix_cache=None):
 
         serialized_items.append(s_item)
 
-    # 不透明な背景画像はJPEG高品質(95)でエンコードして保存速度と容量を大幅改善
-    bg_pixmap_base64 = pixmap_to_base64(state["bg_pixmap"], cache=pix_cache, allow_jpeg=True)
+    # 不透明な背景画像はJPEGでエンコードして保存速度と容量を大幅改善
+    bg_pixmap_base64 = pixmap_to_base64(state["bg_pixmap"], cache=pix_cache, allow_jpeg=True, jpeg_quality=jpeg_quality)
     bg_rect = state["bg_rect"]
     original_image_rect = state["original_image_rect"]
 
@@ -249,11 +250,11 @@ def serialize_scene_state_dict(state, pix_cache=None):
         "items": serialized_items,
     }
 
-def serialize_project(scene, page_states=None, current_page=0):
+def serialize_project(scene, page_states=None, current_page=0, jpeg_quality=95):
     """単一ページまたは複数ページ全体を.hwiプロジェクト辞書へシリアライズする"""
     pix_cache = {}
     if page_states and len(page_states) > 1:
-        pages_json = [serialize_scene_state_dict(st, pix_cache=pix_cache) for st in page_states]
+        pages_json = [serialize_scene_state_dict(st, pix_cache=pix_cache, jpeg_quality=jpeg_quality) for st in page_states]
         cur_idx = max(0, min(len(pages_json) - 1, int(current_page)))
         active = pages_json[cur_idx]
         return {
@@ -266,7 +267,7 @@ def serialize_project(scene, page_states=None, current_page=0):
             "pages": pages_json,
         }
 
-    single = serialize_scene_state_dict(scene.get_scene_state(), pix_cache=pix_cache)
+    single = serialize_scene_state_dict(scene.get_scene_state(), pix_cache=pix_cache, jpeg_quality=jpeg_quality)
     return {
         "version": PROJECT_FORMAT_VERSION,
         "bg_pixmap": single["bg_pixmap"],
@@ -276,7 +277,7 @@ def serialize_project(scene, page_states=None, current_page=0):
         "items": single["items"],
     }
 
-def serialize_workspace_tabs(tab_entries, current_tab_index=0):
+def serialize_workspace_tabs(tab_entries, current_tab_index=0, jpeg_quality=95):
     """複数のタブを1つの.hwiワークスペース辞書へシリアライズする"""
     if not tab_entries:
         raise ValueError("保存対象のタブがありません。")
@@ -286,7 +287,7 @@ def serialize_workspace_tabs(tab_entries, current_tab_index=0):
         page_states = entry.get("page_states") or []
         if not page_states:
             continue
-        pages_json = [serialize_scene_state_dict(st, pix_cache=pix_cache) for st in page_states]
+        pages_json = [serialize_scene_state_dict(st, pix_cache=pix_cache, jpeg_quality=jpeg_quality) for st in page_states]
         cur_page = max(0, min(len(pages_json) - 1, int(entry.get("current_page", 0))))
         serialized_tabs.append({
             "title": str(entry.get("title", "")),

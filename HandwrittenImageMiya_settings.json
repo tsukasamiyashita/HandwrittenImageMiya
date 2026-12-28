@@ -1,6 +1,6 @@
 {
   "app_name": "HandwrittenImageMiya",
-  "version": "v2.4.0",
+  "version": "v2.5.0",
   "settings_format_version": 1,
   "show_quick_hint_bar": true,
   "show_grid": false,
@@ -10,6 +10,7 @@
   "pdf_overwrite_protected": true,
   "image_overwrite_protected": true,
   "hwi_overwrite_protected": true,
+  "save_as_adjust_size": false,
   "pen_color": "#ffff0000",
   "text_color": "#ffff0000",
   "brush_color": "#ffffffff",
@@ -28,6 +29,8 @@
     "#FFFFFF"
   ],
   "recent_files": [
+    "G:\\マイドライブ\\python\\テスト\\2026-02-22ペイント\\1.工事仕様書_After.jpg",
+    "G:\\マイドライブ\\python\\テスト\\2026-02-22ペイント\\1.工事仕様書.pdf",
     "G:\\マイドライブ\\python\\テスト\\2026-02-22ペイント\\工事工程説明.hwi"
   ]
 }

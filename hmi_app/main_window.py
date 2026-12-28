@@ -414,7 +414,13 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.save_as_action = QAction("💾 名前を付けて保存", self)
         self.save_as_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
         self.save_as_action.setToolTip("画像やPDFとして別名保存 (Ctrl+Shift+S)")
-        self.save_as_action.triggered.connect(self.save_file_as)
+        self.save_as_action.triggered.connect(lambda _checked=False: self.save_file_as(adjust_size=False))
+
+        self.save_as_resize_action = QAction("📉 容量を変更して保存", self)
+        self.save_as_resize_action.setToolTip(
+            "先に形式・画質・解像度・目標容量を設定し、容量入りファイル名で保存先を選んで保存後、エクスプローラーで開きます"
+        )
+        self.save_as_resize_action.triggered.connect(self.save_file_with_size_options)
 
         self.save_project_action = QAction("📦 プロジェクト保存", self)
         self.save_project_action.setShortcut(QKeySequence("Ctrl+P"))
@@ -552,6 +558,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         file_menu.addAction(self.save_action)
         file_menu.addAction(self.overwrite_protect_action)
         file_menu.addAction(self.save_as_action)
+        file_menu.addAction(self.save_as_resize_action)
         file_menu.addAction(self.save_project_action)
 
         save_proj_as_act = QAction("名前を付けてプロジェクト保存...", self)
@@ -824,6 +831,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.overwrite_protect_btn.clicked.connect(self.toggle_overwrite_protection)
         toolbar1.addWidget(self.overwrite_protect_btn)
         toolbar1.addAction(self.save_as_action)
+        toolbar1.addAction(self.save_as_resize_action)
         toolbar1.addAction(self.save_project_action)
         toolbar1.addAction(self.save_all_tabs_action)
         toolbar1.addAction(self.open_action)

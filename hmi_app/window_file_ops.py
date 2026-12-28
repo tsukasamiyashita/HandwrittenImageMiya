@@ -3,15 +3,43 @@
 import contextlib
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import time
 from PyQt6.QtCore import QRectF, Qt
-from PyQt6.QtGui import QGuiApplication, QImageReader, QPixmap
+from PyQt6.QtGui import QGuiApplication, QImage, QImageReader, QPixmap
 from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QLineEdit, QMessageBox
 from hmi_app.constants import APP_NAME, SUPPORTED_OPEN_EXTS
-from hmi_app.helpers import _get_pymupdf, _is_qt_alive, _natural_sort_key, _normalize_recent_files, _write_json_atomic, qimage_to_bytes, render_pdf_page_to_pixmap
+from hmi_app.helpers import (
+    _calc_pdf_page_pixel_size,
+    _get_pymupdf,
+    _is_qt_alive,
+    _natural_sort_key,
+    _normalize_recent_files,
+    _write_json_atomic,
+    qimage_to_bytes,
+    render_pdf_page_to_pixmap,
+)
 from hmi_app.dialogs import NewCanvasDialog
-from hmi_app.serializer import deserialize_project, deserialize_workspace_tabs, serialize_project, serialize_workspace_tabs
+from hmi_app.save_options import (
+    SAVE_FORMAT_OPTIONS,
+    SaveOptionsDialog,
+    build_sized_filename,
+    default_save_options,
+    estimate_image_bytes,
+    estimate_json_bytes,
+    format_file_size,
+    normalize_save_options,
+    transform_image_for_save,
+)
+from hmi_app.serializer import (
+    deserialize_project,
+    deserialize_workspace_tabs,
+    serialize_project,
+    serialize_scene_state_dict,
+    serialize_workspace_tabs,
+)
 
 
 class FileOpsMixin:
@@ -415,39 +443,44 @@ class FileOpsMixin:
 
             elif ext == ".pdf":
                 doc = _get_pymupdf().open(file_path)
-                if doc.needs_pass:
-                    pw, ok = QInputDialog.getText(
-                        self, "パスワード保護されたPDF", "PDFを開くパスワードを入力してください:",
-                        QLineEdit.EchoMode.Password
-                    )
-                    if not ok or not doc.authenticate(pw):
-                        doc.close()
-                        if ok:
-                            QMessageBox.warning(self, "エラー", "パスワードが正しくありません。")
+                doc_handed_off = False
+                try:
+                    if doc.needs_pass:
+                        pw, ok = QInputDialog.getText(
+                            self, "パスワード保護されたPDF", "PDFを開くパスワードを入力してください:",
+                            QLineEdit.EchoMode.Password
+                        )
+                        if not ok or not doc.authenticate(pw):
+                            if ok:
+                                QMessageBox.warning(self, "エラー", "パスワードが正しくありません。")
+                            self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
+                            return
+                    if len(doc) == 0:
+                        QMessageBox.warning(self, "エラー", "このPDFにはページが含まれていません。")
                         self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
                         return
-                if len(doc) == 0:
-                    doc.close()
-                    QMessageBox.warning(self, "エラー", "このPDFにはページが含まれていません。")
-                    self._rollback_failed_new_tab(created_new_tab, target_tab, prev_tab)
-                    return
 
-                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-                try:
-                    self._close_current_pdf()
-                    self.current_pdf_doc = doc
-                    self.current_pdf_page = 0
-                    self.current_file_path = file_path
-                    self.current_dir = os.path.dirname(file_path)
-                    self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
-                    self.current_ext = ".pdf"
-                    self._confirm_overwrite_original = True
-                    self._overwrite_protected = self.pdf_overwrite_protected
-                    self.zoom_reset()
-                    self.load_pdf_page()
-                    self._finalize_opened_document(file_path)
+                    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                    try:
+                        self._close_current_pdf()
+                        self.current_pdf_doc = doc
+                        doc_handed_off = True
+                        self.current_pdf_page = 0
+                        self.current_file_path = file_path
+                        self.current_dir = os.path.dirname(file_path)
+                        self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
+                        self.current_ext = ".pdf"
+                        self._confirm_overwrite_original = True
+                        self._overwrite_protected = self.pdf_overwrite_protected
+                        self.zoom_reset()
+                        self.load_pdf_page()
+                        self._finalize_opened_document(file_path)
+                    finally:
+                        QApplication.restoreOverrideCursor()
                 finally:
-                    QApplication.restoreOverrideCursor()
+                    if not doc_handed_off:
+                        with contextlib.suppress(Exception):
+                            doc.close()
 
             else:
                 reader = QImageReader(file_path)
@@ -500,8 +533,284 @@ class FileOpsMixin:
                 self._confirm_overwrite_original = False
         self.perform_actual_save(self.current_file_path)
         return None
-    def save_file_as(self):
-        """名前を付けて保存（エクスポート専用、デフォルトは.jpg）"""
+    @staticmethod
+    def _safe_file_size_suffix(file_path):
+        with contextlib.suppress(OSError):
+            return f"（{format_file_size(os.path.getsize(file_path))}）"
+        return ""
+
+    @staticmethod
+    def _render_pdf_page_qimage(page, target_dpi, max_dim=3600):
+        _, _, zoom = _calc_pdf_page_pixel_size(page, target_dpi=target_dpi, max_dim=max_dim)
+        pix = page.get_pixmap(matrix=_get_pymupdf().Matrix(zoom, zoom), alpha=False)
+        if pix.width <= 0 or pix.height <= 0:
+            raise RuntimeError("PDFページの画像化に失敗しました。")
+        samples = pix.samples
+        img = QImage(samples, pix.width, pix.height, pix.stride, QImage.Format.Format_RGB888).copy()
+        if img.isNull():
+            raise RuntimeError("PDFページの画像変換に失敗しました。")
+        return img
+
+    @staticmethod
+    def _encode_pdf_image_bytes(image, opts, orig_rect=None):
+        dpi = int(opts["pdf_dpi"])
+        target_size = None
+        if orig_rect is not None:
+            tw = max(16, round(float(orig_rect.width) * dpi / 72.0))
+            if tw < image.width():
+                th = max(16, round(float(image.height()) * (tw / max(1.0, float(image.width())))))
+                target_size = (tw, th)
+        elif dpi < 150:
+            scale = dpi / 150.0
+            target_size = (max(16, round(image.width() * scale)), max(16, round(image.height() * scale)))
+        processed = transform_image_for_save(image, grayscale=opts["grayscale"], target_size=target_size)
+        return qimage_to_bytes(processed, "JPEG", opts["jpeg_quality"]), processed
+
+    def _render_current_export_image(self, save_ext):
+        is_jpeg = save_ext in (".jpg", ".jpeg")
+        bg_fill = Qt.GlobalColor.white if is_jpeg else Qt.GlobalColor.transparent
+        tab = self._active_doc_tab
+        if tab is not None and tab.is_continuous_active and tab.continuous_page_rects:
+            cur = max(0, min(len(tab.continuous_page_rects) - 1, tab.current_pdf_page))
+            self._ensure_continuous_visible_pages(tab)
+            pr = tab.continuous_page_rects[cur]
+            return self._render_scene_region_to_image(self.scene, pr, bg_fill)
+        return self._render_scene_to_image(self.scene, bg_fill)
+
+    @staticmethod
+    def _reveal_file_in_explorer(file_path):
+        """保存したファイルのフォルダをWindowsエクスプローラーで開き、対象ファイルを選択状態にする"""
+        if sys.platform != "win32" or not file_path or not os.path.exists(file_path):
+            return False
+        norm_path = os.path.normpath(os.path.abspath(file_path))
+        with contextlib.suppress(Exception):
+            subprocess.Popen(f'explorer.exe /select,"{norm_path}"')
+            return True
+        return False
+
+    def _build_format_save_provider(self, save_ext, is_batch=False):
+        """指定形式の容量見積もり器・基準サイズ・画素数情報を返す"""
+        tabs = self._content_tabs() if is_batch else ([self._active_doc_tab] if self._active_doc_tab is not None else [])
+        if not tabs:
+            return {"base_size_bytes": None, "pixel_size": None, "total_pages": 1, "has_unmodified_pdf_pages": False, "estimator": None}
+
+        total_pages = 0
+        has_unmodified_pdf = False
+        for t in tabs:
+            tp = max(1, t.total_page_count())
+            total_pages += tp
+            if t.current_pdf_doc is not None and len(t.pdf_modified_pages) < len(t.current_pdf_doc):
+                has_unmodified_pdf = True
+
+        base_size = None
+        pixel_size = None
+        estimator = None
+
+        if save_ext in (".jpg", ".jpeg", ".png", ".bmp"):
+            if self.scene.bg_item is None:
+                return {"base_size_bytes": None, "pixel_size": None, "total_pages": 1, "has_unmodified_pdf_pages": False, "estimator": None}
+            if self.scene.pending_text_item is not None:
+                self.scene.removeItem(self.scene.pending_text_item)
+                self.scene.pending_text_item = None
+                self.set_tool("select")
+            sample_img = self._render_current_export_image(save_ext)
+            pixel_size = (sample_img.width(), sample_img.height())
+            base_size = estimate_image_bytes(sample_img, save_ext, default_save_options())
+
+            def _est_img(opts, _img=sample_img, _ext=save_ext):
+                return estimate_image_bytes(_img, _ext, opts), False
+
+            estimator = _est_img
+
+        elif save_ext == ".pdf":
+            samples = []
+            unmod_cache = {}
+            for t in tabs:
+                if t.current_pdf_doc is not None and len(t.current_pdf_doc) > 0:
+                    self._stash_tab_pdf_page_state(t)
+                    for i in range(len(t.current_pdf_doc)):
+                        orig_r = t.current_pdf_doc.load_page(i).rect
+                        if i in t.pdf_modified_pages:
+                            if (not t.is_continuous_active) and i == t.current_pdf_page:
+                                im = self._render_scene_to_image(t.scene, Qt.GlobalColor.white)
+                                samples.append(("mod_img", im, orig_r))
+                            elif i in t.pdf_page_states:
+                                im = self._render_state_to_image(t.pdf_page_states[i], Qt.GlobalColor.white)
+                                samples.append(("mod_img", im, orig_r))
+                            else:
+                                samples.append(("unmod_pdf", (t.current_pdf_doc, i), orig_r))
+                        else:
+                            samples.append(("unmod_pdf", (t.current_pdf_doc, i), orig_r))
+                        if len(samples) >= 2:
+                            break
+                elif t.virtual_page_count > 1:
+                    self._stash_tab_pdf_page_state(t)
+                    i = max(0, min(t.virtual_page_count - 1, t.current_pdf_page))
+                    if (not t.is_continuous_active) and i == t.current_pdf_page:
+                        im = self._render_scene_to_image(t.scene, Qt.GlobalColor.white)
+                    else:
+                        im = self._render_state_to_image(t.pdf_page_states[i], Qt.GlobalColor.white)
+                    samples.append(("mod_img", im, None))
+                else:
+                    im = self._render_scene_to_image(t.scene, Qt.GlobalColor.white)
+                    samples.append(("mod_img", im, None))
+                if len(samples) >= 2:
+                    break
+
+            src_file_size = None
+            if (not is_batch) and self.current_ext == ".pdf" and self.current_file_path and os.path.exists(self.current_file_path):
+                with contextlib.suppress(OSError):
+                    src_file_size = os.path.getsize(self.current_file_path)
+
+            def _est_pdf(opts, _samples=samples, _total=total_pages, _cache=unmod_cache, _src_size=src_file_size):
+                if not _samples:
+                    return None, False
+                per_sample = []
+                for kind, data, orig_r in _samples:
+                    if kind == "mod_img":
+                        b, _ = self._encode_pdf_image_bytes(data, opts, orig_rect=orig_r)
+                        per_sample.append(len(b) + 1200)
+                    else:
+                        doc_obj, p_idx = data
+                        if opts["pdf_recompress_all"]:
+                            ck = (id(doc_obj), p_idx, int(opts["pdf_dpi"]))
+                            im = _cache.get(ck)
+                            if im is None:
+                                im = self._render_pdf_page_qimage(doc_obj.load_page(p_idx), opts["pdf_dpi"])
+                                _cache[ck] = im
+                            b, _ = self._encode_pdf_image_bytes(im, opts, orig_rect=orig_r)
+                            per_sample.append(len(b) + 1200)
+                        elif _src_size is not None and _total > 0:
+                            per_sample.append(_src_size / _total)
+                        else:
+                            tmp_d = _get_pymupdf().open()
+                            try:
+                                tmp_d.insert_pdf(doc_obj, from_page=p_idx, to_page=p_idx)
+                                per_sample.append(len(tmp_d.tobytes(deflate=True, garbage=4)))
+                            finally:
+                                tmp_d.close()
+                avg = sum(per_sample) / len(per_sample)
+                return max(512, int(round(avg * _total))), (_total > len(_samples))
+
+            base_est, _ = _est_pdf(default_save_options())
+            base_size = src_file_size if src_file_size else base_est
+            estimator = _est_pdf
+
+        elif save_ext == ".hwi":
+            first_tab = tabs[0]
+            if first_tab.total_page_count() > 1:
+                self._stash_tab_pdf_page_state(first_tab)
+                cur_i = max(0, min(first_tab.total_page_count() - 1, first_tab.current_pdf_page))
+                if (not first_tab.is_continuous_active) and cur_i == first_tab.current_pdf_page:
+                    st = first_tab.scene.get_scene_state()
+                elif cur_i in first_tab.pdf_page_states:
+                    st = first_tab.pdf_page_states[cur_i]
+                elif first_tab.current_pdf_doc is not None:
+                    px = render_pdf_page_to_pixmap(first_tab.current_pdf_doc.load_page(cur_i))
+                    st = {"items": [], "bg_pixmap": px, "bg_rect": QRectF(px.rect()), "original_image_rect": QRectF(px.rect()), "next_stamp_number": 1}
+                else:
+                    st = first_tab.scene.get_scene_state()
+            else:
+                st = first_tab.scene.get_scene_state()
+
+            def _est_hwi(opts, _st=st, _total=total_pages):
+                payload = serialize_scene_state_dict(_st, jpeg_quality=opts["jpeg_quality"])
+                est = estimate_json_bytes(payload) * _total
+                return max(128, int(est)), (_total > 1)
+
+            base_size, _ = _est_hwi(default_save_options())
+            estimator = _est_hwi
+
+        return {
+            "base_size_bytes": base_size,
+            "pixel_size": pixel_size,
+            "total_pages": total_pages,
+            "has_unmodified_pdf_pages": has_unmodified_pdf,
+            "estimator": estimator,
+        }
+
+    def _prompt_save_options(self, file_path, is_batch=False):
+        """固定パスに対する容量・画質調整ダイアログを開き、確定オプション（キャンセル時None）を返す"""
+        save_ext = os.path.splitext(file_path)[1].lower()
+        prov = self._build_format_save_provider(save_ext, is_batch=is_batch)
+        dlg = SaveOptionsDialog(
+            self,
+            file_path,
+            save_ext,
+            base_size_bytes=prov["base_size_bytes"],
+            pixel_size=prov["pixel_size"],
+            total_pages=prov["total_pages"],
+            has_unmodified_pdf_pages=prov["has_unmodified_pdf_pages"],
+            estimator=prov["estimator"],
+            is_batch=is_batch,
+            allow_format_select=False,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dlg.get_options()
+
+    def save_file_with_size_options(self):
+        """先に容量・画質設定画面を表示し、容量入りファイル名で保存先を選んで保存後エクスプローラーで開く"""
+        self._commit_pending_property_state()
+        rect = self.scene.sceneRect()
+        if self.scene.bg_item is None or rect.isEmpty():
+            QMessageBox.warning(self, "エラー", "保存する内容がありません。")
+            return False
+
+        # 現在のタブ形式に合わせて初期保存形式を選択
+        if self.current_ext in (".pdf", ".png", ".hwi"):
+            init_ext = self.current_ext
+        else:
+            init_ext = ".jpg"
+
+        base_stem = self.current_filename or "untitled"
+        dlg = SaveOptionsDialog(
+            self,
+            "",
+            init_ext,
+            base_stem=base_stem,
+            allow_format_select=True,
+            format_provider_factory=lambda ext_key: self._build_format_save_provider(ext_key, is_batch=False),
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+
+        chosen_ext = dlg.get_selected_format()
+        save_opts = dlg.get_options()
+        est_bytes = dlg.get_estimated_bytes()
+
+        filter_map = {ext_id: flt for _, ext_id, flt in SAVE_FORMAT_OPTIONS}
+        filter_str = filter_map.get(chosen_ext, "JPEG Image (*.jpg)")
+        initial_name = build_sized_filename(base_stem, chosen_ext, est_bytes)
+        default_dir = self.current_dir or os.path.expanduser("~")
+        initial_path = os.path.join(default_dir, initial_name)
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "容量を変更して保存（保存先を選択）", initial_path, filter_str
+        )
+        if not file_path:
+            return False
+        cur_ext = os.path.splitext(file_path)[1].lower()
+        if not (cur_ext == ".jpeg" and chosen_ext == ".jpg") and cur_ext != chosen_ext:
+            file_path += chosen_ext
+
+        if self._abort_if_overwrite_protected(file_path):
+            return False
+
+        saved_ok = self.perform_actual_save(file_path, save_opts=save_opts)
+        if saved_ok:
+            self._reveal_file_in_explorer(file_path)
+        return bool(saved_ok)
+
+    def save_file_as(self, adjust_size=False):
+        """名前を付けて保存（adjust_size=True 時は容量設定を先に表示する専用フローを実行）"""
+        if adjust_size:
+            return self.save_file_with_size_options()
+        self._commit_pending_property_state()
+        rect = self.scene.sceneRect()
+        if self.scene.bg_item is None or rect.isEmpty():
+            QMessageBox.warning(self, "エラー", "保存する内容がありません。")
+            return False
         default_ext = ".jpg"
         initial_name = f"{self.current_filename}_After{default_ext}" if self.current_filename else f"untitled{default_ext}"
         initial_path = os.path.join(self.current_dir, initial_name) if self.current_dir else initial_name
@@ -511,7 +820,7 @@ class FileOpsMixin:
             self, "名前を付けて保存", initial_path, filter_str
         )
         if not file_path:
-            return
+            return False
 
         if not os.path.splitext(file_path)[1]:
             if "*.png" in selected_filter:
@@ -521,7 +830,9 @@ class FileOpsMixin:
             else:
                 file_path += ".jpg"
 
-        self.perform_actual_save(file_path)
+        if self._abort_if_overwrite_protected(file_path):
+            return False
+        return bool(self.perform_actual_save(file_path, save_opts=None))
     def save_project(self):
         """プロジェクト（.hwi）を上書き保存"""
         if self.current_file_path and self.current_ext == ".hwi":
@@ -530,8 +841,13 @@ class FileOpsMixin:
             self.perform_actual_save(self.current_file_path)
         else:
             self.save_project_as()
-    def save_project_as(self):
+    def save_project_as(self, adjust_size=False):
         """名前を付けてプロジェクト（.hwi）を保存"""
+        self._commit_pending_property_state()
+        rect = self.scene.sceneRect()
+        if self.scene.bg_item is None or rect.isEmpty():
+            QMessageBox.warning(self, "エラー", "保存する内容がありません。")
+            return
         default_ext = ".hwi"
         initial_name = f"{self.current_filename}{default_ext}" if self.current_filename else f"untitled{default_ext}"
         initial_path = os.path.join(self.current_dir, initial_name) if self.current_dir else initial_name
@@ -545,7 +861,14 @@ class FileOpsMixin:
         if not file_path.lower().endswith(".hwi"):
             file_path += ".hwi"
 
-        self.perform_actual_save(file_path)
+        if self._abort_if_overwrite_protected(file_path):
+            return
+        save_opts = None
+        if adjust_size:
+            save_opts = self._prompt_save_options(file_path, is_batch=False)
+            if save_opts is None:
+                return
+        self.perform_actual_save(file_path, save_opts=save_opts)
     def _content_tabs(self):
         """背景キャンバスを持つ保存対象のタブをタブバーの左から順に返す"""
         tabs = []
@@ -601,7 +924,7 @@ class FileOpsMixin:
                 all_states.append(st)
             return all_states
         return [tab.scene.get_scene_state()]
-    def save_all_tabs_as(self):
+    def save_all_tabs_as(self, adjust_size=False):
         """開いている全タブを1つのPDFまたはプロジェクト(.hwi)にまとめて名前を付けて保存する"""
         tabs = self._content_tabs()
         if not tabs:
@@ -626,7 +949,14 @@ class FileOpsMixin:
             else:
                 file_path += ".pdf"
 
-        self.save_all_tabs_to_file(file_path)
+        if self._abort_if_overwrite_protected(file_path):
+            return
+        save_opts = None
+        if adjust_size:
+            save_opts = self._prompt_save_options(file_path, is_batch=True)
+            if save_opts is None:
+                return
+        self.save_all_tabs_to_file(file_path, save_opts=save_opts)
     @staticmethod
     def _save_pdf_doc_atomic(out_doc, file_path, before_replace=None, after_replace=None, on_error=None):
         """PDFドキュメントを一時ファイル+fsync+os.replaceで安全に書き出す"""
@@ -635,7 +965,7 @@ class FileOpsMixin:
         fd, tmp_path = tempfile.mkstemp(suffix=".pdf", dir=target_dir)
         os.close(fd)
         try:
-            out_doc.save(tmp_path, deflate=True)
+            out_doc.save(tmp_path, deflate=True, garbage=4, clean=True)
             out_doc.close()
             with open(tmp_path, "rb+") as f:
                 os.fsync(f.fileno())
@@ -654,26 +984,36 @@ class FileOpsMixin:
             raise
 
     @staticmethod
-    def _save_qimage_atomic(image, file_path, save_ext):
-        """QImageを一時ファイル+fsync+os.replaceで安全に書き出す"""
-        fmt_map = {
-            ".jpg": ("JPEG", 95),
-            ".jpeg": ("JPEG", 95),
-            ".png": ("PNG", -1),
-            ".bmp": ("BMP", -1),
-            ".webp": ("WEBP", 95),
-            ".gif": ("GIF", -1),
-        }
-        fmt, quality = fmt_map.get(save_ext, (None, -1))
+    def _save_qimage_atomic(image, file_path, save_ext, save_opts=None):
+        """QImageを容量オプション対応＋一時ファイル+fsync+os.replaceで安全に書き出す"""
+        opts = normalize_save_options(save_opts)
+        out_img = transform_image_for_save(
+            image,
+            scale_pct=opts["scale_pct"],
+            grayscale=opts["grayscale"],
+        )
+        if save_ext in (".jpg", ".jpeg"):
+            fmt, quality = "JPEG", opts["jpeg_quality"]
+        elif save_ext == ".png":
+            fmt, quality = "PNG", (0 if opts["png_max_compress"] else -1)
+        elif save_ext == ".bmp":
+            fmt, quality = "BMP", -1
+        elif save_ext == ".webp":
+            fmt, quality = "WEBP", opts["jpeg_quality"]
+        elif save_ext == ".gif":
+            fmt, quality = "GIF", -1
+        else:
+            fmt, quality = None, -1
+
         target_dir = os.path.dirname(os.path.abspath(file_path))
         os.makedirs(target_dir, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(suffix=save_ext or ".png", dir=target_dir)
         os.close(fd)
         try:
             if fmt is not None:
-                saved = image.save(tmp_path, fmt, quality)
+                saved = out_img.save(tmp_path, fmt, quality)
             else:
-                saved = image.save(tmp_path)
+                saved = out_img.save(tmp_path)
             if not saved:
                 with contextlib.suppress(OSError):
                     if os.path.exists(tmp_path):
@@ -689,8 +1029,26 @@ class FileOpsMixin:
                     os.remove(tmp_path)
             raise
 
-    def save_all_tabs_to_file(self, file_path):
+    def _refresh_reopened_pdf_tab(self, tab, was_tab_cont):
+        """上書き保存後に開き直したPDFタブのキャッシュ・サムネイル・表示を安全に再構築する"""
+        tab.pdf_page_states.clear()
+        tab.pdf_modified_pages.clear()
+        tab.pdf_thumbnail_cache.clear()
+        tab.clear_continuous_meta()
+        if tab.current_pdf_doc is not None and len(tab.current_pdf_doc) > 0:
+            if tab is self._active_doc_tab:
+                if was_tab_cont and len(tab.current_pdf_doc) > 1:
+                    self._enter_continuous_mode(tab)
+                else:
+                    self.load_pdf_page()
+            else:
+                pix = render_pdf_page_to_pixmap(tab.current_pdf_doc.load_page(tab.current_pdf_page))
+                tab.scene.set_background(pix, reset_stamp_counter=False)
+                self._update_tab_title(tab)
+
+    def save_all_tabs_to_file(self, file_path, save_opts=None):
         """開いている全タブを指定パス（.pdf または .hwi）へ1つのファイルとして保存する"""
+        opts = normalize_save_options(save_opts)
         self._commit_pending_property_state()
         tabs = self._content_tabs()
         if not tabs:
@@ -721,7 +1079,11 @@ class FileOpsMixin:
                         "current_page": tab.current_pdf_page,
                         "page_states": page_states,
                     })
-                project_data = serialize_workspace_tabs(tab_entries, current_tab_index=active_idx)
+                project_data = serialize_workspace_tabs(
+                    tab_entries,
+                    current_tab_index=active_idx,
+                    jpeg_quality=opts["jpeg_quality"],
+                )
                 _write_json_atomic(file_path, project_data, separators=(",", ":"))
 
                 total_pages = sum(len(e["page_states"]) for e in tab_entries)
@@ -731,8 +1093,9 @@ class FileOpsMixin:
                 self._add_recent_file(file_path)
                 self._update_all_tab_titles()
                 self.update_ui_state()
+                size_txt = self._safe_file_size_suffix(file_path)
                 self.show_toast(
-                    f"{len(tab_entries)}個のタブ（全{total_pages}ページ）を .hwi としてまとめて保存しました"
+                    f"{len(tab_entries)}個のタブ（全{total_pages}ページ）を .hwi としてまとめて保存しました{size_txt}"
                 )
                 return True
 
@@ -748,17 +1111,26 @@ class FileOpsMixin:
                     if tab.current_pdf_doc is not None and len(tab.current_pdf_doc) > 0:
                         self._stash_tab_pdf_page_state(tab)
                         for i in range(len(tab.current_pdf_doc)):
+                            orig_rect = tab.current_pdf_doc.load_page(i).rect
                             if i in tab.pdf_modified_pages:
                                 if (not tab.is_continuous_active) and i == tab.current_pdf_page:
                                     img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
-                                else:
+                                elif i in tab.pdf_page_states:
                                     img = self._render_state_to_image(tab.pdf_page_states[i], Qt.GlobalColor.white)
-                                img_bytes = qimage_to_bytes(img, "JPEG", 95)
-                                orig_rect = tab.current_pdf_doc.load_page(i).rect
-                                scale_pt = orig_rect.width / max(1.0, float(img.width()))
+                                else:
+                                    out_doc.insert_pdf(tab.current_pdf_doc, from_page=i, to_page=i)
+                                    total_pages_written += 1
+                                    continue
+                                img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=orig_rect)
+                                scale_pt = orig_rect.width / max(1.0, float(processed.width()))
                                 page_w = orig_rect.width
-                                page_h = float(img.height()) * scale_pt
+                                page_h = float(processed.height()) * scale_pt
                                 new_page = out_doc.new_page(width=page_w, height=page_h)
+                                new_page.insert_image(new_page.rect, stream=img_bytes)
+                            elif opts["pdf_recompress_all"]:
+                                img = self._render_pdf_page_qimage(tab.current_pdf_doc.load_page(i), opts["pdf_dpi"])
+                                img_bytes, _ = self._encode_pdf_image_bytes(img, opts, orig_rect=orig_rect)
+                                new_page = out_doc.new_page(width=orig_rect.width, height=orig_rect.height)
                                 new_page.insert_image(new_page.rect, stream=img_bytes)
                             else:
                                 out_doc.insert_pdf(tab.current_pdf_doc, from_page=i, to_page=i)
@@ -770,14 +1142,14 @@ class FileOpsMixin:
                                 img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
                             else:
                                 img = self._render_state_to_image(tab.pdf_page_states[i], Qt.GlobalColor.white)
-                            img_bytes = qimage_to_bytes(img, "JPEG", 95)
-                            new_page = out_doc.new_page(width=float(img.width()), height=float(img.height()))
+                            img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=None)
+                            new_page = out_doc.new_page(width=float(processed.width()), height=float(processed.height()))
                             new_page.insert_image(new_page.rect, stream=img_bytes)
                             total_pages_written += 1
                     else:
                         img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
-                        img_bytes = qimage_to_bytes(img, "JPEG", 95)
-                        new_page = out_doc.new_page(width=float(img.width()), height=float(img.height()))
+                        img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=None)
+                        new_page = out_doc.new_page(width=float(processed.width()), height=float(processed.height()))
                         new_page.insert_image(new_page.rect, stream=img_bytes)
                         total_pages_written += 1
 
@@ -793,8 +1165,10 @@ class FileOpsMixin:
 
                     def _close_conflicting():
                         for t in conflicting_tabs:
-                            t.current_pdf_doc.close()
-                            t.current_pdf_doc = None
+                            if t.current_pdf_doc is not None:
+                                with contextlib.suppress(Exception):
+                                    t.current_pdf_doc.close()
+                                t.current_pdf_doc = None
 
                     def _reopen_conflicting():
                         for t, kp in saved_pages:
@@ -817,21 +1191,7 @@ class FileOpsMixin:
                     out_doc = None
                     # まとめ保存で上書きされた開中タブの旧ページキャッシュ・サムネイルを破棄して整合性を維持
                     for t in conflicting_tabs:
-                        was_tab_cont = t.is_continuous_active
-                        t.pdf_page_states.clear()
-                        t.pdf_modified_pages.clear()
-                        t.pdf_thumbnail_cache.clear()
-                        t.clear_continuous_meta()
-                        if t.current_pdf_doc is not None and len(t.current_pdf_doc) > 0:
-                            if t is self._active_doc_tab:
-                                if was_tab_cont and len(t.current_pdf_doc) > 1:
-                                    self._enter_continuous_mode(t)
-                                else:
-                                    self.load_pdf_page()
-                            else:
-                                pix = render_pdf_page_to_pixmap(t.current_pdf_doc.load_page(t.current_pdf_page))
-                                t.scene.set_background(pix, reset_stamp_counter=False)
-                                self._update_tab_title(t)
+                        self._refresh_reopened_pdf_tab(t, t.is_continuous_active)
                 else:
                     self._save_pdf_doc_atomic(out_doc, file_path)
                     out_doc = None
@@ -840,8 +1200,9 @@ class FileOpsMixin:
                     out_doc.close()
 
             self._add_recent_file(file_path)
+            size_txt = self._safe_file_size_suffix(file_path)
             self.show_toast(
-                f"{len(tabs)}個のタブ（全{total_pages_written}ページ）をPDFとしてまとめて保存しました"
+                f"{len(tabs)}個のタブ（全{total_pages_written}ページ）をPDFとしてまとめて保存しました{size_txt}"
             )
             return True
 
@@ -850,8 +1211,9 @@ class FileOpsMixin:
             return False
         finally:
             QApplication.restoreOverrideCursor()
-    def _save_pdf_file(self, file_path):
-        """オンメモリ処理と全ページ維持に対応した安全なPDF保存"""
+    def _save_pdf_file(self, file_path, save_opts=None):
+        """オンメモリ処理・容量調整・全ページ維持に対応した安全なPDF保存"""
+        opts = normalize_save_options(save_opts)
         pdf_mod = _get_pymupdf()
         out_doc = pdf_mod.open()
         was_continuous = bool(self._active_doc_tab is not None and self._active_doc_tab.is_continuous_active)
@@ -861,20 +1223,28 @@ class FileOpsMixin:
                 total_pages = len(self.current_pdf_doc)
 
                 for i in range(total_pages):
+                    orig_page = self.current_pdf_doc.load_page(i)
+                    orig_rect = orig_page.rect
                     if i in self.pdf_modified_pages:
                         if (not was_continuous) and i == self.current_pdf_page:
                             img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
-                        else:
+                        elif i in self.pdf_page_states:
                             img = self._render_state_to_image(self.pdf_page_states[i], Qt.GlobalColor.white)
-                        img_bytes = qimage_to_bytes(img, "JPEG", 95)
+                        else:
+                            out_doc.insert_pdf(self.current_pdf_doc, from_page=i, to_page=i)
+                            continue
+                        img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=orig_rect)
 
-                        orig_page = self.current_pdf_doc.load_page(i)
-                        orig_rect = orig_page.rect
                         # 余白変更による縦横比変化があれば反映
-                        scale_pt = orig_rect.width / max(1.0, float(img.width()))
+                        scale_pt = orig_rect.width / max(1.0, float(processed.width()))
                         page_w = orig_rect.width
-                        page_h = float(img.height()) * scale_pt
+                        page_h = float(processed.height()) * scale_pt
                         new_page = out_doc.new_page(width=page_w, height=page_h)
+                        new_page.insert_image(new_page.rect, stream=img_bytes)
+                    elif opts["pdf_recompress_all"]:
+                        img = self._render_pdf_page_qimage(orig_page, opts["pdf_dpi"])
+                        img_bytes, _ = self._encode_pdf_image_bytes(img, opts, orig_rect=orig_rect)
+                        new_page = out_doc.new_page(width=orig_rect.width, height=orig_rect.height)
                         new_page.insert_image(new_page.rect, stream=img_bytes)
                     else:
                         out_doc.insert_pdf(self.current_pdf_doc, from_page=i, to_page=i)
@@ -885,55 +1255,100 @@ class FileOpsMixin:
                         img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
                     else:
                         img = self._render_state_to_image(self.pdf_page_states[i], Qt.GlobalColor.white)
-                    img_bytes = qimage_to_bytes(img, "JPEG", 95)
-                    new_page = out_doc.new_page(width=float(img.width()), height=float(img.height()))
+                    img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=None)
+                    new_page = out_doc.new_page(width=float(processed.width()), height=float(processed.height()))
                     new_page.insert_image(new_page.rect, stream=img_bytes)
             else:
                 img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
-                img_bytes = qimage_to_bytes(img, "JPEG", 95)
-                new_page = out_doc.new_page(width=float(img.width()), height=float(img.height()))
+                img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=None)
+                new_page = out_doc.new_page(width=float(processed.width()), height=float(processed.height()))
                 new_page.insert_image(new_page.rect, stream=img_bytes)
 
-            # 現在開いているPDFと同一パスへの上書き時は一時ファイル経由で安全置換
+            # 現在開いているPDF（自タブまたは他タブ）と同一パスへの上書き時はロック解除して安全置換
+            norm_target = os.path.normcase(os.path.abspath(file_path))
             is_same_open_pdf = (
                 self.current_pdf_doc is not None
                 and self.current_file_path
-                and os.path.normcase(os.path.abspath(file_path)) == os.path.normcase(os.path.abspath(self.current_file_path))
+                and os.path.normcase(os.path.abspath(self.current_file_path)) == norm_target
             )
+            other_conflicting_tabs = [
+                t for t in self._content_tabs()
+                if t is not self._active_doc_tab
+                and t.current_pdf_doc is not None
+                and t.current_file_path
+                and os.path.normcase(os.path.abspath(t.current_file_path)) == norm_target
+            ]
 
-            if is_same_open_pdf:
-                keep_page = self.current_pdf_page
+            if is_same_open_pdf or other_conflicting_tabs:
+                saved_self_page = self.current_pdf_page if is_same_open_pdf else 0
+                saved_other_pages = [(t, t.current_pdf_page) for t in other_conflicting_tabs]
 
-                def _close_open_pdf():
-                    self.current_pdf_doc.close()
-                    self.current_pdf_doc = None
+                def _close_target_pdfs():
+                    if is_same_open_pdf and self.current_pdf_doc is not None:
+                        with contextlib.suppress(Exception):
+                            self.current_pdf_doc.close()
+                        self.current_pdf_doc = None
+                    for t in other_conflicting_tabs:
+                        if t.current_pdf_doc is not None:
+                            with contextlib.suppress(Exception):
+                                t.current_pdf_doc.close()
+                            t.current_pdf_doc = None
 
-                def _reopen_open_pdf():
-                    self.current_pdf_doc = pdf_mod.open(file_path)
-                    self.current_pdf_page = max(0, min(keep_page, len(self.current_pdf_doc) - 1))
+                def _reopen_target_pdfs():
+                    if is_same_open_pdf:
+                        self.current_pdf_doc = pdf_mod.open(file_path)
+                        self.current_pdf_page = max(0, min(saved_self_page, len(self.current_pdf_doc) - 1))
+                    for t, kp in saved_other_pages:
+                        t.current_pdf_doc = pdf_mod.open(file_path)
+                        t.current_pdf_page = max(0, min(kp, len(t.current_pdf_doc) - 1))
 
-                def _restore_open_pdf():
-                    if self.current_pdf_doc is None and os.path.exists(file_path):
+                def _restore_target_pdfs():
+                    if is_same_open_pdf and self.current_pdf_doc is None and os.path.exists(file_path):
                         with contextlib.suppress(Exception):
                             self.current_pdf_doc = pdf_mod.open(file_path)
+                    for t, _ in saved_other_pages:
+                        if t.current_pdf_doc is None and os.path.exists(file_path):
+                            with contextlib.suppress(Exception):
+                                t.current_pdf_doc = pdf_mod.open(file_path)
 
                 self._save_pdf_doc_atomic(
                     out_doc,
                     file_path,
-                    before_replace=_close_open_pdf,
-                    after_replace=_reopen_open_pdf,
-                    on_error=_restore_open_pdf,
+                    before_replace=_close_target_pdfs,
+                    after_replace=_reopen_target_pdfs,
+                    on_error=_restore_target_pdfs,
                 )
                 out_doc = None
+                for t in other_conflicting_tabs:
+                    self._refresh_reopened_pdf_tab(t, t.is_continuous_active)
+                if not is_same_open_pdf:
+                    new_doc = pdf_mod.open(file_path)
+                    try:
+                        keep_page = self.current_pdf_page if self.current_pdf_doc is not None else 0
+                        self._close_current_pdf()
+                        self.current_pdf_doc = new_doc
+                        self.current_pdf_page = max(0, min(keep_page, len(new_doc) - 1))
+                        new_doc = None
+                    finally:
+                        if new_doc is not None:
+                            with contextlib.suppress(Exception):
+                                new_doc.close()
             else:
                 self._save_pdf_doc_atomic(out_doc, file_path)
                 out_doc = None
 
-                # 別名PDF保存した場合は新しいPDFを開き直して整合性を維持
-                keep_page = self.current_pdf_page if self.current_pdf_doc is not None else 0
-                self._close_current_pdf()
-                self.current_pdf_doc = pdf_mod.open(file_path)
-                self.current_pdf_page = max(0, min(keep_page, len(self.current_pdf_doc) - 1))
+                # 別名PDF保存した場合は新しいPDFを先に開いて成功を確認してから旧PDFを閉じる
+                new_doc = pdf_mod.open(file_path)
+                try:
+                    keep_page = self.current_pdf_page if self.current_pdf_doc is not None else 0
+                    self._close_current_pdf()
+                    self.current_pdf_doc = new_doc
+                    self.current_pdf_page = max(0, min(keep_page, len(new_doc) - 1))
+                    new_doc = None
+                finally:
+                    if new_doc is not None:
+                        with contextlib.suppress(Exception):
+                            new_doc.close()
         finally:
             if out_doc is not None and not getattr(out_doc, "is_closed", False):
                 out_doc.close()
@@ -956,17 +1371,19 @@ class FileOpsMixin:
         self._overwrite_protected = False
         self._add_recent_file(file_path)
         self.update_ui_state()
-        self.show_toast("PDFとして保存しました")
-    def perform_actual_save(self, file_path):
-        """指定されたパスに実際に保存処理を行う"""
+        size_txt = self._safe_file_size_suffix(file_path)
+        self.show_toast(f"PDFとして保存しました{size_txt}")
+    def perform_actual_save(self, file_path, save_opts=None):
+        """指定されたパスに実際に保存処理を行い、成功時はTrueを返す"""
+        opts = normalize_save_options(save_opts)
         self._commit_pending_property_state()
         if self._abort_if_overwrite_protected(file_path):
-            return
+            return False
         save_ext = os.path.splitext(file_path)[1].lower()
         rect = self.scene.sceneRect()
         if rect.isEmpty() or rect.width() <= 0 or rect.height() <= 0:
             QMessageBox.warning(self, "エラー", "保存する内容がありません（画面サイズが無効です）。")
-            return
+            return False
 
         try:
             if self.scene.pending_text_item is not None:
@@ -985,10 +1402,11 @@ class FileOpsMixin:
                             self.scene,
                             page_states=all_states,
                             current_page=self.current_pdf_page,
+                            jpeg_quality=opts["jpeg_quality"],
                         )
                     else:
                         all_states = None
-                        project_data = serialize_project(self.scene)
+                        project_data = serialize_project(self.scene, jpeg_quality=opts["jpeg_quality"])
 
                     _write_json_atomic(file_path, project_data, separators=(",", ":"))
                 finally:
@@ -998,7 +1416,7 @@ class FileOpsMixin:
                 self._close_current_pdf()
                 if all_states is not None and len(all_states) > 1:
                     self.virtual_page_count = len(all_states)
-                    self.current_pdf_page = keep_page
+                    self.current_pdf_page = max(0, min(keep_page, len(all_states) - 1))
                     self.pdf_page_states = dict(enumerate(all_states))
                 self.pdf_modified_pages.clear()
                 if was_continuous and all_states is not None and len(all_states) > 1:
@@ -1014,27 +1432,18 @@ class FileOpsMixin:
                 self._overwrite_protected = False
                 self._add_recent_file(file_path)
                 self.update_ui_state()
+                size_txt = self._safe_file_size_suffix(file_path)
                 page_info = f"（全{len(all_states)}ページ保持）" if (all_states and len(all_states) > 1) else ""
-                self.show_toast(f"プロジェクトファイル (.hwi) として保存しました{page_info}")
-                return
+                self.show_toast(f"プロジェクトファイル (.hwi) として保存しました{page_info}{size_txt}")
+                return True
 
             if save_ext == ".pdf":
-                self._save_pdf_file(file_path)
-                return
+                self._save_pdf_file(file_path, save_opts=opts)
+                return True
 
-            # 画像保存（JPEGは白背景＋高品質95で透過黒化を防止、PNGは透過維持）
-            is_jpeg = save_ext in (".jpg", ".jpeg")
-            bg_fill = Qt.GlobalColor.white if is_jpeg else Qt.GlobalColor.transparent
-            tab = self._active_doc_tab
-            if tab is not None and tab.is_continuous_active and tab.continuous_page_rects:
-                cur = max(0, min(len(tab.continuous_page_rects) - 1, tab.current_pdf_page))
-                self._ensure_continuous_visible_pages(tab)
-                pr = tab.continuous_page_rects[cur]
-                image = self._render_scene_region_to_image(self.scene, pr, bg_fill)
-            else:
-                image = self._render_scene_to_image(self.scene, bg_fill)
-
-            saved = self._save_qimage_atomic(image, file_path, save_ext)
+            # 画像保存（JPEGは白背景で透過黒化を防止、PNGは透過維持）
+            image = self._render_current_export_image(save_ext)
+            saved = self._save_qimage_atomic(image, file_path, save_ext, save_opts=opts)
             if saved:
                 # 複数ページドキュメントを編集中に単ページ画像へエクスポートした場合はページ状態を壊さない
                 if self._total_page_count() <= 1:
@@ -1048,12 +1457,15 @@ class FileOpsMixin:
                     self._overwrite_protected = False
                     self._add_recent_file(file_path)
                 self.update_ui_state()
-                self.show_toast(f"{save_ext.upper()} として保存しました")
-            else:
-                QMessageBox.warning(self, "エラー", "保存に失敗しました。")
+                size_txt = self._safe_file_size_suffix(file_path)
+                self.show_toast(f"{save_ext.upper()} として保存しました{size_txt}")
+                return True
+            QMessageBox.warning(self, "エラー", "保存に失敗しました。")
+            return False
 
         except Exception as e:
             QMessageBox.critical(self, "致命的なエラー", f"保存処理中にエラーが発生しました。\n{e}")
+            return False
     def queue_external_files(self, file_paths, activate=True):
         """別プロセスから届いたファイルを短時間バッファリングして昇順で一括オープンする"""
         if activate:
