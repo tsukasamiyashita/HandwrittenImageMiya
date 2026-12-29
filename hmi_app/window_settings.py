@@ -289,6 +289,8 @@ class SettingsMixin:
         if _is_qt_alive(act):
             act.setText(act_text)
             act.setToolTip(tip)
+        if hasattr(self, "_sync_menubar_corner_width"):
+            self._sync_menubar_corner_width()
     def _update_app_settings(self, updates):
         """メモリ上の設定のみ更新し、実際のファイル保存は保存ボタン押下時のみ行う"""
         if not hasattr(self, "_app_settings") or not isinstance(self._app_settings, dict):

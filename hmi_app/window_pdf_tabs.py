@@ -247,13 +247,8 @@ class PdfAndTabMixin:
         if self.scene is None or not hasattr(self, "width_combo"):
             return
         sc = self.scene
-        self.width_combo.blockSignals(True)
-        self.width_combo.setCurrentText(str(round(sc.pen_width, 1)))
-        self.width_combo.blockSignals(False)
-
-        self.font_size_combo.blockSignals(True)
-        self.font_size_combo.setCurrentText(str(round(sc.current_font_size, 1)))
-        self.font_size_combo.blockSignals(False)
+        self._set_numeric_combo_text(self.width_combo, sc.pen_width)
+        self._set_numeric_combo_text(self.font_size_combo, sc.current_font_size)
 
         self.fill_combo.blockSignals(True)
         self.fill_combo.setCurrentIndex(sc.current_fill_mode)
@@ -754,6 +749,8 @@ class PdfAndTabMixin:
             self.prev_page_action.setEnabled(new_page > 0)
             self.next_page_action.setEnabled(new_page < total - 1)
             self.page_jump_action.setText(f"{new_page + 1} / {total}")
+            if hasattr(self, "_sync_menubar_corner_width"):
+                self._sync_menubar_corner_width()
             if hasattr(self, "thumbnail_panel") and self.pdf_nav_thumbnails and self.thumbnail_panel.isVisible():
                 self.thumbnail_panel.sync_tab(tab)
             self.update_window_title()

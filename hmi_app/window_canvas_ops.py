@@ -1,5 +1,6 @@
 """ツール切替・色/プロパティ調整・画像挿入・変形・画面撮影・コピー機能"""
 
+import math
 import os
 from PyQt6.QtCore import QLineF, QPoint, QPointF, QRectF, QTimer, Qt
 from PyQt6.QtGui import QBrush, QColor, QCursor, QFont, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
@@ -60,18 +61,35 @@ class CanvasOpsMixin:
             self.shape_combo.blockSignals(False)
             self.scene.current_shape_type = shape_type
             self.set_tool("shape")
+    @staticmethod
+    def _set_numeric_combo_text(combo, value):
+        """数値コンボボックスを末尾スクロールや不要な.0なしで読みやすく更新する"""
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(num):
+            return
+        txt = f"{round(num, 1):g}"
+        prev = combo.signalsBlocked()
+        combo.blockSignals(True)
+        try:
+            combo.setCurrentText(txt)
+            le = combo.lineEdit()
+            if le is not None:
+                le.setCursorPosition(0)
+        finally:
+            combo.blockSignals(prev)
     def _step_pen_width(self, delta):
         steps = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0, 30.0, 50.0]
         cur = self.scene.pen_width
         nearest = min(range(len(steps)), key=lambda i: abs(steps[i] - cur))
         nxt = max(0, min(len(steps) - 1, nearest + delta))
         new_val = steps[nxt]
-        self.width_combo.blockSignals(True)
-        self.width_combo.setCurrentText(str(new_val))
-        self.width_combo.blockSignals(False)
+        self._set_numeric_combo_text(self.width_combo, new_val)
         self.change_pen_width(new_val)
         self._commit_pending_property_state()
-        self.show_toast(f"線の太さ: {new_val} px", 1000)
+        self.show_toast(f"線の太さ: {new_val:g} px", 1000)
     def _on_system_clipboard_changed(self):
         self._clipboard_source = "system"
         clipboard = QGuiApplication.clipboard()
@@ -84,115 +102,132 @@ class CanvasOpsMixin:
         if hasattr(self, "paste_action"):
             self.update_ui_state()
     def _update_context_toolbar(self):
-        """今選んでいるツールや選択注釈に必要な色・太さ・サイズだけを表示する動的コンテキスト欄を更新"""
+        """色・背景・透過・太さ・サイズを常時表示しつつ、現在のツールや選択注釈に合う項目を分かりやすく強調する"""
         if self._is_closing or not hasattr(self, "_ctx_actions") or not _is_qt_alive(self.scene):
             return
         tool = self.scene.current_tool
-        show = set()
-        hint_text = ""
-        pen_label = "枠の色"
-        brush_label = "塗りの色"
+        relevant = set()
+        hint_text = "色・背景・塗り・太さ・サイズはいつでも変更できます"
+        pen_label = "線・枠の色"
+        brush_label = "背景・塗色"
         pen_icon_role = "pen"
 
         if tool == "line":
-            show = {"line_combo", "pen_color", "width_lbl", "width_combo"}
+            relevant = {"pen_color", "width_lbl", "width_combo"}
             pen_label = "線の色"
         elif tool == "shape":
             st = self.scene.current_shape_type
-            show.add("shape_combo")
             if st in ("mosaic", "blur"):
                 hint_text = "ドラッグで範囲を指定"
-                show.add("hint_lbl")
             elif st in ("stamp", "label_stamp"):
                 pen_label = "スタンプ色"
                 pen_icon_role = "brush"
-                show |= {"pen_color", "text_color"}
+                relevant = {"pen_color", "text_color"}
             elif st in ("spotlight", "magnifier"):
                 pen_label = "枠の色"
-                show |= {"pen_color", "width_lbl", "width_combo"}
+                relevant = {"pen_color", "width_lbl", "width_combo"}
             else:
                 pen_label = "枠の色"
                 brush_label = "塗りの色"
-                show |= {"pen_color", "width_lbl", "width_combo", "brush_color", "fill_combo"}
+                relevant = {"pen_color", "width_lbl", "width_combo", "brush_color", "fill_lbl", "fill_combo"}
         elif tool == "text":
             brush_label = "背景の色"
-            show = {"text_color", "size_lbl", "size_combo", "brush_color", "fill_combo"}
+            relevant = {"text_color", "size_lbl", "size_combo", "brush_color", "fill_lbl", "fill_combo"}
             pending = self.scene.pending_text_item
             if pending is not None:
                 if pending.pen().style() != Qt.PenStyle.NoPen:
                     pen_label = "枠の色"
-                    show |= {"pen_color", "width_lbl", "width_combo"}
+                    relevant |= {"pen_color", "width_lbl", "width_combo"}
             elif self.scene.use_fill:
                 pen_label = "枠の色"
-                show |= {"pen_color", "width_lbl", "width_combo"}
+                relevant |= {"pen_color", "width_lbl", "width_combo"}
         elif tool == "callout":
             pen_label = "枠の色"
             brush_label = "背景の色"
-            show = {"text_color", "size_lbl", "size_combo", "pen_color", "brush_color"}
+            relevant = {"text_color", "size_lbl", "size_combo", "pen_color", "brush_color", "fill_lbl", "fill_combo"}
         elif tool == "margin":
             brush_label = "余白の色"
-            show = {"brush_color"}
+            relevant = {"brush_color", "fill_lbl", "fill_combo"}
         elif tool == "eraser":
-            show = {"width_lbl", "width_combo"}
+            relevant = {"width_lbl", "width_combo"}
+            hint_text = "ドラッグで触れた注釈を消去"
         elif tool == "crop":
             hint_text = "残したい範囲をドラッグして選択"
-            show = {"hint_lbl"}
         elif tool == "eyedropper":
-            hint_text = "左クリック: 線/枠色  /  右クリック: 背景/塗色"
-            show = {"hint_lbl"}
+            hint_text = "左: 線/枠色 ・ 右: 背景/塗色"
         else:
             sel_items = [
                 it for it in self.scene.selectedItems()
                 if it != self.scene.bg_item and not isinstance(it, MarginHandleItem)
             ]
-            if not sel_items:
-                hint_text = "ツールを選ぶか、注釈をクリックするとここに色やサイズが表示されます"
-                show = {"hint_lbl"}
-            else:
-                for it in sel_items:
-                    if isinstance(it, (CustomLineItem, ArrowItem, CurvedArrowItem)):
-                        if "pen_color" not in show:
-                            pen_label = "線の色"
-                        show |= {"pen_color", "width_lbl", "width_combo"}
-                    elif isinstance(it, (SpotlightItem, MagnifierItem)):
+            for it in sel_items:
+                if isinstance(it, (CustomLineItem, ArrowItem, CurvedArrowItem)):
+                    if "pen_color" not in relevant:
+                        pen_label = "線の色"
+                    relevant |= {"pen_color", "width_lbl", "width_combo"}
+                elif isinstance(it, (SpotlightItem, MagnifierItem)):
+                    pen_label = "枠の色"
+                    relevant |= {"pen_color", "width_lbl", "width_combo"}
+                elif isinstance(it, (CustomRectItem, CustomEllipseItem, CustomPolygonItem, CustomPathItem)):
+                    pen_label = "枠の色"
+                    brush_label = "塗りの色"
+                    relevant |= {"pen_color", "width_lbl", "width_combo", "brush_color", "fill_lbl", "fill_combo"}
+                elif isinstance(it, CalloutItem):
+                    pen_label = "枠の色"
+                    brush_label = "背景の色"
+                    relevant |= {"text_color", "size_lbl", "size_combo", "pen_color", "brush_color", "fill_lbl", "fill_combo"}
+                elif isinstance(it, CustomTextItem):
+                    brush_label = "背景の色"
+                    relevant |= {"text_color", "size_lbl", "size_combo", "brush_color", "fill_lbl", "fill_combo"}
+                    if it.pen().style() != Qt.PenStyle.NoPen:
                         pen_label = "枠の色"
-                        show |= {"pen_color", "width_lbl", "width_combo"}
-                    elif isinstance(it, (CustomRectItem, CustomEllipseItem, CustomPolygonItem, CustomPathItem)):
-                        pen_label = "枠の色"
-                        brush_label = "塗りの色"
-                        show |= {"pen_color", "width_lbl", "width_combo", "brush_color", "fill_combo"}
-                    elif isinstance(it, CalloutItem):
-                        pen_label = "枠の色"
-                        brush_label = "背景の色"
-                        show |= {"text_color", "size_lbl", "size_combo", "pen_color", "brush_color"}
-                    elif isinstance(it, CustomTextItem):
-                        brush_label = "背景の色"
-                        show |= {"text_color", "size_lbl", "size_combo", "brush_color", "fill_combo"}
-                        if it.pen().style() != Qt.PenStyle.NoPen:
-                            pen_label = "枠の色"
-                            show |= {"pen_color", "width_lbl", "width_combo"}
-                    elif isinstance(it, (NumberStampItem, LabelStampItem)):
-                        if "pen_color" not in show:
-                            pen_label = "スタンプ色"
-                            pen_icon_role = "brush"
-                        show |= {"pen_color", "text_color"}
-                if not show:
-                    hint_text = "ツールを選ぶか、注釈をクリックするとここに色やサイズが表示されます"
-                    show = {"hint_lbl"}
+                        relevant |= {"pen_color", "width_lbl", "width_combo"}
+                elif isinstance(it, (NumberStampItem, LabelStampItem)):
+                    if "pen_color" not in relevant:
+                        pen_label = "スタンプ色"
+                        pen_icon_role = "brush"
+                    relevant |= {"pen_color", "text_color"}
 
-        if _is_qt_alive(getattr(self, "_ctx_pen_btn", None)):
-            self._ctx_pen_btn.setText(pen_label)
-            self._ctx_pen_btn.setProperty("color_role_base_tip", f"{pen_label}を変更")
-            self._ctx_pen_btn.setProperty("color_icon_role", pen_icon_role)
-        if _is_qt_alive(getattr(self, "_ctx_brush_btn", None)):
-            self._ctx_brush_btn.setText(brush_label)
-            self._ctx_brush_btn.setProperty("color_role_base_tip", f"{brush_label}を変更")
-        if _is_qt_alive(getattr(self, "_ctx_hint_lbl", None)) and hint_text:
-            self._ctx_hint_lbl.setText(hint_text)
+        btn_normal = getattr(self, "_color_btn_style_normal", "")
+        btn_active = getattr(self, "_color_btn_style_active", "")
+        lbl_normal = getattr(self, "_style_lbl_normal", "")
+        lbl_active = getattr(self, "_style_lbl_active", "")
 
-        for key, act in self._ctx_actions.items():
-            if _is_qt_alive(act):
-                act.setVisible(key in show)
+        pen_btn = getattr(self, "_ctx_pen_btn", None)
+        if _is_qt_alive(pen_btn):
+            pen_btn.setText(pen_label)
+            pen_btn.setProperty("color_role_base_tip", f"{pen_label}を変更")
+            pen_btn.setProperty("color_icon_role", pen_icon_role)
+            if btn_normal and btn_active:
+                pen_btn.setStyleSheet(btn_active if "pen_color" in relevant else btn_normal)
+
+        text_btn = getattr(self, "_ctx_text_btn", None)
+        if _is_qt_alive(text_btn) and btn_normal and btn_active:
+            text_btn.setStyleSheet(btn_active if "text_color" in relevant else btn_normal)
+
+        brush_btn = getattr(self, "_ctx_brush_btn", None)
+        if _is_qt_alive(brush_btn):
+            brush_btn.setText(brush_label)
+            brush_btn.setProperty("color_role_base_tip", f"{brush_label}を変更")
+            if btn_normal and btn_active:
+                brush_btn.setStyleSheet(btn_active if "brush_color" in relevant else btn_normal)
+
+        for lbl_attr, key in (
+            ("_ctx_fill_lbl", "fill_lbl"),
+            ("_ctx_width_lbl", "width_lbl"),
+            ("_ctx_size_lbl", "size_lbl"),
+        ):
+            lbl = getattr(self, lbl_attr, None)
+            if _is_qt_alive(lbl) and lbl_normal and lbl_active:
+                lbl.setStyleSheet(lbl_active if key in relevant else lbl_normal)
+
+        hint_lbl = getattr(self, "_ctx_hint_lbl", None)
+        if _is_qt_alive(hint_lbl):
+            hint_lbl.setText(hint_text)
+
+        for act in self._ctx_actions.values():
+            if _is_qt_alive(act) and not act.isVisible():
+                act.setVisible(True)
         self.update_color_icons()
 
     def _show_color_popup(self, role_key, anchor_btn):
@@ -447,9 +482,7 @@ class CanvasOpsMixin:
             self.scene.current_font_family = font.family()
             if font.pointSizeF() > 0:
                 self.scene.current_font_size = font.pointSizeF()
-                self.font_size_combo.blockSignals(True)
-                self.font_size_combo.setCurrentText(str(round(self.scene.current_font_size, 1)))
-                self.font_size_combo.blockSignals(False)
+                self._set_numeric_combo_text(self.font_size_combo, self.scene.current_font_size)
             self.scene.current_font_bold = font.bold()
             self.scene.current_font_italic = font.italic()
             self.bold_action.setChecked(font.bold())
@@ -590,7 +623,7 @@ class CanvasOpsMixin:
                 self.scene.current_pen_style = pen.style()
                 if pen.style() in self.pen_style_actions:
                     self.pen_style_actions[pen.style()].setChecked(True)
-                self.width_combo.setCurrentText(str(round(self.scene.pen_width, 1)))
+                self._set_numeric_combo_text(self.width_combo, self.scene.pen_width)
 
                 if hasattr(item, "brush"):
                     brush = item.brush()
@@ -618,7 +651,7 @@ class CanvasOpsMixin:
                 self.scene.current_font_italic = font.italic()
                 self.bold_action.setChecked(font.bold())
                 self.italic_action.setChecked(font.italic())
-                self.font_size_combo.setCurrentText(str(round(self.scene.current_font_size, 1)))
+                self._set_numeric_combo_text(self.font_size_combo, self.scene.current_font_size)
 
                 pen = item.pen()
                 if pen.style() != Qt.PenStyle.NoPen:
@@ -627,7 +660,7 @@ class CanvasOpsMixin:
                     self.scene.current_pen_style = pen.style()
                     if pen.style() in self.pen_style_actions:
                         self.pen_style_actions[pen.style()].setChecked(True)
-                    self.width_combo.setCurrentText(str(round(self.scene.pen_width, 1)))
+                    self._set_numeric_combo_text(self.width_combo, self.scene.pen_width)
 
                 brush = item.brush()
                 if brush.style() != Qt.BrushStyle.NoBrush:

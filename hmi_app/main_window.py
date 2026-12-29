@@ -3,11 +3,11 @@
 import os
 from PyQt6.QtCore import QSize, QTimer, Qt
 from PyQt6.QtGui import QAction, QActionGroup, QDoubleValidator, QGuiApplication, QIcon, QKeySequence
-from PyQt6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu, QSizePolicy, QStatusBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget
-from hmi_app.constants import ALLOWED_PDF_NAV_WHEEL_MODES, APP_NAME, LINE_OPTIONS, QUICK_COLORS, SETTINGS_FILENAME, SHAPE_OPTIONS, STAMP_PRESETS
+from PyQt6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu, QStatusBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget
+from hmi_app.constants import ALLOWED_PDF_NAV_WHEEL_MODES, APP_NAME, LINE_OPTIONS, SETTINGS_FILENAME, SHAPE_OPTIONS, STAMP_PRESETS
 from hmi_app.helpers import _is_qt_alive, _normalize_recent_files, resource_path
 from hmi_app.items import MarginHandleItem
-from hmi_app.dialogs import AboutDialog, ColorSwatchButton, CropActionBar, HelpCenterDialog, PageThumbnailPanel, ToastBanner
+from hmi_app.dialogs import AboutDialog, CropActionBar, HelpCenterDialog, PageThumbnailPanel, ToastBanner
 
 from hmi_app.window_canvas_ops import CanvasOpsMixin
 from hmi_app.window_file_ops import FileOpsMixin
@@ -842,13 +842,123 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         dialog = AboutDialog(self)
         dialog.exec()
     def init_toolbar(self):
-        # ＝＝＝ 1段目のツールバー（ファイル操作、表示、ページ遷移） ＝＝＝
+        # ＝＝＝ メニューバー右端（ズーム・ページ移動・設定保存） ＝＝＝
+        mb_corner = QWidget(self.menuBar())
+        mb_corner.setStyleSheet("background: transparent;")
+        mb_layout = QHBoxLayout(mb_corner)
+        mb_layout.setContentsMargins(0, 1, 6, 1)
+        mb_layout.setSpacing(2)
+
+        def _add_mb_btn(text, tip, slot):
+            b = QToolButton(mb_corner)
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QToolButton { padding: 0px 5px; font-size: 8.1pt; min-height: 17px; "
+                "border: 1px solid transparent; border-radius: 3px; color: #1B2430; }"
+                "QToolButton:hover { background-color: #E8F1FA; border-color: #B5CCE5; color: #005FB8; }"
+                "QToolButton:pressed { background-color: #D6E6F7; }"
+            )
+            b.clicked.connect(slot)
+            mb_layout.addWidget(b)
+            return b
+
+        _add_mb_btn("🔍-", "表示を縮小 (Ctrl+- / Ctrl+ホイール下)", self.zoom_out)
+        _add_mb_btn("🔍+", "表示を拡大 (Ctrl++ / Ctrl+ホイール上)", self.zoom_in)
+        _add_mb_btn("100%", "等倍(100%)表示に戻す (Ctrl+0)", self.zoom_reset)
+        _add_mb_btn("全体", "画面サイズに合わせて全体を表示 (Ctrl+9)", self.fit_to_view)
+
+        mb_sep0 = QFrame(mb_corner)
+        mb_sep0.setFrameShape(QFrame.Shape.VLine)
+        mb_sep0.setStyleSheet("color: #DCE3EC;")
+        mb_sep0.setFixedHeight(15)
+        mb_layout.addWidget(mb_sep0)
+
+        self.prev_page_action = QAction("◀ 前", self)
+        self.prev_page_action.setToolTip("PDFの前のページへ移動")
+        self.prev_page_action.triggered.connect(lambda: self.change_page(-1))
+        self.prev_page_action.setEnabled(False)
+        self.prev_page_btn = QToolButton(mb_corner)
+        self.prev_page_btn.setDefaultAction(self.prev_page_action)
+        self.prev_page_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mb_layout.addWidget(self.prev_page_btn)
+
+        self.page_jump_action = QAction("", self)
+        self.page_jump_action.setToolTip("クリックしてページ番号を指定移動")
+        self.page_jump_action.triggered.connect(self.jump_to_pdf_page)
+        self.page_jump_action.setVisible(False)
+        self.page_jump_btn = QToolButton(mb_corner)
+        self.page_jump_btn.setDefaultAction(self.page_jump_action)
+        self.page_jump_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.page_jump_btn.setVisible(False)
+        mb_layout.addWidget(self.page_jump_btn)
+
+        self.next_page_action = QAction("次 ▶", self)
+        self.next_page_action.setToolTip("PDFの次のページへ移動")
+        self.next_page_action.triggered.connect(lambda: self.change_page(1))
+        self.next_page_action.setEnabled(False)
+        self.next_page_btn = QToolButton(mb_corner)
+        self.next_page_btn.setDefaultAction(self.next_page_action)
+        self.next_page_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mb_layout.addWidget(self.next_page_btn)
+
+        self.page_nav_btn = QToolButton(mb_corner)
+        self.page_nav_btn.setText("移動方法 ▾")
+        self.page_nav_btn.setToolTip("複数ページの移動方法（サムネイル・ホイール・キー）を選択")
+        self.page_nav_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.page_nav_btn.setMenu(self.page_nav_menu)
+        self.page_nav_btn.setVisible(False)
+        self.page_nav_btn_action = None
+        mb_layout.addWidget(self.page_nav_btn)
+
+        mb_sep = QFrame(mb_corner)
+        mb_sep.setFrameShape(QFrame.Shape.VLine)
+        mb_sep.setStyleSheet("color: #DCE3EC;")
+        mb_sep.setFixedHeight(15)
+        mb_layout.addWidget(mb_sep)
+
+        self.toolbar_save_settings_btn = QToolButton(mb_corner)
+        self.toolbar_save_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toolbar_save_settings_btn.clicked.connect(lambda: self.save_app_settings(notify=True))
+        self._update_save_settings_button_ui()
+        mb_layout.addWidget(self.toolbar_save_settings_btn)
+
+        self._mb_corner = mb_corner
+        self.menuBar().setCornerWidget(mb_corner, Qt.Corner.TopRightCorner)
+
+        def _add_compact_action_btn(tb, action, text):
+            btn = QToolButton(tb)
+            btn.setText(text)
+            btn.setToolTip(action.toolTip() or action.text())
+            btn.setEnabled(action.isEnabled())
+            btn.setVisible(action.isVisible())
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                "QToolButton { padding: 1px 4px; font-size: 8.3pt; min-height: 18px; }"
+            )
+            btn.clicked.connect(action.trigger)
+
+            def _sync_btn(b=btn, a=action):
+                b.setEnabled(a.isEnabled())
+                b.setToolTip(a.toolTip() or a.text())
+                b.setVisible(a.isVisible())
+
+            action.changed.connect(_sync_btn)
+            tb.addWidget(btn)
+            return btn
+
+        # ＝＝＝ 1段目のツールバー（ファイル操作・編集・ズーム） ＝＝＝
         toolbar1 = QToolBar("File and View Toolbar")
         toolbar1.setMovable(False)
-        toolbar1.setIconSize(QSize(14, 14))
+        toolbar1.setIconSize(QSize(13, 13))
+        toolbar1.setStyleSheet(
+            "QToolBar { spacing: 1px; padding: 1px 3px; }"
+            "QToolButton { padding: 1px 4px; font-size: 8.3pt; min-height: 18px; }"
+        )
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar1)
 
-        # 1. ファイル操作（メニューバーと同一QActionインスタンスを共有）
+        # 1. ファイル操作（メニューバーと同一QActionインスタンスを共有し、長い表示名のみ短縮）
         toolbar1.addAction(self.save_action)
         self.overwrite_protect_btn = QToolButton(toolbar1)
         self.overwrite_protect_btn.setCheckable(True)
@@ -859,14 +969,14 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.overwrite_protect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.overwrite_protect_btn.clicked.connect(self.toggle_overwrite_protection)
         toolbar1.addWidget(self.overwrite_protect_btn)
-        toolbar1.addAction(self.save_as_action)
-        toolbar1.addAction(self.save_as_resize_action)
-        toolbar1.addAction(self.save_project_action)
-        toolbar1.addAction(self.save_all_tabs_action)
-        toolbar1.addAction(self.file_tools_action)
+        _add_compact_action_btn(toolbar1, self.save_as_action, "💾 別名保存")
+        _add_compact_action_btn(toolbar1, self.save_as_resize_action, "📉 容量変更")
+        _add_compact_action_btn(toolbar1, self.save_project_action, "📦 プロジェクト")
+        _add_compact_action_btn(toolbar1, self.save_all_tabs_action, "📑 まとめ")
+        _add_compact_action_btn(toolbar1, self.file_tools_action, "🗂️ 分割/結合")
         toolbar1.addAction(self.open_action)
 
-        capture_toolbar_action = QAction("📸 画面撮影", self)
+        capture_toolbar_action = QAction("📸 撮影", self)
         capture_toolbar_action.setToolTip("画面の任意範囲を撮影してすぐ編集 (Ctrl+Shift+A)")
         capture_toolbar_action.triggered.connect(lambda: self.start_screen_capture(insert_as_annotation=False))
         toolbar1.addAction(capture_toolbar_action)
@@ -880,175 +990,107 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
 
         toolbar1.addSeparator()
 
-        # Undo/Redo（メニューバーと同一QActionインスタンスを共有）
+        # Undo/Redo + 編集操作
         toolbar1.addAction(self.undo_action)
         toolbar1.addAction(self.redo_action)
-
         toolbar1.addSeparator()
-
-        # ズーム操作
-        zoom_out_action = QAction("🔍- 縮小", self)
-        zoom_out_action.setToolTip("表示を縮小 (Ctrl+- / Ctrl+ホイール下)")
-        zoom_out_action.triggered.connect(self.zoom_out)
-        toolbar1.addAction(zoom_out_action)
-
-        zoom_in_action = QAction("🔍+ 拡大", self)
-        zoom_in_action.setToolTip("表示を拡大 (Ctrl++ / Ctrl+ホイール上)")
-        zoom_in_action.triggered.connect(self.zoom_in)
-        toolbar1.addAction(zoom_in_action)
-
-        zoom_reset_action = QAction("🔍 100%", self)
-        zoom_reset_action.setToolTip("等倍(100%)表示に戻す (Ctrl+0)")
-        zoom_reset_action.triggered.connect(self.zoom_reset)
-        toolbar1.addAction(zoom_reset_action)
-
-        zoom_fit_action = QAction("🖥️ 全体表示", self)
-        zoom_fit_action.setToolTip("画面サイズに合わせて全体を表示 (Ctrl+9)")
-        zoom_fit_action.triggered.connect(self.fit_to_view)
-        toolbar1.addAction(zoom_fit_action)
-
-        toolbar1.addSeparator()
-
-        # クイックカラーパレット（1クリック色切替）＋ スポイト
-        palette_widget = QWidget(self)
-        palette_layout = QHBoxLayout(palette_widget)
-        palette_layout.setContentsMargins(2, 0, 2, 0)
-        palette_layout.setSpacing(3)
-        for cname, chex in QUICK_COLORS:
-            sw = ColorSwatchButton(cname, chex, palette_widget)
-            sw.leftPicked.connect(self._apply_quick_color_left)
-            sw.rightPicked.connect(self._apply_quick_color_right)
-            palette_layout.addWidget(sw)
-        toolbar1.addWidget(palette_widget)
-
-        self.tool_actions = {}
-        act_eyedropper = QAction("💉 スポイト", self)
-        act_eyedropper.setCheckable(True)
-        act_eyedropper.setToolTip("画像上の色を取得 (I) [左クリック: 線/枠色 / 右クリック: 背景/塗色]")
-        act_eyedropper.triggered.connect(lambda checked: self.set_tool("eyedropper"))
-        toolbar1.addAction(act_eyedropper)
-        self.tool_actions["eyedropper"] = act_eyedropper
-
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        toolbar1.addWidget(spacer)
-
-        # ページ遷移
-        self.prev_page_action = QAction("◀ 前ページ", self)
-        self.prev_page_action.setToolTip("PDFの前のページへ移動")
-        self.prev_page_action.triggered.connect(lambda: self.change_page(-1))
-        self.prev_page_action.setEnabled(False)
-        toolbar1.addAction(self.prev_page_action)
-
-        self.page_jump_action = QAction("", self)
-        self.page_jump_action.setToolTip("クリックしてページ番号を指定移動")
-        self.page_jump_action.triggered.connect(self.jump_to_pdf_page)
-        self.page_jump_action.setVisible(False)
-        toolbar1.addAction(self.page_jump_action)
-
-        self.next_page_action = QAction("次ページ ▶", self)
-        self.next_page_action.setToolTip("PDFの次のページへ移動")
-        self.next_page_action.triggered.connect(lambda: self.change_page(1))
-        self.next_page_action.setEnabled(False)
-        toolbar1.addAction(self.next_page_action)
-
-        self.page_nav_btn = QToolButton(self)
-        self.page_nav_btn.setText("移動方法 ▾")
-        self.page_nav_btn.setToolTip("複数ページの移動方法（サムネイル・ホイール・キー）を選択")
-        self.page_nav_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.page_nav_btn.setMenu(self.page_nav_menu)
-        self.page_nav_btn_action = toolbar1.addWidget(self.page_nav_btn)
-        self.page_nav_btn_action.setVisible(False)
-
-        toolbar1.addSeparator()
-
-        self.toolbar_save_settings_btn = QToolButton(self)
-        self.toolbar_save_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.toolbar_save_settings_btn.clicked.connect(lambda: self.save_app_settings(notify=True))
-        self._update_save_settings_button_ui()
-        toolbar1.addWidget(self.toolbar_save_settings_btn)
+        toolbar1.addAction(self.copy_action)
+        toolbar1.addAction(self.cut_action)
+        toolbar1.addAction(self.paste_action)
+        toolbar1.addAction(self.delete_action)
 
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
 
-        # ＝＝＝ 2段目のツールバー（基本ツール ＋ 選択中ツール専用のシンプル設定バー） ＝＝＝
+        # ＝＝＝ 2段目のツールバー（描画ツール＋線種/図形種＋色・背景・透過・太さ・サイズ・スポイト） ＝＝＝
         toolbar2 = QToolBar("Draw Toolbar")
         toolbar2.setMovable(False)
         toolbar2.setIconSize(QSize(13, 13))
+        toolbar2.setStyleSheet(
+            "QToolBar { spacing: 1px; padding: 1px 2px; }"
+            "QToolButton { padding: 1px 2px; font-size: 8.1pt; min-height: 18px; }"
+            "QToolBar QLabel { font-size: 8.0pt; padding-left: 2px; padding-right: 0px; }"
+        )
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar2)
 
-        def _make_ctx_color_btn(role_key, text):
-            btn = QToolButton(toolbar2)
-            btn.setText(text)
-            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-            btn.setIconSize(QSize(14, 14))
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setProperty("color_role_key", role_key)
-            btn.setProperty("color_role_base_tip", f"{text}を変更")
-            btn.setStyleSheet(
-                "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D2DE; border-radius: 4px; "
-                "color: #1B2430; font-size: 8.5pt; padding: 1px 7px; min-height: 19px; }"
-                "QToolButton:hover { background-color: #E8F1FA; border: 1px solid #005FB8; color: #005FB8; }"
-                "QToolButton:pressed { background-color: #D6E6F7; border: 1px solid #004E98; }"
-            )
-            btn.clicked.connect(lambda _c=False, rk=role_key, b=btn: self._show_color_popup(rk, b))
-            return btn
+        self.tool_actions = {}
 
-        # 左側: 固定の基本ツール一覧（常にスッキリ同じ位置）
-        act_sel = QAction("↖️ 選択", self)
+        # 左側: 固定の基本ツール一覧（線種・図形種も常に表示）
+        act_sel = QAction("↖選択", self)
         act_sel.setCheckable(True)
         act_sel.setToolTip("注釈の選択・移動・リサイズ (V / Esc)")
         act_sel.triggered.connect(lambda checked: self.set_tool("select"))
         toolbar2.addAction(act_sel)
         self.tool_actions["select"] = act_sel
 
-        act_line = QAction("📏 線", self)
+        act_line = QAction("📏線", self)
         act_line.setCheckable(True)
         act_line.setToolTip("直線・矢印・カーブ矢印・折れ線矢印・曲線・マーカー (L / A / K / J / P / H)")
         act_line.triggered.connect(lambda checked: self.set_tool("line"))
         toolbar2.addAction(act_line)
         self.tool_actions["line"] = act_line
 
-        act_shape = QAction("🔲 図形", self)
+        self.line_combo = QComboBox(self)
+        self.line_combo.addItems([label for label, _ in LINE_OPTIONS])
+        self.line_combo.setStyleSheet(
+            "QComboBox { min-width: 66px; max-width: 80px; font-size: 8.0pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 14px; }"
+        )
+        self.line_combo.setToolTip("線の種類を選択（カーブ矢印・折れ線矢印も選択可）")
+        self.line_combo.currentIndexChanged.connect(self.change_line_type)
+        toolbar2.addWidget(self.line_combo)
+
+        act_shape = QAction("🔲図形", self)
         act_shape.setCheckable(True)
         act_shape.setToolTip("図形・モザイク・ぼかし・連番/定型スタンプ・スポットライト・ルーペ (R/O/M/U/N/G/S/Z)")
         act_shape.triggered.connect(lambda checked: self.set_tool("shape"))
         toolbar2.addAction(act_shape)
         self.tool_actions["shape"] = act_shape
 
-        act_text = QAction("🔤 文字", self)
+        self.shape_combo = QComboBox(self)
+        self.shape_combo.addItems([label for label, _ in SHAPE_OPTIONS])
+        self.shape_combo.setMaxVisibleItems(18)
+        self.shape_combo.setStyleSheet(
+            "QComboBox { min-width: 78px; max-width: 92px; font-size: 8.0pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 14px; }"
+        )
+        self.shape_combo.setToolTip("図形・括弧・記号・モザイク・ぼかし・スタンプ・注目枠・ルーペを選択")
+        self.shape_combo.currentIndexChanged.connect(self.change_shape_type)
+        toolbar2.addWidget(self.shape_combo)
+
+        act_text = QAction("🔤文字", self)
         act_text.setCheckable(True)
         act_text.setToolTip("テキストを入力して好きな位置へ配置 (T)")
         act_text.triggered.connect(lambda checked: self.set_tool("text"))
         toolbar2.addAction(act_text)
         self.tool_actions["text"] = act_text
 
-        act_callout = QAction("💬 吹出", self)
+        act_callout = QAction("💬吹出", self)
         act_callout.setCheckable(True)
         act_callout.setToolTip("矢印しっぽ付き吹き出しをドラッグで一発作成 (B)")
         act_callout.triggered.connect(lambda checked: self.set_tool("callout"))
         toolbar2.addAction(act_callout)
         self.tool_actions["callout"] = act_callout
 
-        act_insert_img = QAction("🖼️ 挿入", self)
+        act_insert_img = QAction("🖼挿入", self)
         act_insert_img.setToolTip("別の画像やPDFページを注釈として挿入")
         act_insert_img.triggered.connect(self.insert_image)
         toolbar2.addAction(act_insert_img)
 
-        act_crop = QAction("✂️ 切抜", self)
+        act_crop = QAction("✂切抜", self)
         act_crop.setCheckable(True)
         act_crop.setToolTip("必要な範囲だけをドラッグしてトリミング (C)")
         act_crop.triggered.connect(lambda checked: self.set_tool("crop"))
         toolbar2.addAction(act_crop)
         self.tool_actions["crop"] = act_crop
 
-        act_add_margin = QAction("⏹️ 余白", self)
+        act_add_margin = QAction("⏹余白", self)
         act_add_margin.setCheckable(True)
         act_add_margin.setToolTip("周囲の青いバーをドラッグして余白を拡張・削減")
         act_add_margin.triggered.connect(lambda checked: self.set_tool("margin"))
         toolbar2.addAction(act_add_margin)
         self.tool_actions["margin"] = act_add_margin
 
-        act_eraser = QAction("🧹 消去", self)
+        act_eraser = QAction("🧹消去", self)
         act_eraser.setCheckable(True)
         act_eraser.setToolTip("消しゴム: ドラッグして触れた注釈をまとめて消去 (E)")
         act_eraser.triggered.connect(lambda checked: self.set_tool("eraser"))
@@ -1056,92 +1098,117 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.tool_actions["eraser"] = act_eraser
 
         self.tool_actions["select"].setChecked(True)
+
         toolbar2.addSeparator()
 
-        # 中央: 選択中ツール・注釈に必要な色や設定だけを表示する動的コンテキスト欄
+        self._color_btn_style_normal = (
+            "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D2DE; border-radius: 4px; "
+            "color: #1B2430; font-size: 8.0pt; padding: 1px 3px; min-height: 18px; }"
+            "QToolButton:hover { background-color: #E8F1FA; border: 1px solid #005FB8; color: #005FB8; }"
+            "QToolButton:pressed { background-color: #D6E6F7; border: 1px solid #004E98; }"
+        )
+        self._color_btn_style_active = (
+            "QToolButton { background-color: #EAF3FC; border: 1px solid #6FA8DC; border-radius: 4px; "
+            "color: #0E4278; font-size: 8.0pt; font-weight: bold; padding: 1px 3px; min-height: 18px; }"
+            "QToolButton:hover { background-color: #DCEBFA; border: 1px solid #005FB8; color: #004E98; }"
+            "QToolButton:pressed { background-color: #CCE0F5; border: 1px solid #004E98; }"
+        )
+        self._style_lbl_normal = "color: #344356; font-weight: normal; font-size: 8.0pt; padding-left: 2px; padding-right: 0px;"
+        self._style_lbl_active = "color: #0E4278; font-weight: bold; font-size: 8.0pt; padding-left: 2px; padding-right: 0px;"
+
+        def _make_ctx_color_btn(role_key, text, min_w):
+            btn = QToolButton(toolbar2)
+            btn.setText(text)
+            btn.setMinimumWidth(min_w)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            btn.setIconSize(QSize(13, 13))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setProperty("color_role_key", role_key)
+            btn.setProperty("color_role_base_tip", f"{text}を変更")
+            btn.setStyleSheet(self._color_btn_style_normal)
+            btn.clicked.connect(lambda _c=False, rk=role_key, b=btn: self._show_color_popup(rk, b))
+            return btn
+
         self._ctx_actions = {}
 
-        self.line_combo = QComboBox(self)
-        self.line_combo.addItems([label for label, _ in LINE_OPTIONS])
-        self.line_combo.setStyleSheet("QComboBox { min-width: 82px; }")
-        self.line_combo.setToolTip("線の種類を選択（カーブ矢印・折れ線矢印も選択可）")
-        self.line_combo.currentIndexChanged.connect(self.change_line_type)
-        self._ctx_actions["line_combo"] = toolbar2.addWidget(self.line_combo)
-
-        self.shape_combo = QComboBox(self)
-        self.shape_combo.addItems([label for label, _ in SHAPE_OPTIONS])
-        self.shape_combo.setMaxVisibleItems(18)
-        self.shape_combo.setStyleSheet("QComboBox { min-width: 102px; }")
-        self.shape_combo.setToolTip("図形・括弧・記号・モザイク・ぼかし・スタンプ・注目枠・ルーペを選択")
-        self.shape_combo.currentIndexChanged.connect(self.change_shape_type)
-        self._ctx_actions["shape_combo"] = toolbar2.addWidget(self.shape_combo)
-
-        self._ctx_pen_btn = _make_ctx_color_btn("pen", "線の色")
+        self._ctx_pen_btn = _make_ctx_color_btn("pen", "線・枠の色", 80)
         self._ctx_actions["pen_color"] = toolbar2.addWidget(self._ctx_pen_btn)
 
-        self._ctx_text_btn = _make_ctx_color_btn("text", "文字の色")
+        self._ctx_text_btn = _make_ctx_color_btn("text", "文字の色", 68)
         self._ctx_actions["text_color"] = toolbar2.addWidget(self._ctx_text_btn)
 
-        self._ctx_brush_btn = _make_ctx_color_btn("brush", "塗りの色")
+        self._ctx_brush_btn = _make_ctx_color_btn("brush", "背景・塗色", 80)
         self._ctx_actions["brush_color"] = toolbar2.addWidget(self._ctx_brush_btn)
 
         self._pen_color_btns = [self._ctx_pen_btn]
         self._text_color_btns = [self._ctx_text_btn]
         self._brush_color_btns = [self._ctx_brush_btn]
 
+        self._ctx_fill_lbl = QLabel("塗り:")
+        self._ctx_fill_lbl.setStyleSheet(self._style_lbl_normal)
+        self._ctx_actions["fill_lbl"] = toolbar2.addWidget(self._ctx_fill_lbl)
         self.fill_combo = QComboBox(self)
         self.fill_combo.addItems(["透過(枠)", "塗りつぶし", "半透明塗り"])
-        self.fill_combo.setStyleSheet("QComboBox { min-width: 76px; }")
-        self.fill_combo.setToolTip("図形やテキスト背景の塗りつぶしモードを選択")
+        self.fill_combo.setStyleSheet(
+            "QComboBox { min-width: 72px; max-width: 82px; font-size: 8.0pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 14px; }"
+        )
+        self.fill_combo.setToolTip("図形やテキスト背景の塗りつぶし/透過モードを選択")
         self.fill_combo.currentIndexChanged.connect(self.change_fill_mode)
         self._ctx_actions["fill_combo"] = toolbar2.addWidget(self.fill_combo)
 
         self._ctx_width_lbl = QLabel("太さ:")
+        self._ctx_width_lbl.setStyleSheet(self._style_lbl_normal)
         self._ctx_actions["width_lbl"] = toolbar2.addWidget(self._ctx_width_lbl)
         self.width_combo = QComboBox(self)
         self.width_combo.setEditable(True)
-        self.width_combo.setMaximumWidth(56)
+        self.width_combo.setStyleSheet(
+            "QComboBox { min-width: 48px; max-width: 54px; font-size: 8.0pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 14px; }"
+        )
         self.width_combo.setValidator(QDoubleValidator(0.1, 200.0, 1, self.width_combo))
         width_options = ["0.5", "1.0", "1.5", "2.0", "3.0", "4.0", "5.0", "6.0", "8.0", "10.0", "12.0", "15.0", "20.0", "30.0", "50.0"]
         self.width_combo.addItems(width_options)
-        self.width_combo.setCurrentText(str(float(self.scene.pen_width)))
+        self._set_numeric_combo_text(self.width_combo, self.scene.pen_width)
         self.width_combo.setToolTip("線・図形枠・消しゴムの太さ(px)を指定 ([ / ] キーでも増減)")
         self.width_combo.activated.connect(self._on_width_combo_activated)
         self.width_combo.currentTextChanged.connect(self.change_pen_width_text)
         if self.width_combo.lineEdit():
+            self.width_combo.lineEdit().setCursorPosition(0)
             self.width_combo.lineEdit().editingFinished.connect(self._commit_pending_property_state)
         self._ctx_actions["width_combo"] = toolbar2.addWidget(self.width_combo)
 
         self._ctx_size_lbl = QLabel("サイズ:")
+        self._ctx_size_lbl.setStyleSheet(self._style_lbl_normal)
         self._ctx_actions["size_lbl"] = toolbar2.addWidget(self._ctx_size_lbl)
         self.font_size_combo = QComboBox(self)
         self.font_size_combo.setEditable(True)
-        self.font_size_combo.setMaximumWidth(56)
+        self.font_size_combo.setStyleSheet(
+            "QComboBox { min-width: 48px; max-width: 54px; font-size: 8.0pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 14px; }"
+        )
         self.font_size_combo.setValidator(QDoubleValidator(1.0, 500.0, 1, self.font_size_combo))
         font_size_options = ["8", "10", "12", "14", "16", "18", "20", "24", "28", "32", "36", "48", "60", "72", "96", "120"]
         self.font_size_combo.addItems(font_size_options)
-        self.font_size_combo.setCurrentText(str(int(self.scene.current_font_size)))
+        self._set_numeric_combo_text(self.font_size_combo, self.scene.current_font_size)
         self.font_size_combo.setToolTip("テキストの文字サイズ(pt)を指定")
         self.font_size_combo.activated.connect(self._on_font_size_combo_activated)
         self.font_size_combo.currentTextChanged.connect(self.change_font_size_text)
         if self.font_size_combo.lineEdit():
+            self.font_size_combo.lineEdit().setCursorPosition(0)
             self.font_size_combo.lineEdit().editingFinished.connect(self._commit_pending_property_state)
         self._ctx_actions["size_combo"] = toolbar2.addWidget(self.font_size_combo)
 
-        self._ctx_hint_lbl = QLabel("ツールを選ぶか、注釈をクリックするとここに色やサイズが表示されます")
-        self._ctx_hint_lbl.setStyleSheet("color: #6B7787; font-weight: normal; font-size: 8.2pt; padding-left: 4px;")
-        self._ctx_actions["hint_lbl"] = toolbar2.addWidget(self._ctx_hint_lbl)
-
-        tb2_spacer = QWidget()
-        tb2_spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        toolbar2.addWidget(tb2_spacer)
-
-        # 右端: 編集操作
         toolbar2.addSeparator()
-        toolbar2.addAction(self.copy_action)
-        toolbar2.addAction(self.cut_action)
-        toolbar2.addAction(self.paste_action)
-        toolbar2.addAction(self.delete_action)
+
+        act_eyedropper = QAction("💉スポイト", self)
+        act_eyedropper.setCheckable(True)
+        act_eyedropper.setToolTip("画像上の色を取得 (I) [左クリック: 線/枠色 / 右クリック: 背景/塗色]")
+        act_eyedropper.triggered.connect(lambda checked: self.set_tool("eyedropper"))
+        toolbar2.addAction(act_eyedropper)
+        self.tool_actions["eyedropper"] = act_eyedropper
+
+        self._ctx_hint_lbl = None
     def _build_quick_hint_bar(self, parent):
         """キャンバスの邪魔にならないコンパクトな操作ヒントバーを生成する"""
         bar = QFrame(parent)
@@ -1305,6 +1372,20 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             self._last_window_title = title
             self.setWindowTitle(title)
         self._update_tab_title(self._active_doc_tab)
+    def _sync_menubar_corner_width(self):
+        """メニューバー右端コーナーの必要幅を再計算してボタン切れや省略(...)を防ぐ"""
+        mb_corner = getattr(self, "_mb_corner", None)
+        if not _is_qt_alive(mb_corner):
+            return
+        mb_layout = mb_corner.layout()
+        if mb_layout is None:
+            return
+        mb_layout.invalidate()
+        mb_layout.activate()
+        want_w = mb_layout.sizeHint().width()
+        if want_w > 0 and (mb_corner.width() != want_w or mb_corner.minimumWidth() != want_w):
+            mb_corner.setFixedWidth(want_w)
+            self.menuBar().setCornerWidget(mb_corner, Qt.Corner.TopRightCorner)
     def update_ui_state(self):
         """ボタンの有効状態・タイトル・キャンバス情報表示を一括同期する"""
         if self._is_closing or not _is_qt_alive(self.scene):
@@ -1359,8 +1440,13 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             self.next_page_action.setEnabled(False)
             self.page_jump_action.setVisible(False)
 
-        if hasattr(self, "page_nav_btn_action"):
+        if hasattr(self, "page_jump_btn") and _is_qt_alive(self.page_jump_btn):
+            self.page_jump_btn.setVisible(total > 0)
+        if hasattr(self, "page_nav_btn") and _is_qt_alive(self.page_nav_btn):
+            self.page_nav_btn.setVisible(has_multi)
+        if getattr(self, "page_nav_btn_action", None) is not None:
             self.page_nav_btn_action.setVisible(has_multi)
+        self._sync_menubar_corner_width()
         if _is_qt_alive(self.view):
             self.view.set_page_wheel_config(self.pdf_nav_wheel_mode, has_multi)
         if hasattr(self, "thumbnail_panel") and _is_qt_alive(self.thumbnail_panel):

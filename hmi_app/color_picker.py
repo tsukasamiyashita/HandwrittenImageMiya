@@ -2,7 +2,7 @@
 
 import contextlib
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -22,7 +22,6 @@ from PyQt6.QtWidgets import (
     QWidget,
     QWidgetAction,
 )
-from hmi_app.constants import DEFAULT_FONT_FAMILY
 from hmi_app.serializer import color_to_hex, hex_to_color
 
 MAX_RECENT_COLORS = 12
@@ -83,40 +82,28 @@ def _normalize_hex_key(color):
 
 
 def create_role_color_icon(color, role_key="brush", size=14):
-    """どの色ボタンか一目で判別できる役割別カラーアイコンを生成する（pen:枠 / text:A / brush:塗り）"""
+    """現在の色を単純で分かりやすい単色スウォッチアイコンとして生成する（半透明時は格子模様付き）"""
     qc = QColor(color)
+    if not qc.isValid():
+        qc = QColor("#000000")
+    size = max(4, int(size))
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     try:
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(1.0, 1.0, size - 2.0, size - 2.0)
-        if role_key == "pen":
-            # 太めの色付き枠（線・枠の色を直感表示）
-            p.fillRect(r, QColor("#FFFFFF"))
-            if qc.alpha() < 255:
-                _draw_checkerboard(p, r, cell=4)
-            p.setPen(QPen(qc, 3.0))
-            p.drawRect(QRectF(2.0, 2.0, size - 4.0, size - 4.0))
-        elif role_key == "text":
-            # 「A」＋下線バー（文字の色を直感表示）
-            bg_col = QColor("#2B3440") if qc.lightness() > 215 else QColor("#FFFFFF")
-            p.fillRect(r, bg_col)
-            p.setPen(QPen(QColor("#B4BEC9"), 1.0))
-            p.drawRect(r)
-            font = QFont(DEFAULT_FONT_FAMILY, max(7, round(size * 0.56)))
-            font.setBold(True)
-            p.setFont(font)
-            p.setPen(qc)
-            p.drawText(QRectF(0.0, -0.5, float(size), float(size) - 2.5), Qt.AlignmentFlag.AlignCenter, "A")
-            p.fillRect(QRectF(2.0, size - 3.6, size - 4.0, 2.4), qc)
-        else:
-            # 塗りつぶし正方形（透過時はチェッカーボードを表示）
-            if qc.alpha() < 255:
-                _draw_checkerboard(p, r, cell=4)
-            p.fillRect(r, qc)
-            p.setPen(QPen(QColor("#7D8896"), 1.0))
-            p.drawRect(r)
+        path = QPainterPath()
+        path.addRoundedRect(r, 2.5, 2.5)
+        p.save()
+        p.setClipPath(path)
+        if qc.alpha() < 255:
+            _draw_checkerboard(p, r, cell=4)
+        p.fillRect(r, qc)
+        p.restore()
+        border_col = QColor("#8D99A6") if qc.lightness() > 215 else QColor("#6C7886")
+        p.setPen(QPen(border_col, 1.0))
+        p.drawRoundedRect(r, 2.5, 2.5)
     finally:
         p.end()
     return QIcon(pm)
