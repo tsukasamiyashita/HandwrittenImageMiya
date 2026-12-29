@@ -1591,3 +1591,115 @@ class MarginHandleItem(QGraphicsRectItem):
             event.accept()
         else:
             super().mouseReleaseEvent(event)
+
+
+class DimensionItem(CustomLineItem):
+    """2点間の距離（px または基準縮尺換算の実寸 mm/cm/m）を寸法線＋ラベルで表示する計測アイテム"""
+
+    def __init__(self, line, pen, custom_label=""):
+        self._custom_label = str(custom_label or "")
+        super().__init__(line, pen)
+
+    def custom_label(self):
+        return self._custom_label
+
+    def setCustomLabel(self, text):
+        self.prepareGeometryChange()
+        self._custom_label = str(text or "")
+        self.update()
+
+    def display_text(self):
+        if self._custom_label:
+            return self._custom_label
+        px_len = self.line().length()
+        sc = self.scene()
+        scale = float(getattr(sc, "dimension_scale", 1.0)) if sc is not None else 1.0
+        unit = str(getattr(sc, "dimension_unit", "px")) if sc is not None else "px"
+        val = px_len * scale
+        if unit == "px":
+            return f"{round(val)} px"
+        return f"{val:.1f} {unit}"
+
+    def _geometry_metrics(self):
+        line = self.line()
+        dx = line.p2().x() - line.p1().x()
+        dy = line.p2().y() - line.p1().y()
+        length = math.hypot(dx, dy)
+        if length < 1e-4:
+            return None
+        ux, uy = dx / length, dy / length
+        nx, ny = -uy, ux
+        return ux, uy, nx, ny, length
+
+    def boundingRect(self):
+        extra = max(36.0, self.pen().widthF() * 4.0 + 28.0)
+        return super().boundingRect().adjusted(-extra, -extra, extra, extra)
+
+    def paint(self, painter, option, widget=None):
+        metrics = self._geometry_metrics()
+        if metrics is None:
+            return
+        ux, uy, nx, ny, _ = metrics
+        line = self.line()
+        p1, p2 = line.p1(), line.p2()
+        pen = QPen(self.pen())
+        tick = max(8.0, pen.widthF() * 3.0)
+        arrow_len = max(9.0, pen.widthF() * 3.2)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        # 本体線
+        painter.setPen(pen)
+        painter.drawLine(line)
+
+        # 両端の垂直目盛線・矢尻（実線）
+        solid = QPen(pen)
+        solid.setStyle(Qt.PenStyle.SolidLine)
+        painter.setPen(solid)
+        painter.drawLine(QPointF(p1.x() - nx * tick, p1.y() - ny * tick), QPointF(p1.x() + nx * tick, p1.y() + ny * tick))
+        painter.drawLine(QPointF(p2.x() - nx * tick, p2.y() - ny * tick), QPointF(p2.x() + nx * tick, p2.y() + ny * tick))
+
+        hw = arrow_len * 0.42
+        painter.drawPolyline(QPolygonF([
+            QPointF(p1.x() + ux * arrow_len + nx * hw, p1.y() + uy * arrow_len + ny * hw),
+            p1,
+            QPointF(p1.x() + ux * arrow_len - nx * hw, p1.y() + uy * arrow_len - ny * hw),
+        ]))
+        painter.drawPolyline(QPolygonF([
+            QPointF(p2.x() - ux * arrow_len + nx * hw, p2.y() - uy * arrow_len + ny * hw),
+            p2,
+            QPointF(p2.x() - ux * arrow_len - nx * hw, p2.y() - uy * arrow_len - ny * hw),
+        ]))
+
+        # 中央ラベル
+        label = self.display_text()
+        font = QFont(DEFAULT_FONT_FAMILY)
+        font.setBold(True)
+        font.setPixelSize(max(11, int(round(12 + pen.widthF() * 0.8))))
+        fm = QFontMetricsF(font)
+        tw = fm.horizontalAdvance(label) + 10.0
+        th = fm.height() + 4.0
+        mid = QPointF((p1.x() + p2.x()) * 0.5, (p1.y() + p2.y()) * 0.5)
+        box = QRectF(mid.x() - tw * 0.5, mid.y() - th * 0.5, tw, th)
+        painter.setBrush(QBrush(QColor(255, 255, 255, 238)))
+        painter.setPen(QPen(pen.color(), 1.2))
+        painter.drawRoundedRect(box, 3.0, 3.0)
+        painter.setFont(font)
+        painter.setPen(QPen(pen.color()))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, label)
+
+        if self.isSelected():
+            painter.setPen(QPen(QColor(0, 95, 184), 0, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawLine(line)
+        painter.restore()
+
+    def mouseDoubleClickEvent(self, event):
+        sc = self.scene()
+        if sc and hasattr(sc, "edit_dimension_label") and sc.current_tool == "select":
+            sc.edit_dimension_label(self)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)

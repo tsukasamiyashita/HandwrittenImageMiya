@@ -1641,6 +1641,14 @@ class FileOpsMixin:
             self._continuous_render_timer.stop()
         if hasattr(self, "_external_open_timer") and _is_qt_alive(self._external_open_timer):
             self._external_open_timer.stop()
+        if hasattr(self, "_autosave_timer") and _is_qt_alive(self._autosave_timer):
+            self._autosave_timer.stop()
+        if hasattr(self, "_pdf_search_timer") and _is_qt_alive(self._pdf_search_timer):
+            self._pdf_search_timer.stop()
+        if hasattr(self, "_status_temp_timer") and _is_qt_alive(self._status_temp_timer):
+            self._status_temp_timer.stop()
+        from hmi_app.v31_backup import clear_autosave_snapshot
+        clear_autosave_snapshot()
         self._is_closing = True
         self.thumbnail_panel.clear_panel()
         for tab in list(self._tab_map.values()):

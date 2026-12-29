@@ -2,12 +2,14 @@
 
 import bisect
 import math
+import time
+import uuid
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
 from PyQt6.QtWidgets import QDialog, QFontDialog, QGraphicsItem, QGraphicsScene, QInputDialog, QLineEdit, QMenu
 from hmi_app.constants import CLOSED_PATH_SHAPES, DEFAULT_FONT_FAMILY, MAX_UNDO_MEMORY_BYTES, MAX_UNDO_STEPS, PATH_SHAPES, STAMP_PRESETS
 from hmi_app.helpers import _is_qt_alive, build_shape_path, create_blur_pixmap, create_mosaic_pixmap, snap_line_point, snap_square_point
-from hmi_app.items import ArrowItem, CalloutItem, CurvedArrowItem, CustomEllipseItem, CustomLineItem, CustomPathItem, CustomPixmapItem, CustomPolygonItem, CustomRectItem, CustomTextItem, LabelStampItem, MagnifierItem, MarginHandleItem, NumberStampItem, SpotlightItem
+from hmi_app.items import ArrowItem, CalloutItem, CurvedArrowItem, CustomEllipseItem, CustomLineItem, CustomPathItem, CustomPixmapItem, CustomPolygonItem, CustomRectItem, CustomTextItem, DimensionItem, LabelStampItem, MagnifierItem, MarginHandleItem, NumberStampItem, SpotlightItem
 from hmi_app.dialogs import QuickTextDialog
 
 
@@ -43,6 +45,13 @@ class AnnotationScene(QGraphicsScene):
 
         self.show_grid = False
         self.grid_size = 50
+        self.show_snap_guides = True
+        self.dimension_scale = 1.0
+        self.dimension_unit = "px"
+        self._snap_guides = []
+        self._expanding_group_selection = False
+        self._search_highlights = []
+        self._suppress_context_menu_until = 0.0
         self._is_exporting = False
         self._last_handles_rect = QRectF()
         self._badge_font_cache = {}
@@ -148,6 +157,27 @@ class AnnotationScene(QGraphicsScene):
     def _on_selection_changed(self):
         if not _is_qt_alive(self):
             return
+        if not self._expanding_group_selection and self.current_tool == "select":
+            sel = self.selectedItems()
+            gids = {
+                str(it.data(1)) for it in sel
+                if it is not self.bg_item and it.data(1)
+            }
+            if gids:
+                to_select = [
+                    it for it in self.annotation_items()
+                    if it.data(1) and str(it.data(1)) in gids and not it.isSelected()
+                ]
+                if to_select:
+                    self._expanding_group_selection = True
+                    prev_blocked = self.signalsBlocked()
+                    self.blockSignals(True)
+                    try:
+                        for it in to_select:
+                            it.setSelected(True)
+                    finally:
+                        self.blockSignals(prev_blocked)
+                        self._expanding_group_selection = False
         self.invalidate_handles()
         self.stateChanged.emit()
 
@@ -312,6 +342,14 @@ class AnnotationScene(QGraphicsScene):
                 "double_ended": item.is_double_ended(),
                 "pos": QPointF(item.pos()),
             }
+        elif isinstance(item, DimensionItem):
+            data = {
+                "type": "dimension",
+                "line": QLineF(item.line()),
+                "pen": QPen(item.pen()),
+                "custom_label": item.custom_label(),
+                "pos": QPointF(item.pos()),
+            }
         elif isinstance(item, CustomLineItem):
             data = {
                 "type": "line",
@@ -425,6 +463,8 @@ class AnnotationScene(QGraphicsScene):
         if data is not None and self._is_rotatable_item(item):
             data["rotation"] = float(item.rotation())
             data["origin"] = QPointF(item.transformOriginPoint())
+        if data is not None and item.data(1):
+            data["group_id"] = str(item.data(1))
         return data
 
     def _create_item_from_dict(self, data):
@@ -441,6 +481,8 @@ class AnnotationScene(QGraphicsScene):
                 elbow=data.get("elbow", False),
                 double_ended=data.get("double_ended", False),
             )
+        elif item_type == "dimension":
+            new_item = DimensionItem(QLineF(data["line"]), QPen(data["pen"]), data.get("custom_label", ""))
         elif item_type == "line":
             new_item = CustomLineItem(QLineF(data["line"]), QPen(data["pen"]))
         elif item_type == "rect":
@@ -520,6 +562,8 @@ class AnnotationScene(QGraphicsScene):
                 else:
                     new_item.setTransformOriginPoint(self._item_local_box(new_item).center())
                 new_item.setRotation(rot)
+        if new_item is not None and data.get("group_id"):
+            new_item.setData(1, str(data["group_id"]))
         return new_item
 
     def _sync_continuous_page_index(self):
@@ -626,6 +670,8 @@ class AnnotationScene(QGraphicsScene):
                 "bg_rect": QRectF(self.sceneRect()),
                 "original_image_rect": QRectF(self.original_image_rect),
                 "next_stamp_number": self.next_stamp_number,
+                "dimension_scale": self.dimension_scale,
+                "dimension_unit": self.dimension_unit,
                 "is_continuous": True,
             }
 
@@ -639,6 +685,8 @@ class AnnotationScene(QGraphicsScene):
             "bg_rect": bg_rect,
             "original_image_rect": original_image_rect,
             "next_stamp_number": self.next_stamp_number,
+            "dimension_scale": self.dimension_scale,
+            "dimension_unit": self.dimension_unit,
         }
 
     def _add_bg_pixmap_item(self, pixmap, pos=None):
@@ -663,6 +711,10 @@ class AnnotationScene(QGraphicsScene):
             is_cont_state = bool(state.get("is_continuous", False))
             if "next_stamp_number" in state:
                 self.next_stamp_number = state["next_stamp_number"]
+            if "dimension_scale" in state:
+                self.dimension_scale = max(1e-6, float(state["dimension_scale"]))
+            if state.get("dimension_unit") in ("px", "mm", "cm", "m"):
+                self.dimension_unit = state["dimension_unit"]
         else:
             items_data = state
             bg_pixmap = None
@@ -721,6 +773,7 @@ class AnnotationScene(QGraphicsScene):
         self.initial_rect = None
         self.start_scene_rect = None
         self._drag_initial_positions.clear()
+        self._snap_guides.clear()
         self._rotate_center_scene = None
         self._is_erasing = False
         self._erased_in_stroke = False
@@ -1132,11 +1185,135 @@ class AnnotationScene(QGraphicsScene):
             handles.append(("rotate", rot_points[1], Qt.CursorShape.OpenHandCursor))
         return handles
 
+    def set_search_highlights(self, highlights):
+        """PDF検索一致箇所のハイライト矩形リスト [(QRectF, is_active), ...] を更新する"""
+        self._search_highlights = list(highlights or [])
+        self.invalidate(self.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
+
+    def clear_snap_guides(self):
+        if self._snap_guides:
+            dirty = QRectF()
+            for gl in self._snap_guides:
+                gr = QRectF(gl.p1(), gl.p2()).normalized().adjusted(-4.0, -4.0, 4.0, 4.0)
+                dirty = dirty.united(gr) if not dirty.isEmpty() else gr
+            self._snap_guides.clear()
+            if not dirty.isEmpty():
+                self.invalidate(dirty, QGraphicsScene.SceneLayer.ForegroundLayer)
+
+    def _apply_snap_during_drag(self):
+        """ドラッグ中の選択アイテムを他注釈やページ端・中央へ吸着させガイド線領域のみ再描画する"""
+        if not self.show_snap_guides or not self._drag_initial_positions:
+            self.clear_snap_guides()
+            return
+        moving = [it for it in self._drag_initial_positions if it.scene() is self]
+        if not moving:
+            self.clear_snap_guides()
+            return
+        moving_set = set(moving)
+
+        def _box_of(it):
+            if isinstance(it, (SpotlightItem, MagnifierItem)):
+                return it.mapRectToScene(it.rect())
+            return it.sceneBoundingRect()
+
+        m_rect = QRectF()
+        for it in moving:
+            b = _box_of(it)
+            m_rect = m_rect.united(b) if not m_rect.isEmpty() else b
+        if m_rect.isEmpty():
+            return
+
+        # 連続スクロール中は現在ページ内を基準にして巨大PDFでもO(ページ内注釈数)に抑える
+        ref_rect = self.page_rect_for_point(m_rect.center()) if self.is_continuous_mode() else self.sceneRect()
+        scan_rect = ref_rect.adjusted(-24.0, -24.0, 24.0, 24.0) if not ref_rect.isEmpty() else QRectF()
+
+        ref_xs = []
+        ref_ys = []
+        if not ref_rect.isEmpty():
+            ref_xs.extend([ref_rect.left(), ref_rect.center().x(), ref_rect.right()])
+            ref_ys.extend([ref_rect.top(), ref_rect.center().y(), ref_rect.bottom()])
+        for other in self.annotation_items():
+            if other in moving_set:
+                continue
+            ob = _box_of(other)
+            if not scan_rect.isEmpty() and not scan_rect.intersects(ob):
+                continue
+            ref_xs.extend([ob.left(), ob.center().x(), ob.right()])
+            ref_ys.extend([ob.top(), ob.center().y(), ob.bottom()])
+
+        tol = max(3.0, 6.0 / self.get_view_scale())
+        best_dx = None
+        best_x_line = None
+        for mx in (m_rect.left(), m_rect.center().x(), m_rect.right()):
+            for rx in ref_xs:
+                diff = rx - mx
+                if abs(diff) <= tol and (best_dx is None or abs(diff) < abs(best_dx)):
+                    best_dx = diff
+                    best_x_line = rx
+
+        best_dy = None
+        best_y_line = None
+        for my in (m_rect.top(), m_rect.center().y(), m_rect.bottom()):
+            for ry in ref_ys:
+                diff = ry - my
+                if abs(diff) <= tol and (best_dy is None or abs(diff) < abs(best_dy)):
+                    best_dy = diff
+                    best_y_line = ry
+
+        dx = best_dx if best_dx is not None else 0.0
+        dy = best_dy if best_dy is not None else 0.0
+        if abs(dx) > 1e-3 or abs(dy) > 1e-3:
+            for it in moving:
+                it.moveBy(dx, dy)
+
+        guides = []
+        if best_x_line is not None:
+            top = ref_rect.top() if not ref_rect.isEmpty() else m_rect.top() - 200.0
+            bot = ref_rect.bottom() if not ref_rect.isEmpty() else m_rect.bottom() + 200.0
+            guides.append(QLineF(best_x_line, top, best_x_line, bot))
+        if best_y_line is not None:
+            lf = ref_rect.left() if not ref_rect.isEmpty() else m_rect.left() - 200.0
+            ri = ref_rect.right() if not ref_rect.isEmpty() else m_rect.right() + 200.0
+            guides.append(QLineF(lf, best_y_line, ri, best_y_line))
+
+        if guides != self._snap_guides:
+            dirty = QRectF()
+            for gl in (*self._snap_guides, *guides):
+                gr = QRectF(gl.p1(), gl.p2()).normalized().adjusted(-4.0, -4.0, 4.0, 4.0)
+                dirty = dirty.united(gr) if not dirty.isEmpty() else gr
+            self._snap_guides = guides
+            if not dirty.isEmpty():
+                self.invalidate(dirty, QGraphicsScene.SceneLayer.ForegroundLayer)
+
     def drawForeground(self, painter, rect):
         """補助グリッドおよび選択アイテムのサイズ変更用ハンドルを描画"""
         super().drawForeground(painter, rect)
         if self._is_exporting:
             return
+
+        # PDF検索ハイライト
+        if self._search_highlights:
+            painter.save()
+            for h_rect, is_active in self._search_highlights:
+                if not h_rect.intersects(rect):
+                    continue
+                if is_active:
+                    painter.setBrush(QBrush(QColor(255, 140, 0, 125)))
+                    painter.setPen(QPen(QColor(230, 81, 0), 1.5))
+                else:
+                    painter.setBrush(QBrush(QColor(255, 235, 59, 105)))
+                    painter.setPen(QPen(QColor(249, 168, 37), 1.0))
+                painter.drawRect(h_rect)
+            painter.restore()
+
+        # スナップ吸着ガイド線
+        if self._snap_guides:
+            painter.save()
+            snap_pen = QPen(QColor(216, 27, 96, 210), 1.2 / self.get_view_scale(), Qt.PenStyle.DashLine)
+            painter.setPen(snap_pen)
+            for gl in self._snap_guides:
+                painter.drawLine(gl)
+            painter.restore()
 
         # 補助グリッド（表示ONかつキャンバスが存在するときのみ）
         if self.show_grid and self.bg_item and not self.sceneRect().isEmpty():
@@ -1342,27 +1519,65 @@ class AnnotationScene(QGraphicsScene):
     def _capture_mosaic_region(self, scene_rect):
         return self._capture_effect_region(scene_rect, effect="mosaic")
 
-    def _build_text_item(self, text, want_bg=False):
-        """現在のスタイル設定からCustomTextItemを生成する共通ヘルパー"""
-        font = QFont(self.current_font_family)
-        font.setPointSizeF(max(4.0, self.current_font_size))
-        font.setBold(self.current_font_bold)
-        font.setItalic(self.current_font_italic)
+    def _current_default_font(self):
+        f = QFont(self.current_font_family)
+        f.setPointSizeF(max(4.0, self.current_font_size))
+        f.setBold(self.current_font_bold)
+        f.setItalic(self.current_font_italic)
+        return f
+
+    def _current_preview_brush(self, want_bg=True):
+        if not want_bg:
+            return QBrush(Qt.BrushStyle.NoBrush)
+        c = QColor(self.current_brush_color)
+        if self.current_fill_mode == 2 and c.alpha() == 255:
+            c.setAlpha(95)
+        return QBrush(c)
+
+    def _apply_dialog_font_defaults(self, font, pen_width=None):
+        self.current_font_family = font.family()
+        if font.pointSizeF() > 0:
+            self.current_font_size = font.pointSizeF()
+        self.current_font_bold = font.bold()
+        self.current_font_italic = font.italic()
+        if pen_width is not None:
+            self.pen_width = max(0.5, float(pen_width))
+        main_win = self.parent()
+        if hasattr(main_win, "_sync_toolbar_from_active_scene"):
+            main_win._sync_toolbar_from_active_scene()
+
+    @staticmethod
+    def _apply_callout_state(item, state):
+        item.setText(state["text"])
+        item.setFont(state["font"])
+        pen = QPen(item.pen())
+        pen.setWidthF(max(0.5, float(state["pen_width"])))
+        item.setPen(pen)
+        if state.get("manual_box_size"):
+            item.setManualBoxSize(True)
+            c = item.box_rect().center()
+            bw = max(60.0, float(state["box_width"]))
+            bh = max(36.0, float(state["box_height"]))
+            item.setBoxRect(QRectF(c.x() - bw * 0.5, c.y() - bh * 0.5, bw, bh))
+        else:
+            item.fit_box_to_text()
+
+    def _build_text_item(self, text, want_bg=False, *, font=None, pen_width=None):
+        """現在のスタイル設定（または入力画面で調整した書式）からCustomTextItemを生成する共通ヘルパー"""
+        use_font = QFont(font) if isinstance(font, QFont) else self._current_default_font()
+        use_pw = float(pen_width) if pen_width is not None else self.pen_width
 
         if want_bg:
-            bg_color = QColor(self.current_brush_color)
-            if self.current_fill_mode == 2 and bg_color.alpha() == 255:
-                bg_color.setAlpha(95)
-            brush = QBrush(bg_color)
+            brush = self._current_preview_brush(True)
             pen = QPen(self.current_pen_color)
-            pen.setWidthF(self.pen_width)
+            pen.setWidthF(max(0.5, use_pw))
             pen.setStyle(self.current_pen_style)
         else:
             brush = QBrush(Qt.BrushStyle.NoBrush)
             pen = QPen(Qt.PenStyle.NoPen)
 
         text_item = CustomTextItem(text)
-        text_item.setFont(font)
+        text_item.setFont(use_font)
         text_item.setDefaultTextColor(self.current_text_color)
         text_item.setBrush(brush)
         text_item.setPen(pen)
@@ -1370,7 +1585,22 @@ class AnnotationScene(QGraphicsScene):
         return text_item
 
     def mousePressEvent(self, event):
-        # プレビュー中のテキスト配置確定/キャンセル（確定後も文字ツールに留まり連続配置可能）
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._suppress_context_menu_until = 0.0
+
+        # 選択以外のツール中に右クリックしたら、進行中の操作を安全に取り消して選択ツールへ戻る
+        if self.current_tool != "select" and event.button() == Qt.MouseButton.RightButton:
+            self._cancel_transient_operations()
+            self._suppress_context_menu_until = time.monotonic() + 0.35
+            main_win = self.parent()
+            if hasattr(main_win, "set_tool"):
+                main_win.set_tool("select")
+            else:
+                self.current_tool = "select"
+            event.accept()
+            return
+
+        # プレビュー中のテキスト配置確定（確定後も文字ツールに留まり連続配置可能）
         if self.current_tool == "text":
             if self.pending_text_item is not None:
                 if event.button() == Qt.MouseButton.LeftButton:
@@ -1382,13 +1612,6 @@ class AnnotationScene(QGraphicsScene):
                     self.save_state()
                     self.clearSelection()
                     self.invalidate_handles()
-                    event.accept()
-                    return
-                if event.button() == Qt.MouseButton.RightButton:
-                    self.removeItem(self.pending_text_item)
-                    self.pending_text_item = None
-                    if hasattr(self.parent(), "set_tool"):
-                        self.parent().set_tool("select")
                     event.accept()
                     return
             else:
@@ -1403,22 +1626,28 @@ class AnnotationScene(QGraphicsScene):
                         recent_texts=self.recent_texts,
                         show_bg_option=True,
                         initial_bg_checked=self.use_fill,
+                        mode="text",
+                        initial_font=self._current_default_font(),
+                        initial_text_color=self.current_text_color,
+                        initial_pen_color=self.current_pen_color,
+                        initial_pen_width=self.pen_width,
+                        initial_pen_style=self.current_pen_style,
+                        initial_brush=self._current_preview_brush(True),
                     )
                     if dlg.exec() == QDialog.DialogCode.Accepted and dlg.get_text():
                         text = dlg.get_text()
+                        chosen_font = dlg.get_font()
+                        want_bg = dlg.want_background()
+                        chosen_pw = dlg.get_pen_width() if want_bg else None
                         self.remember_recent_text(text)
-                        text_item = self._build_text_item(text, want_bg=dlg.want_background())
+                        self._apply_dialog_font_defaults(chosen_font, pen_width=chosen_pw)
+                        text_item = self._build_text_item(text, want_bg=want_bg, font=chosen_font, pen_width=chosen_pw)
                         text_item.setPos(click_pos)
                         self.addItem(text_item)
                         self.has_unsaved_changes = True
                         self.save_state()
                         self.clearSelection()
                         self.invalidate_handles()
-                    event.accept()
-                    return
-                if event.button() == Qt.MouseButton.RightButton:
-                    if hasattr(self.parent(), "set_tool"):
-                        self.parent().set_tool("select")
                     event.accept()
                     return
 
@@ -1438,7 +1667,7 @@ class AnnotationScene(QGraphicsScene):
             color = self._sample_eyedropper_color(event.scenePos())
             if color is not None:
                 shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-                target = "brush" if (event.button() == Qt.MouseButton.RightButton or shift) else "pen"
+                target = "brush" if shift else "pen"
                 main_win = self.parent()
                 if hasattr(main_win, "apply_eyedropper_color"):
                     main_win.apply_eyedropper_color(color, target)
@@ -1446,10 +1675,6 @@ class AnnotationScene(QGraphicsScene):
             return
 
         if self.current_tool == "crop":
-            if event.button() == Qt.MouseButton.RightButton:
-                self.clear_crop_selection()
-                event.accept()
-                return
             if event.button() == Qt.MouseButton.LeftButton and self.bg_item:
                 pos = event.scenePos()
                 sr = self.sceneRect()
@@ -1641,6 +1866,8 @@ class AnnotationScene(QGraphicsScene):
             if self.current_tool == "line":
                 if self.current_line_type == "line":
                     self.temp_item = CustomLineItem(QLineF(self.start_point, self.start_point), pen)
+                elif self.current_line_type == "dimension":
+                    self.temp_item = DimensionItem(QLineF(self.start_point, self.start_point), pen)
                 elif self.current_line_type == "arrow":
                     self.temp_item = ArrowItem(QLineF(self.start_point, self.start_point), pen, double_ended=False)
                 elif self.current_line_type == "double_arrow":
@@ -2112,6 +2339,7 @@ class AnnotationScene(QGraphicsScene):
 
             super().mouseMoveEvent(event)
             if event.buttons() == Qt.MouseButton.LeftButton and self._drag_initial_positions:
+                self._apply_snap_during_drag()
                 self.invalidate_handles()
             return
 
@@ -2120,7 +2348,7 @@ class AnnotationScene(QGraphicsScene):
             shift_held = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
 
             if self.current_tool == "line":
-                if self.current_line_type in ("line", "arrow", "double_arrow"):
+                if self.current_line_type in ("line", "arrow", "double_arrow", "dimension"):
                     target = snap_line_point(self.start_point, end_point) if shift_held else end_point
                     self.temp_item.setLine(QLineF(self.start_point, target))
                 elif self.current_line_type in ("curve_arrow", "elbow_arrow") and isinstance(self.temp_item, CurvedArrowItem):
@@ -2230,6 +2458,7 @@ class AnnotationScene(QGraphicsScene):
                         moved = True
                         break
             self._drag_initial_positions.clear()
+            self.clear_snap_guides()
 
             if moved:
                 self.has_unsaved_changes = True
@@ -2246,19 +2475,31 @@ class AnnotationScene(QGraphicsScene):
             # 吹き出し（コールアウト）の確定処理（テキスト入力ダイアログを表示）
             if self.current_tool == "callout" and isinstance(finished_item, CalloutItem):
                 self._callout_drag_tip = None
+                init_br = finished_item.box_rect()
                 dlg = QuickTextDialog(
                     self.parent(),
                     title="吹き出しテキスト入力",
                     prompt="吹き出しに表示するコメントを入力してください (Ctrl+Enterで確定):",
                     recent_texts=self.recent_texts,
                     show_bg_option=False,
+                    mode="callout",
+                    initial_font=finished_item.font(),
+                    initial_text_color=finished_item.defaultTextColor(),
+                    initial_pen_color=finished_item.pen().color(),
+                    initial_pen_width=finished_item.pen().widthF(),
+                    initial_pen_style=finished_item.pen().style(),
+                    initial_brush=finished_item.brush(),
+                    initial_box_size=(init_br.width(), init_br.height()),
+                    initial_manual_box_size=False,
                 )
+                dlg.previewChanged.connect(lambda st, it=finished_item: self._apply_callout_state(it, st))
                 if dlg.exec() == QDialog.DialogCode.Accepted:
                     txt = dlg.get_text()
                     if txt:
+                        state = dlg.get_preview_state()
                         self.remember_recent_text(txt)
-                        finished_item.setText(txt)
-                        finished_item.fit_box_to_text()
+                        self._apply_callout_state(finished_item, state)
+                        self._apply_dialog_font_defaults(state["font"], pen_width=state["pen_width"])
                         finished_item.setFlags(
                             QGraphicsItem.GraphicsItemFlag.ItemIsSelectable
                             | QGraphicsItem.GraphicsItemFlag.ItemIsMovable
@@ -2448,6 +2689,13 @@ class AnnotationScene(QGraphicsScene):
         super().keyReleaseEvent(event)
 
     def contextMenuEvent(self, event):
+        if self._suppress_context_menu_until > 0.0:
+            now = time.monotonic()
+            suppressed = now <= self._suppress_context_menu_until
+            self._suppress_context_menu_until = 0.0
+            if suppressed:
+                event.accept()
+                return
         if self.current_tool != "select":
             super().contextMenuEvent(event)
             return
@@ -2462,10 +2710,17 @@ class AnnotationScene(QGraphicsScene):
             self.clearSelection()
             target_item.setSelected(True)
 
+        self.show_annotation_context_menu(event.screenPos(), target_item=target_item, scene_pos=pos)
+
+    def show_annotation_context_menu(self, screen_pos, target_item=None, scene_pos=None):
+        """右クリックメニュー（最前面/整列/書式/図形固有操作/グループ/削除等）を表示する共通メソッド"""
+        pos = QPointF(scene_pos) if scene_pos is not None else self.sceneRect().center()
         selected = [
             it for it in self.selectedItems()
             if it != self.bg_item and not isinstance(it, MarginHandleItem)
         ]
+        if target_item is None and selected:
+            target_item = selected[-1]
         has_target = target_item is not None or bool(selected)
 
         menu = QMenu()
@@ -2628,11 +2883,21 @@ class AnnotationScene(QGraphicsScene):
             toggle_pix_shadow_action.setChecked(target_item.has_shadow())
             reset_aspect_action = menu.addAction("🔄 縦横比を元に戻す")
 
+        group_act = None
+        ungroup_act = None
+        if len(selected) >= 2:
+            menu.addSeparator()
+            group_act = menu.addAction("🔗 グループ化 (Ctrl+Shift+G)")
+        if any(it.data(1) for it in selected):
+            if len(selected) < 2:
+                menu.addSeparator()
+            ungroup_act = menu.addAction("🔓 グループ解除 (Ctrl+Alt+G)")
+
         menu.addSeparator()
         delete_action = menu.addAction("🗑️ 削除 (Del)")
         delete_action.setEnabled(has_target)
 
-        action = menu.exec(event.screenPos())
+        action = menu.exec(screen_pos)
         if action is None:
             return
 
@@ -2731,8 +2996,59 @@ class AnnotationScene(QGraphicsScene):
             self.save_state()
         elif reset_aspect_action and action == reset_aspect_action:
             self.reset_pixmap_aspect(target_item)
+        elif group_act and action == group_act:
+            self.group_selected_items()
+        elif ungroup_act and action == ungroup_act:
+            self.ungroup_selected_items()
         elif action == delete_action:
             self.delete_selected_items()
+
+    def group_selected_items(self):
+        """選択中の2個以上の注釈をグループ化する（連動して選択・移動可能）"""
+        selected = [
+            it for it in self.selectedItems()
+            if it is not self.bg_item and not isinstance(it, MarginHandleItem)
+        ]
+        if len(selected) < 2:
+            self.statusMessageRequested.emit("グループ化には2個以上の注釈を選択してください", 2500)
+            return False
+        gid = f"grp_{uuid.uuid4().hex[:10]}"
+        for it in selected:
+            it.setData(1, gid)
+        self.has_unsaved_changes = True
+        self.save_state()
+        self.statusMessageRequested.emit(f"{len(selected)} 個の注釈をグループ化しました", 2000)
+        return True
+
+    def ungroup_selected_items(self):
+        """選択中の注釈からグループを解除する"""
+        selected = [
+            it for it in self.selectedItems()
+            if it is not self.bg_item and not isinstance(it, MarginHandleItem) and it.data(1)
+        ]
+        if not selected:
+            return False
+        for it in selected:
+            it.setData(1, None)
+        self.has_unsaved_changes = True
+        self.save_state()
+        self.statusMessageRequested.emit("グループを解除しました", 2000)
+        return True
+
+    def edit_dimension_label(self, item):
+        if isinstance(item, DimensionItem):
+            txt, ok = QInputDialog.getText(
+                self.parent(),
+                "寸法ラベルの編集",
+                "表示する文字列を入力してください（空欄にすると自動計測値へ戻ります）:",
+                QLineEdit.EchoMode.Normal,
+                item.custom_label(),
+            )
+            if ok:
+                item.setCustomLabel(txt.strip())
+                self.has_unsaved_changes = True
+                self.save_state()
+                self.invalidate_handles()
 
     def align_selected_items(self, mode):
         """選択中の複数注釈アイテムを指定モードで整列・等間隔配置する"""
@@ -2995,6 +3311,7 @@ class AnnotationScene(QGraphicsScene):
 
         pasted = []
         base_z = self.get_next_z_value()
+        group_remap = {}
         prev_blocked = self.signalsBlocked()
         self.blockSignals(True)
         try:
@@ -3002,6 +3319,11 @@ class AnnotationScene(QGraphicsScene):
             for idx_p, data in enumerate(items):
                 new_item = self._create_item_from_dict(data)
                 if new_item is not None:
+                    old_gid = data.get("group_id")
+                    if old_gid:
+                        if old_gid not in group_remap:
+                            group_remap[old_gid] = f"grp_{uuid.uuid4().hex[:10]}"
+                        new_item.setData(1, group_remap[old_gid])
                     new_item.moveBy(offset.x(), offset.y())
                     new_item.setZValue(base_z + float(idx_p))
                     self.addItem(new_item)
@@ -3025,45 +3347,123 @@ class AnnotationScene(QGraphicsScene):
 
     def edit_text_item(self, item):
         if isinstance(item, CustomTextItem):
-            current_text = item.toPlainText()
+            main_win = self.parent()
+            if hasattr(main_win, "_commit_pending_property_state"):
+                main_win._commit_pending_property_state()
+            orig_text = item.toPlainText()
+            orig_font = QFont(item.font())
+            orig_pen = QPen(item.pen())
+            orig_brush = QBrush(item.brush())
+            has_border = orig_pen.style() != Qt.PenStyle.NoPen
+
             dlg = QuickTextDialog(
-                self.parent(),
+                main_win,
                 title="テキストの編集",
-                prompt="文字を変更してください (Ctrl+Enterで確定):",
-                initial_text=current_text,
+                prompt="文字やサイズを変更してください (Ctrl+Enterで確定):",
+                initial_text=orig_text,
                 recent_texts=self.recent_texts,
                 show_bg_option=False,
+                mode="text",
+                initial_font=orig_font,
+                initial_text_color=item.defaultTextColor(),
+                initial_pen_color=orig_pen.color() if has_border else self.current_pen_color,
+                initial_pen_width=orig_pen.widthF() if has_border else self.pen_width,
+                initial_pen_style=orig_pen.style() if has_border else Qt.PenStyle.NoPen,
+                initial_brush=orig_brush,
+                show_border_width=has_border,
             )
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                new_text = dlg.get_text()
-                if new_text and new_text != current_text:
-                    self.remember_recent_text(new_text)
-                    item.setPlainText(new_text)
+
+            def _preview_text(st):
+                item.setPlainText(st["text"])
+                item.setFont(st["font"])
+                if has_border:
+                    np = QPen(orig_pen)
+                    np.setWidthF(max(0.5, float(st["pen_width"])))
+                    item.setPen(np)
+                self.invalidate_handles()
+
+            dlg.previewChanged.connect(_preview_text)
+            accepted = (dlg.exec() == QDialog.DialogCode.Accepted)
+            if accepted and dlg.get_text():
+                st = dlg.get_preview_state()
+                _preview_text(st)
+                changed = (
+                    st["text"] != orig_text
+                    or st["font"] != orig_font
+                    or (has_border and abs(item.pen().widthF() - orig_pen.widthF()) > 1e-6)
+                )
+                if changed:
+                    self.remember_recent_text(st["text"])
+                    self._apply_dialog_font_defaults(st["font"], pen_width=st["pen_width"] if has_border else None)
                     self.has_unsaved_changes = True
                     self.save_state()
                     self.invalidate_handles()
+                return
+            item.setPlainText(orig_text)
+            item.setFont(orig_font)
+            item.setPen(orig_pen)
+            item.setBrush(orig_brush)
+            self.invalidate_handles()
 
     def edit_callout_item(self, item):
         if isinstance(item, CalloutItem):
-            current_text = item.text()
+            main_win = self.parent()
+            if hasattr(main_win, "_commit_pending_property_state"):
+                main_win._commit_pending_property_state()
+            orig_text = item.text()
+            orig_font = QFont(item.font())
+            orig_pen = QPen(item.pen())
+            orig_box = QRectF(item.box_rect())
+            orig_manual = item.is_manual_box_size()
+
             dlg = QuickTextDialog(
-                self.parent(),
-                title="吹き出しの文字を編集",
-                prompt="コメントを変更してください (Ctrl+Enterで確定):",
-                initial_text=current_text,
+                main_win,
+                title="吹き出しの文字・サイズを編集",
+                prompt="コメントや文字サイズ・枠サイズを変更してください (Ctrl+Enterで確定):",
+                initial_text=orig_text,
                 recent_texts=self.recent_texts,
                 show_bg_option=False,
+                mode="callout",
+                initial_font=orig_font,
+                initial_text_color=item.defaultTextColor(),
+                initial_pen_color=orig_pen.color(),
+                initial_pen_width=orig_pen.widthF(),
+                initial_pen_style=orig_pen.style(),
+                initial_brush=item.brush(),
+                initial_box_size=(orig_box.width(), orig_box.height()),
+                initial_manual_box_size=orig_manual,
             )
-            if dlg.exec() == QDialog.DialogCode.Accepted:
-                new_text = dlg.get_text()
-                if new_text and new_text != current_text:
-                    self.remember_recent_text(new_text)
-                    item.setText(new_text)
-                    if not item.is_manual_box_size():
-                        item.fit_box_to_text()
+
+            def _preview_callout(st):
+                self._apply_callout_state(item, st)
+                self.invalidate_handles()
+
+            dlg.previewChanged.connect(_preview_callout)
+            accepted = (dlg.exec() == QDialog.DialogCode.Accepted)
+            if accepted and dlg.get_text():
+                st = dlg.get_preview_state()
+                _preview_callout(st)
+                changed = (
+                    st["text"] != orig_text
+                    or st["font"] != orig_font
+                    or abs(item.pen().widthF() - orig_pen.widthF()) > 1e-6
+                    or item.is_manual_box_size() != orig_manual
+                    or abs(item.box_rect().width() - orig_box.width()) > 0.5
+                    or abs(item.box_rect().height() - orig_box.height()) > 0.5
+                )
+                if changed:
+                    self.remember_recent_text(st["text"])
+                    self._apply_dialog_font_defaults(st["font"], pen_width=st["pen_width"])
                     self.has_unsaved_changes = True
                     self.save_state()
                     self.invalidate_handles()
+                return
+            item.setText(orig_text)
+            item.setFont(orig_font)
+            item.setPen(orig_pen)
+            item.setManualBoxSize(orig_manual)
+            item.setBoxRect(orig_box)
+            self.invalidate_handles()
 
     def edit_callout_font(self, item):
         if isinstance(item, CalloutItem):

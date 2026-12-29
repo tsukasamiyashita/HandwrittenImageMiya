@@ -139,11 +139,13 @@ def serialize_scene_state_dict(state, pix_cache=None, jpeg_quality=95):
         if "brush" in item:
             s_item["brush"] = serialize_brush(item["brush"])
 
-        if item_type in ("line", "arrow"):
+        if item_type in ("line", "arrow", "dimension"):
             line = item["line"]
             s_item["line"] = [line.p1().x(), line.p1().y(), line.p2().x(), line.p2().y()]
             if item_type == "arrow" and item.get("double_ended", False):
                 s_item["double_ended"] = True
+            if item_type == "dimension" and item.get("custom_label"):
+                s_item["custom_label"] = str(item["custom_label"])
         elif item_type == "curve_arrow":
             p1 = item["p1"]
             p2 = item["p2"]
@@ -232,6 +234,10 @@ def serialize_scene_state_dict(state, pix_cache=None, jpeg_quality=95):
                 o = item["origin"]
                 s_item["origin"] = [o.x(), o.y()]
 
+        gid = item.get("group_id")
+        if gid:
+            s_item["group_id"] = str(gid)
+
         serialized_items.append(s_item)
 
     # 不透明な背景画像はJPEGでエンコードして保存速度と容量を大幅改善
@@ -247,6 +253,8 @@ def serialize_scene_state_dict(state, pix_cache=None, jpeg_quality=95):
             original_image_rect.width(), original_image_rect.height()
         ],
         "next_stamp_number": int(state.get("next_stamp_number", 1)),
+        "dimension_scale": float(state.get("dimension_scale", 1.0)),
+        "dimension_unit": str(state.get("dimension_unit", "px")),
         "items": serialized_items,
     }
 
@@ -348,6 +356,15 @@ def deserialize_scene_state_dict(page_data):
         if item_type == "line":
             c = item_data["line"]
             entry = {"type": "line", "line": QLineF(c[0], c[1], c[2], c[3]), "pen": pen, "pos": pos}
+        elif item_type == "dimension":
+            c = item_data["line"]
+            entry = {
+                "type": "dimension",
+                "line": QLineF(c[0], c[1], c[2], c[3]),
+                "pen": pen,
+                "custom_label": str(item_data.get("custom_label", "")),
+                "pos": pos,
+            }
         elif item_type == "arrow":
             c = item_data["line"]
             entry = {
@@ -506,6 +523,8 @@ def deserialize_scene_state_dict(page_data):
                 if "origin" in item_data and len(item_data["origin"]) == 2:
                     o = item_data["origin"]
                     entry["origin"] = QPointF(o[0], o[1])
+            if item_data.get("group_id"):
+                entry["group_id"] = str(item_data["group_id"])
             items_state.append(entry)
 
     saved_next = int(page_data.get("next_stamp_number", 0))
@@ -517,6 +536,8 @@ def deserialize_scene_state_dict(page_data):
         "bg_rect": bg_rect,
         "original_image_rect": orig_img_rect,
         "next_stamp_number": next_stamp,
+        "dimension_scale": float(page_data.get("dimension_scale", 1.0)) if page_data.get("dimension_scale", 1.0) else 1.0,
+        "dimension_unit": str(page_data.get("dimension_unit", "px")) if page_data.get("dimension_unit") in ("px", "mm", "cm", "m") else "px",
     }
 
 def deserialize_project_pages(project_data):

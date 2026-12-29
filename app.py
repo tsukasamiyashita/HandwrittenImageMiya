@@ -84,6 +84,7 @@ from hmi_app.items import (
     CustomPolygonItem,
     CustomRectItem,
     CustomTextItem,
+    DimensionItem,
     LabelStampItem,
     MagnifierItem,
     MarginHandleItem,
@@ -166,6 +167,7 @@ __all__ = [
     "CustomPolygonItem",
     "CustomRectItem",
     "CustomTextItem",
+    "DimensionItem",
     "DocumentTab",
     "HelpCenterDialog",
     "LabelStampItem",
@@ -258,7 +260,10 @@ if __name__ == "__main__":
         instance_guard.release()
 
     app.aboutToQuit.connect(_cleanup_instance)
-    window.showMaximized()
+    if getattr(window, "_startup_should_maximize", True):
+        window.showMaximized()
+    else:
+        window.show()
 
     # 初回起動ファイルと同時起動セカンダリのチケットをまとめて自然順ソートで開く
     if startup_files:

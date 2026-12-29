@@ -34,7 +34,7 @@ jobs:
         --onefile 
         --noconsole 
         --clean 
-        --name "HandwrittenImageMiya-v3.0.0" 
+        --name "HandwrittenImageMiya-v3.1.0" 
         --icon "icon.ico" 
         --add-data "README.MD;."
         --add-data "icon.ico;."
@@ -51,5 +51,5 @@ jobs:
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: HandwrittenImageMiya-v3.0.0
-        path: dist/HandwrittenImageMiya-v3.0.0.exe
+        name: HandwrittenImageMiya-v3.1.0
+        path: dist/HandwrittenImageMiya-v3.1.0.exe

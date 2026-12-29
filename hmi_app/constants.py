@@ -6,7 +6,7 @@ from PyQt6.QtCore import Qt
 
 
 APP_NAME = "HandwrittenImageMiya"
-APP_VERSION = "v3.0.0"
+APP_VERSION = "v3.1.0"
 PROJECT_FORMAT_VERSION = "2.1.0"
 SINGLE_INSTANCE_MUTEX_NAME = f"Local\\{APP_NAME}_SingleInstance_Mutex_v1"
 SINGLE_INSTANCE_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"{APP_NAME}_SingleInstance.lock")
@@ -63,6 +63,7 @@ LINE_OPTIONS = [
     ("折れ線矢印", "elbow_arrow"),
     ("曲線(手描き)", "freehand"),
     ("マーカー", "marker"),
+    ("寸法・計測線", "dimension"),
 ]
 LINE_TYPES = [lid for _, lid in LINE_OPTIONS]
 SHAPE_OPTIONS = [

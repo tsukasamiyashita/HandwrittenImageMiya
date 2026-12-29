@@ -110,6 +110,7 @@ class PdfAndTabMixin:
             new_scene.current_font_italic = ps.current_font_italic
             new_scene.current_label_stamp = ps.current_label_stamp
             new_scene.show_grid = ps.show_grid
+            new_scene.show_snap_guides = ps.show_snap_guides
             new_scene.recent_texts = list(ps.recent_texts)
 
         tab = DocumentTab(new_scene, new_view)
@@ -166,6 +167,8 @@ class PdfAndTabMixin:
         self._update_tab_title(tab)
         if tab is self._active_doc_tab:
             self.update_ui_state()
+            if hasattr(self, "annotation_panel") and _is_qt_alive(self.annotation_panel) and self.annotation_panel.isVisible():
+                self.refresh_annotation_panel()
     def _on_tab_mouse_moved(self, tab, scene_pos):
         if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.scene):
             return
@@ -303,6 +306,8 @@ class PdfAndTabMixin:
         if prev_tab is not None and prev_tab is not new_tab:
             prev_tab.scene.clear_eyedropper()
             prev_tab.scene.clear_eraser_cursor()
+            prev_tab.scene.clear_snap_guides()
+            prev_tab.scene.set_search_highlights([])
             if prev_tab.scene.pending_text_item is not None:
                 prev_tab.scene.removeItem(prev_tab.scene.pending_text_item)
                 prev_tab.scene.pending_text_item = None
@@ -346,7 +351,7 @@ class PdfAndTabMixin:
             pct = int(round(new_tab.view.current_zoom() * 100.0))
             self.status_zoom_label.setText(f"ズーム: {pct}%")
         if hasattr(self, "status_hint_label"):
-            self.status_hint_label.setText(self.TOOL_HINTS.get(new_tab.scene.current_tool, ""))
+            self._show_status_hint(self.TOOL_HINTS.get(new_tab.scene.current_tool, ""))
         if hasattr(self, "crop_bar"):
             has_valid_crop = bool(
                 new_tab.scene.current_tool == "crop"
@@ -362,6 +367,10 @@ class PdfAndTabMixin:
                 self.crop_bar.hide()
 
         self.update_ui_state()
+        if hasattr(self, "pdf_search_bar") and _is_qt_alive(self.pdf_search_bar) and self.pdf_search_bar.isVisible():
+            self._on_pdf_search_query(self.pdf_search_bar.edit.text())
+        if hasattr(self, "annotation_panel") and _is_qt_alive(self.annotation_panel) and self.annotation_panel.isVisible():
+            self.refresh_annotation_panel()
         new_tab.view.setFocus()
     def new_empty_tab(self, switch=True):
         """新しい空タブを追加する"""
@@ -601,6 +610,10 @@ class PdfAndTabMixin:
                 pieces.append(f"tx={d['text']!r}")
             if "label" in d:
                 pieces.append(f"lb={d['label']!r},{d.get('scale_factor', 1.0):.2f}")
+            if "custom_label" in d:
+                pieces.append(f"cl={d['custom_label']!r}")
+            if "group_id" in d:
+                pieces.append(f"g={d['group_id']}")
             if "number" in d:
                 pieces.append(f"num={d['number']},{d.get('radius', 20.0):.2f}")
             if "pen" in d:
@@ -1109,3 +1122,195 @@ class PdfAndTabMixin:
     def sort_tabs_by_filename(self):
         """ファイル付きタブをファイル名の昇順（自然順）に並べ替える"""
         self.sort_tabs(by="name", descending=False, notify=False)
+    def handle_thumbnail_page_action(self, action, page_idx):
+        """左サムネイル右クリックからPDF/複数ページ.hwiのページを直接編集する"""
+        tab = self._active_doc_tab
+        if tab is None or not _is_qt_alive(tab.scene):
+            return
+        total = tab.total_page_count()
+        if total <= 0 or not (0 <= page_idx < total):
+            return
+        self._commit_pending_property_state()
+        was_continuous = tab.is_continuous_active
+        self._stash_current_pdf_page_state()
+        if was_continuous:
+            self._exit_continuous_mode(tab)
+
+        from PyQt6.QtWidgets import QFileDialog
+        from hmi_app.constants import FILE_DIALOG_IMAGE_PDF_FILTER
+        from hmi_app.helpers import _get_pymupdf, qimage_to_bytes
+        from hmi_app.image_io import load_qimage_any
+
+        fitz = _get_pymupdf()
+        doc = tab.current_pdf_doc
+
+        def _remap_states_insert(at_idx, new_state=None):
+            new_states = {}
+            new_mod = set()
+            for k, v in tab.pdf_page_states.items():
+                new_states[k + 1 if k >= at_idx else k] = v
+            for k in tab.pdf_modified_pages:
+                new_mod.add(k + 1 if k >= at_idx else k)
+            if new_state is not None:
+                new_states[at_idx] = new_state
+            new_mod.add(at_idx)
+            tab.pdf_page_states = new_states
+            tab.pdf_modified_pages = new_mod
+
+        def _remap_states_delete(del_idx):
+            new_states = {}
+            new_mod = set()
+            for k, v in tab.pdf_page_states.items():
+                if k == del_idx:
+                    continue
+                new_states[k - 1 if k > del_idx else k] = v
+            for k in tab.pdf_modified_pages:
+                if k == del_idx:
+                    continue
+                new_mod.add(k - 1 if k > del_idx else k)
+            tab.pdf_page_states = new_states
+            tab.pdf_modified_pages = new_mod
+
+        def _rotate_state_dict(st, angle_deg):
+            if not st:
+                return st
+            tmp = AnnotationScene()
+            tmp.restore_scene_state(st)
+            if self._rotate_scene_contents(tmp, angle_deg):
+                return tmp.get_scene_state()
+            return dict(st)
+
+        def _copy_state_dict(st):
+            if not st:
+                return None
+            out = dict(st)
+            if "items" in out and isinstance(out["items"], list):
+                out["items"] = [dict(d) for d in out["items"]]
+            bg = out.get("bg_pixmap")
+            if isinstance(bg, QPixmap) and not bg.isNull():
+                out["bg_pixmap"] = bg.copy()
+            return out
+
+        target_page = page_idx
+        try:
+            if action in ("rot90", "rot_90", "rot180"):
+                angle = 90 if action == "rot90" else (-90 if action == "rot_90" else 180)
+                if doc is not None:
+                    pg = doc.load_page(page_idx)
+                    pg.set_rotation((pg.rotation + angle) % 360)
+                if page_idx in tab.pdf_page_states:
+                    tab.pdf_page_states[page_idx] = _rotate_state_dict(tab.pdf_page_states[page_idx], angle)
+                tab.pdf_modified_pages.add(page_idx)
+                tab.pdf_thumbnail_cache.pop(page_idx, None)
+                self.show_toast(f"{page_idx + 1} ページ目を回転しました", 1800)
+
+            elif action == "duplicate":
+                if doc is not None:
+                    tmp_doc = fitz.open()
+                    try:
+                        tmp_doc.insert_pdf(doc, from_page=page_idx, to_page=page_idx)
+                        doc.insert_pdf(tmp_doc, start_at=page_idx + 1)
+                    finally:
+                        tmp_doc.close()
+                else:
+                    tab.virtual_page_count += 1
+                dup_state = _copy_state_dict(tab.pdf_page_states[page_idx]) if page_idx in tab.pdf_page_states else None
+                _remap_states_insert(page_idx + 1, dup_state)
+                tab.pdf_thumbnail_cache.clear()
+                target_page = page_idx + 1
+                self.show_toast(f"{page_idx + 1} ページ目を複製しました", 1800)
+
+            elif action == "insert_blank":
+                if doc is not None:
+                    ref_r = doc.load_page(page_idx).rect
+                    doc.new_page(pno=page_idx + 1, width=ref_r.width, height=ref_r.height)
+                    _remap_states_insert(page_idx + 1, None)
+                else:
+                    ref_bg = tab.pdf_page_states.get(page_idx, {}).get("bg_pixmap")
+                    w = ref_bg.width() if isinstance(ref_bg, QPixmap) and not ref_bg.isNull() else 1240
+                    h = ref_bg.height() if isinstance(ref_bg, QPixmap) and not ref_bg.isNull() else 1754
+                    blank = QPixmap(w, h)
+                    blank.fill(Qt.GlobalColor.white)
+                    tab.virtual_page_count += 1
+                    _remap_states_insert(page_idx + 1, {
+                        "items": [], "bg_pixmap": blank,
+                        "bg_rect": QRectF(blank.rect()), "original_image_rect": QRectF(blank.rect()),
+                        "next_stamp_number": 1,
+                    })
+                tab.pdf_thumbnail_cache.clear()
+                target_page = page_idx + 1
+                self.show_toast(f"{page_idx + 2} ページ目に白紙を挿入しました", 1800)
+
+            elif action == "insert_file":
+                path, _ = QFileDialog.getOpenFileName(
+                    self, "挿入するPDFまたは画像を選択", self.current_dir or os.path.expanduser("~"), FILE_DIALOG_IMAGE_PDF_FILTER
+                )
+                if not path:
+                    if was_continuous and self.pdf_nav_wheel_mode == "continuous" and tab.total_page_count() > 1:
+                        self._enter_continuous_mode(tab)
+                    return
+                ext = os.path.splitext(path)[1].lower()
+                if doc is not None:
+                    if ext == ".pdf":
+                        ins_doc = fitz.open(path)
+                        try:
+                            n = len(ins_doc)
+                            if n <= 0:
+                                return
+                            doc.insert_pdf(ins_doc, start_at=page_idx + 1)
+                            for offset in range(n):
+                                _remap_states_insert(page_idx + 1 + offset, None)
+                        finally:
+                            ins_doc.close()
+                    else:
+                        qimg = load_qimage_any(path, page_index=0)
+                        if qimg.isNull():
+                            QMessageBox.warning(self, "エラー", "画像を読み込めませんでした。")
+                            return
+                        img_bytes = qimage_to_bytes(qimg, "PNG", 95)
+                        pg = doc.new_page(pno=page_idx + 1, width=float(qimg.width()) * 0.75, height=float(qimg.height()) * 0.75)
+                        pg.insert_image(pg.rect, stream=img_bytes)
+                        _remap_states_insert(page_idx + 1, None)
+                else:
+                    qimg = load_qimage_any(path, page_index=0)
+                    if qimg.isNull():
+                        QMessageBox.warning(self, "エラー", "画像を読み込めませんでした。")
+                        return
+                    pm = QPixmap.fromImage(qimg)
+                    tab.virtual_page_count += 1
+                    _remap_states_insert(page_idx + 1, {
+                        "items": [], "bg_pixmap": pm,
+                        "bg_rect": QRectF(pm.rect()), "original_image_rect": QRectF(pm.rect()),
+                        "next_stamp_number": 1,
+                    })
+                tab.pdf_thumbnail_cache.clear()
+                target_page = page_idx + 1
+                self.show_toast("ページを挿入しました", 1800)
+
+            elif action == "delete":
+                if total <= 1:
+                    QMessageBox.information(self, "案内", "最後の1ページは削除できません。")
+                    return
+                if doc is not None:
+                    doc.delete_page(page_idx)
+                else:
+                    tab.virtual_page_count -= 1
+                _remap_states_delete(page_idx)
+                tab.pdf_thumbnail_cache.clear()
+                target_page = max(0, min(tab.total_page_count() - 1, page_idx))
+                self.show_toast(f"{page_idx + 1} ページ目を削除しました", 1800)
+            else:
+                return
+
+            tab.current_pdf_page = max(0, min(max(0, tab.total_page_count() - 1), target_page))
+            self.load_pdf_page()
+            if was_continuous and self.pdf_nav_wheel_mode == "continuous" and tab.total_page_count() > 1:
+                self._enter_continuous_mode(tab)
+            tab.scene.has_unsaved_changes = True
+            if hasattr(self, "pdf_search_bar") and _is_qt_alive(self.pdf_search_bar) and self.pdf_search_bar.isVisible():
+                self._on_pdf_search_query(self.pdf_search_bar.edit.text())
+            self.update_ui_state()
+        except Exception as e:
+            QMessageBox.warning(self, "ページ操作エラー", f"ページ操作中にエラーが発生しました。\n{e}")
+            if was_continuous and self.pdf_nav_wheel_mode == "continuous" and tab.total_page_count() > 1:
+                self._enter_continuous_mode(tab)

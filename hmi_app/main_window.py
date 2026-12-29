@@ -1,13 +1,36 @@
 """メインウィンドウとUI構築・制御"""
 
 import os
-from PyQt6.QtCore import QSize, QTimer, Qt
+import time
+from PyQt6.QtCore import QRect, QSize, QTimer, Qt
 from PyQt6.QtGui import QAction, QActionGroup, QDoubleValidator, QGuiApplication, QIcon, QKeySequence
-from PyQt6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu, QStatusBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QStatusBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget
 from hmi_app.constants import ALLOWED_PDF_NAV_WHEEL_MODES, APP_NAME, LINE_OPTIONS, SETTINGS_FILENAME, SHAPE_OPTIONS, STAMP_PRESETS
 from hmi_app.helpers import _is_qt_alive, _normalize_recent_files, resource_path
-from hmi_app.items import MarginHandleItem
+from hmi_app.items import (
+    ArrowItem,
+    CalloutItem,
+    CurvedArrowItem,
+    CustomEllipseItem,
+    CustomLineItem,
+    CustomPathItem,
+    CustomPixmapItem,
+    CustomPolygonItem,
+    CustomRectItem,
+    CustomTextItem,
+    DimensionItem,
+    LabelStampItem,
+    MagnifierItem,
+    MarginHandleItem,
+    NumberStampItem,
+    SpotlightItem,
+)
 from hmi_app.dialogs import AboutDialog, CropActionBar, HelpCenterDialog, PageThumbnailPanel, ToastBanner
+from hmi_app.v31_backup import clear_autosave_snapshot, has_autosave_snapshot, load_autosave_snapshot, save_autosave_snapshot
+from hmi_app.v31_panels import AnnotationListPanel
+from hmi_app.v31_pdf_extras import PdfSearchBar, search_pdf_matches
+from hmi_app.v31_stamps import sanitize_saved_stamps
+from hmi_app.v31_styles import sanitize_my_styles
 
 from hmi_app.window_canvas_ops import CanvasOpsMixin
 from hmi_app.window_file_ops import FileOpsMixin
@@ -18,15 +41,15 @@ from hmi_app.window_settings import SettingsMixin
 
 class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintMixin, SettingsMixin, QMainWindow):
     TOOL_HINTS = {
-        "select": "クリックで選択・移動 / ダブルクリックで文字編集 / 複数選択→右クリックで整列 / 上部緑丸で回転",
-        "line": "ドラッグで描画 / Shiftで水平・垂直・45°固定 / カーブ・折れ線矢印は選択後に中央オレンジ丸で変形",
-        "shape": "ドラッグで描画（連番・定型スタンプはクリック配置）/ Shiftで正方形・正円 / ルーペは水色丸で引き出し拡大",
+        "select": "クリックで選択・移動 / ダブルクリックで文字編集 / 複数選択→右クリックまたは「☰ 操作メニュー」で整列 / 上部緑丸で回転",
+        "line": "ドラッグで描画 / Shiftで水平・垂直・45°固定 / カーブ・折れ線矢印は選択後に中央オレンジ丸で変形 / 右クリックで選択に戻る",
+        "shape": "ドラッグで描画（連番・定型スタンプはクリック配置）/ Shiftで正方形・正円 / ルーペは水色丸で引き出し拡大 / 右クリックで選択に戻る",
         "text": "左クリックで文字を配置（そのままクリック位置に連続追加可 / 右クリックまたはEscキーで選択に戻る）",
-        "callout": "指したい場所から吹き出しを置きたい場所へドラッグ → コメント入力で連続作成（Escで選択に戻る）",
-        "eraser": "左ドラッグで触れた注釈アイテムをまとめて消去（太さ変更で消しゴムサイズ調整 / Escで選択に戻る）",
-        "crop": "残したい範囲をドラッグして選択 → Enterキーまたは下のボタンで切り抜き確定（Escでキャンセル）",
-        "margin": "周囲の青いバーを外へドラッグで余白拡張・内へドラッグで余白削減（色は背景/塗色）",
-        "eyedropper": "左クリックで線/枠色に色を取得 / 右クリック(またはShift+左クリック)で背景/塗色に取得",
+        "callout": "指したい場所から吹き出しを置きたい場所へドラッグ → コメント入力で連続作成（右クリックまたはEscで選択に戻る）",
+        "eraser": "左ドラッグで触れた注釈アイテムをまとめて消去（太さ変更で消しゴムサイズ調整 / 右クリックまたはEscで選択に戻る）",
+        "crop": "残したい範囲をドラッグして選択 → Enterキーまたは下のボタンで切り抜き確定（右クリックまたはEscで選択に戻る）",
+        "margin": "周囲の青いバーを外へドラッグで余白拡張・内へドラッグで余白削減（色は背景/塗色 / 右クリックで選択に戻る）",
+        "eyedropper": "左クリックで線/枠色に取得 / Shift+左クリックで背景/塗色に取得 / 右クリックで選択に戻る",
     }
 
     def __init__(self):
@@ -47,6 +70,21 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.recent_files = _normalize_recent_files(self._app_settings.get("recent_files", []))
         self.recent_colors = self._normalize_color_hex_list(self._app_settings.get("recent_colors", []))
         self.favorite_colors = self._normalize_color_hex_list(self._app_settings.get("favorite_colors", []))
+        self.my_styles = sanitize_my_styles(self._app_settings.get("my_styles"))
+        self.saved_stamps = sanitize_saved_stamps(self._app_settings.get("saved_stamps", []))
+        self.autosave_enabled = bool(self._app_settings.get("autosave_enabled", True))
+        self._copied_style = None
+        self._last_capture_rect = None
+        self._last_capture_screen_index = 0
+        self._pdf_search_matches = []
+        self._pdf_search_index = -1
+
+        saved_geo = self._app_settings.get("window_geometry")
+        saved_max = bool(self._app_settings.get("window_maximized", False))
+        self._startup_should_maximize = True
+        if saved_geo is not None:
+            self._startup_should_maximize = saved_max
+            self._restore_window_geometry_if_visible(saved_geo)
 
         # タブ間共有の注釈オブジェクトクリップボード
         self.shared_object_clipboard = {
@@ -83,6 +121,20 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         central_layout.setContentsMargins(0, 0, 0, 0)
         central_layout.setSpacing(0)
 
+        # PDF内文字検索バー（Ctrl+Fで表示、初期は非表示で画面を広く保つ）
+        self._pdf_search_pending_query = ""
+        self._pdf_search_timer = QTimer(self)
+        self._pdf_search_timer.setSingleShot(True)
+        self._pdf_search_timer.setInterval(160)
+        self._pdf_search_timer.timeout.connect(self._flush_pdf_search_query)
+
+        self.pdf_search_bar = PdfSearchBar(central_container)
+        self.pdf_search_bar.queryChanged.connect(self._schedule_pdf_search_query)
+        self.pdf_search_bar.nextRequested.connect(lambda: self._jump_pdf_search(1))
+        self.pdf_search_bar.prevRequested.connect(lambda: self._jump_pdf_search(-1))
+        self.pdf_search_bar.closeRequested.connect(self._close_pdf_search)
+        central_layout.addWidget(self.pdf_search_bar)
+
         workspace_row = QWidget(central_container)
         workspace_layout = QHBoxLayout(workspace_row)
         workspace_layout.setContentsMargins(0, 0, 0, 0)
@@ -91,6 +143,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         # 複数ページPDF用サムネイル一覧パネル（設定ONかつ複数ページ時のみ表示）
         self.thumbnail_panel = PageThumbnailPanel(workspace_row)
         self.thumbnail_panel.pageSelected.connect(self.go_to_page)
+        self.thumbnail_panel.pageActionRequested.connect(self.handle_thumbnail_page_action)
         self.thumbnail_panel.closeRequested.connect(lambda: self.set_pdf_nav_thumbnails(False))
         self.thumbnail_panel.hide()
         workspace_layout.addWidget(self.thumbnail_panel)
@@ -113,6 +166,18 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         corner_layout = QHBoxLayout(corner_widget)
         corner_layout.setContentsMargins(0, 0, 2, 0)
         corner_layout.setSpacing(1)
+
+        self.canvas_menu_btn = QToolButton(corner_widget)
+        self.canvas_menu_btn.setText("☰ 操作メニュー")
+        self.canvas_menu_btn.setToolTip("右クリックと同じ操作メニュー（最前面/最背面・整列・図形固有設定・グループ・削除など）を表示")
+        self.canvas_menu_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.canvas_menu_btn.setStyleSheet(
+            "QToolButton { font-size: 8.2pt; font-weight: bold; padding: 0px 6px; "
+            "color: #163B65; border: 1px solid #C8D2DE; border-radius: 3px; background-color: #FFFFFF; min-height: 18px; }"
+            "QToolButton:hover { background-color: #E3EEF9; border-color: #005FB8; color: #005FB8; }"
+        )
+        self.canvas_menu_btn.clicked.connect(self.show_canvas_context_menu_from_button)
+        corner_layout.addWidget(self.canvas_menu_btn)
 
         self.tab_sort_btn = QToolButton(corner_widget)
         self.tab_sort_btn.setText("⇅")
@@ -145,6 +210,16 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.doc_tabs.setCornerWidget(corner_widget, Qt.Corner.TopRightCorner)
 
         workspace_layout.addWidget(self.doc_tabs, 1)
+
+        # 右側 注釈一覧パネル（Ctrl+Shift+L または表示メニューで切替、初期は非表示）
+        self._last_annotation_panel_sig = None
+        self.annotation_panel = AnnotationListPanel(workspace_row)
+        self.annotation_panel.entryActivated.connect(self._on_annotation_entry_activated)
+        self.annotation_panel.refresh_btn.clicked.connect(lambda: self.refresh_annotation_panel(force=True))
+        self.annotation_panel.closeRequested.connect(lambda: self.toggle_annotation_panel(False))
+        self.annotation_panel.hide()
+        workspace_layout.addWidget(self.annotation_panel)
+
         central_layout.addWidget(workspace_row, 1)
 
         self.quick_hint_bar = self._build_quick_hint_bar(central_container)
@@ -207,6 +282,14 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.update_color_icons()
         self.update_ui_state()
         self._is_loading_settings = False
+
+        # 作業中データの自動バックアップ（60秒周期、未保存タブがある時のみ一時退避）
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setInterval(60000)
+        self._autosave_timer.timeout.connect(self._run_autosave_tick)
+        self._autosave_timer.start()
+        self._skip_startup_recovery_prompt = False
+        QTimer.singleShot(250, self._check_autosave_recovery)
     def _active_tab(self):
         return self._active_doc_tab
     @property
@@ -571,6 +654,11 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         capture_ins_act.triggered.connect(lambda: self.start_screen_capture(insert_as_annotation=True))
         file_menu.addAction(capture_ins_act)
 
+        recapture_act = QAction("直前と同じ範囲を再撮影", self)
+        recapture_act.setShortcut(QKeySequence("Ctrl+Shift+R"))
+        recapture_act.triggered.connect(self.recapture_last_region)
+        file_menu.addAction(recapture_act)
+
         self.recent_menu = file_menu.addMenu("最近使ったファイル")
         self._rebuild_recent_menu()
 
@@ -589,6 +677,10 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         file_menu.addAction(self.save_all_tabs_action)
 
         file_menu.addAction(self.file_tools_action)
+
+        sensitive_act = QAction("PDFの個人情報・機密候補チェック...", self)
+        sensitive_act.triggered.connect(self.open_sensitive_info_dialog)
+        file_menu.addAction(sensitive_act)
 
         file_menu.addSeparator()
 
@@ -611,6 +703,12 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         overwrite_default_menu.addSeparator()
         overwrite_default_menu.addAction(self.save_settings_action)
 
+        self.autosave_action = QAction("作業中データの自動バックアップを有効にする", self)
+        self.autosave_action.setCheckable(True)
+        self.autosave_action.setChecked(self.autosave_enabled)
+        self.autosave_action.triggered.connect(self.set_autosave_enabled)
+        file_menu.addAction(self.autosave_action)
+
         file_menu.addAction(self.save_settings_action)
 
         file_menu.addSeparator()
@@ -632,19 +730,41 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         edit_menu.addAction(self.cut_action)
         edit_menu.addAction(self.paste_action)
 
-        dup_act = QAction("複製", self)
+        dup_act = QAction("📄 複製", self)
         dup_act.setShortcut(QKeySequence("Ctrl+D"))
         dup_act.triggered.connect(self._shortcut_duplicate)
         edit_menu.addAction(dup_act)
 
-        sel_all_act = QAction("すべて選択", self)
+        sel_all_act = QAction("☑️ すべて選択", self)
         sel_all_act.setShortcut(QKeySequence("Ctrl+A"))
         sel_all_act.triggered.connect(self._shortcut_select_all)
         edit_menu.addAction(sel_all_act)
 
         edit_menu.addAction(self.delete_action)
 
-        align_menu = edit_menu.addMenu("選択アイテムの整列・配置")
+        edit_menu.addSeparator()
+
+        group_act = QAction("🔗 選択した注釈をグループ化", self)
+        group_act.setShortcut(QKeySequence("Ctrl+Shift+G"))
+        group_act.triggered.connect(self.group_selected_items)
+        edit_menu.addAction(group_act)
+
+        ungroup_act = QAction("🔓 グループ解除", self)
+        ungroup_act.setShortcut(QKeySequence("Ctrl+Alt+G"))
+        ungroup_act.triggered.connect(self.ungroup_selected_items)
+        edit_menu.addAction(ungroup_act)
+
+        copy_style_act = QAction("🎨 書式をコピー", self)
+        copy_style_act.setShortcut(QKeySequence("Ctrl+Alt+C"))
+        copy_style_act.triggered.connect(self.copy_selected_style)
+        edit_menu.addAction(copy_style_act)
+
+        paste_style_act = QAction("🖌️ 書式を貼り付け", self)
+        paste_style_act.setShortcut(QKeySequence("Ctrl+Alt+V"))
+        paste_style_act.triggered.connect(self.paste_style_to_selected)
+        edit_menu.addAction(paste_style_act)
+
+        align_menu = edit_menu.addMenu("📐 選択アイテムの整列・配置")
         for label, mode in (
             ("左揃え", "left"),
             ("左右中央揃え", "hcenter"),
@@ -665,15 +785,19 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         crop_menu_act.triggered.connect(lambda: self.set_tool("crop"))
         edit_menu.addAction(crop_menu_act)
 
-        stitch_act = QAction("画像を並べて連結 (Before / After 比較)...", self)
+        stitch_act = QAction("🖼️ 画像を並べて連結 (Before / After 比較)...", self)
         stitch_act.triggered.connect(self.stitch_canvas_image)
         edit_menu.addAction(stitch_act)
 
-        frame_shadow_act = QAction("外周に枠線・ドロップシャドウを追加...", self)
+        frame_shadow_act = QAction("🖼️ 外周に枠線・ドロップシャドウを追加...", self)
         frame_shadow_act.triggered.connect(self.add_canvas_frame_and_shadow)
         edit_menu.addAction(frame_shadow_act)
 
-        rotate_menu = edit_menu.addMenu("キャンバスを回転")
+        enhance_act = QAction("✨ 書類を見やすく補正（明るさ・コントラスト・傾き）...", self)
+        enhance_act.triggered.connect(self.open_document_enhance_dialog)
+        edit_menu.addAction(enhance_act)
+
+        rotate_menu = edit_menu.addMenu("↻ キャンバスを回転")
         rot_cw = QAction("右に90°回転", self)
         rot_cw.triggered.connect(lambda: self.rotate_canvas(90))
         rotate_menu.addAction(rot_cw)
@@ -688,16 +812,35 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
 
         edit_menu.addSeparator()
 
-        stamp_num_act = QAction("連番スタンプの次番号を設定...", self)
+        stamp_num_act = QAction("🔢 連番スタンプの次番号を設定...", self)
         stamp_num_act.triggered.connect(self.configure_next_stamp_number)
         edit_menu.addAction(stamp_num_act)
 
-        preset_stamp_menu = edit_menu.addMenu("定型スタンプの種類を選択")
+        preset_stamp_menu = edit_menu.addMenu("🏷️ 定型スタンプの種類を選択")
         for preset in STAMP_PRESETS:
             p_lbl, _, _ = preset
             p_act = QAction(p_lbl, self)
             p_act.triggered.connect(lambda checked=False, pr=preset: self._choose_label_stamp_preset(pr))
             preset_stamp_menu.addAction(p_act)
+
+        # ツールバー「✏️ 編集 ▾」ボタン用の共有メニュー（個別ボタン未表示の編集項目を一元集約）
+        self.edit_extra_menu = QMenu(self)
+        self.edit_extra_menu.addAction(dup_act)
+        self.edit_extra_menu.addAction(sel_all_act)
+        self.edit_extra_menu.addSeparator()
+        self.edit_extra_menu.addAction(group_act)
+        self.edit_extra_menu.addAction(ungroup_act)
+        self.edit_extra_menu.addAction(copy_style_act)
+        self.edit_extra_menu.addAction(paste_style_act)
+        self.edit_extra_menu.addMenu(align_menu)
+        self.edit_extra_menu.addSeparator()
+        self.edit_extra_menu.addAction(stitch_act)
+        self.edit_extra_menu.addAction(frame_shadow_act)
+        self.edit_extra_menu.addAction(enhance_act)
+        self.edit_extra_menu.addMenu(rotate_menu)
+        self.edit_extra_menu.addSeparator()
+        self.edit_extra_menu.addAction(stamp_num_act)
+        self.edit_extra_menu.addMenu(preset_stamp_menu)
 
         # --- 描画メニュー ---
         draw_menu = menubar.addMenu("描画")
@@ -742,6 +885,28 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.italic_action.triggered.connect(self.toggle_text_italic)
         draw_menu.addAction(self.italic_action)
 
+        draw_menu.addSeparator()
+
+        my_styles_act = QAction("マイスタイル管理（お気に入り書式）...", self)
+        my_styles_act.triggered.connect(self.open_my_styles_dialog)
+        draw_menu.addAction(my_styles_act)
+
+        saved_stamps_act = QAction("署名・はんこ画像の登録 / 押印...", self)
+        saved_stamps_act.triggered.connect(self.open_saved_stamps_dialog)
+        draw_menu.addAction(saved_stamps_act)
+
+        date_stamp_act = QAction("日付印（確認印・検印）を作成...", self)
+        date_stamp_act.triggered.connect(self.open_date_stamp_dialog)
+        draw_menu.addAction(date_stamp_act)
+
+        watermark_act = QAction("透かし（ウォーターマーク）を追加...", self)
+        watermark_act.triggered.connect(self.open_watermark_dialog)
+        draw_menu.addAction(watermark_act)
+
+        dim_scale_act = QAction("寸法・計測の縮尺設定...", self)
+        dim_scale_act.triggered.connect(self.open_dimension_scale_dialog)
+        draw_menu.addAction(dim_scale_act)
+
         # --- 表示メニュー ---
         view_menu = menubar.addMenu("表示")
 
@@ -772,6 +937,23 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.grid_action.setShortcut(QKeySequence("Ctrl+G"))
         self.grid_action.triggered.connect(self.toggle_grid)
         view_menu.addAction(self.grid_action)
+
+        self.snap_guides_action = QAction("図形・文字の吸着（スナップ）ガイドを表示", self)
+        self.snap_guides_action.setCheckable(True)
+        self.snap_guides_action.setChecked(bool(self._app_settings.get("show_snap_guides", True)))
+        self.snap_guides_action.triggered.connect(self.toggle_snap_guides)
+        view_menu.addAction(self.snap_guides_action)
+
+        search_pdf_act = QAction("PDF内の文字を検索...", self)
+        search_pdf_act.setShortcut(QKeySequence("Ctrl+F"))
+        search_pdf_act.triggered.connect(self.open_pdf_search)
+        view_menu.addAction(search_pdf_act)
+
+        self.annotation_panel_action = QAction("注釈一覧パネルを表示", self)
+        self.annotation_panel_action.setCheckable(True)
+        self.annotation_panel_action.setShortcut(QKeySequence("Ctrl+Shift+L"))
+        self.annotation_panel_action.triggered.connect(self.toggle_annotation_panel)
+        view_menu.addAction(self.annotation_panel_action)
 
         self.hint_bar_action = QAction("操作ヒントバーを表示", self)
         self.hint_bar_action.setCheckable(True)
@@ -935,7 +1117,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             btn.setVisible(action.isVisible())
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(
-                "QToolButton { padding: 1px 4px; font-size: 8.3pt; min-height: 18px; }"
+                "QToolButton { padding: 1px 2px; font-size: 8.0pt; min-height: 18px; }"
             )
             btn.clicked.connect(action.trigger)
 
@@ -953,8 +1135,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         toolbar1.setMovable(False)
         toolbar1.setIconSize(QSize(13, 13))
         toolbar1.setStyleSheet(
-            "QToolBar { spacing: 1px; padding: 1px 3px; }"
-            "QToolButton { padding: 1px 4px; font-size: 8.3pt; min-height: 18px; }"
+            "QToolBar { spacing: 0px; padding: 1px 2px; }"
+            "QToolButton { padding: 1px 2px; font-size: 8.0pt; min-height: 18px; }"
         )
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar1)
 
@@ -999,6 +1181,23 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         toolbar1.addAction(self.paste_action)
         toolbar1.addAction(self.delete_action)
 
+        self.edit_extra_btn = QToolButton(toolbar1)
+        self.edit_extra_btn.setText("✏️ 編集 ▾")
+        self.edit_extra_btn.setToolTip(
+            "その他の編集機能（複製・すべて選択・グループ化/解除・書式コピー/貼付・整列・画像連結・枠線/影・書類補正・回転・連番・定型スタンプ）"
+        )
+        self.edit_extra_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.edit_extra_btn.setMenu(self.edit_extra_menu)
+        self.edit_extra_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.edit_extra_btn.setStyleSheet(
+            "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D2DE; border-radius: 3px; "
+            "color: #163B65; font-size: 8.0pt; font-weight: bold; padding: 1px 4px; min-height: 18px; margin-left: 2px; }"
+            "QToolButton:hover { background-color: #E8F1FA; border-color: #005FB8; color: #005FB8; }"
+            "QToolButton:pressed { background-color: #D6E6F7; }"
+            "QToolButton::menu-indicator { image: none; width: 0px; }"
+        )
+        toolbar1.addWidget(self.edit_extra_btn)
+
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
 
         # ＝＝＝ 2段目のツールバー（描画ツール＋線種/図形種＋色・背景・透過・太さ・サイズ・スポイト） ＝＝＝
@@ -1006,9 +1205,9 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         toolbar2.setMovable(False)
         toolbar2.setIconSize(QSize(13, 13))
         toolbar2.setStyleSheet(
-            "QToolBar { spacing: 1px; padding: 1px 2px; }"
-            "QToolButton { padding: 1px 2px; font-size: 8.1pt; min-height: 18px; }"
-            "QToolBar QLabel { font-size: 8.0pt; padding-left: 2px; padding-right: 0px; }"
+            "QToolBar { spacing: 0px; padding: 1px 1px; }"
+            "QToolButton { padding: 1px 2px; font-size: 8.0pt; min-height: 18px; }"
+            "QToolBar QLabel { font-size: 7.9pt; padding-left: 2px; padding-right: 0px; }"
         )
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar2)
 
@@ -1032,8 +1231,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.line_combo = QComboBox(self)
         self.line_combo.addItems([label for label, _ in LINE_OPTIONS])
         self.line_combo.setStyleSheet(
-            "QComboBox { min-width: 66px; max-width: 80px; font-size: 8.0pt; padding: 1px 2px; }"
-            "QComboBox::drop-down { width: 14px; }"
+            "QComboBox { min-width: 60px; max-width: 72px; font-size: 7.9pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 12px; }"
         )
         self.line_combo.setToolTip("線の種類を選択（カーブ矢印・折れ線矢印も選択可）")
         self.line_combo.currentIndexChanged.connect(self.change_line_type)
@@ -1050,8 +1249,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.shape_combo.addItems([label for label, _ in SHAPE_OPTIONS])
         self.shape_combo.setMaxVisibleItems(18)
         self.shape_combo.setStyleSheet(
-            "QComboBox { min-width: 78px; max-width: 92px; font-size: 8.0pt; padding: 1px 2px; }"
-            "QComboBox::drop-down { width: 14px; }"
+            "QComboBox { min-width: 70px; max-width: 82px; font-size: 7.9pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 12px; }"
         )
         self.shape_combo.setToolTip("図形・括弧・記号・モザイク・ぼかし・スタンプ・注目枠・ルーペを選択")
         self.shape_combo.currentIndexChanged.connect(self.change_shape_type)
@@ -1131,13 +1330,13 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
 
         self._ctx_actions = {}
 
-        self._ctx_pen_btn = _make_ctx_color_btn("pen", "線・枠の色", 80)
+        self._ctx_pen_btn = _make_ctx_color_btn("pen", "線・枠の色", 74)
         self._ctx_actions["pen_color"] = toolbar2.addWidget(self._ctx_pen_btn)
 
-        self._ctx_text_btn = _make_ctx_color_btn("text", "文字の色", 68)
+        self._ctx_text_btn = _make_ctx_color_btn("text", "文字の色", 64)
         self._ctx_actions["text_color"] = toolbar2.addWidget(self._ctx_text_btn)
 
-        self._ctx_brush_btn = _make_ctx_color_btn("brush", "背景・塗色", 80)
+        self._ctx_brush_btn = _make_ctx_color_btn("brush", "背景・塗色", 74)
         self._ctx_actions["brush_color"] = toolbar2.addWidget(self._ctx_brush_btn)
 
         self._pen_color_btns = [self._ctx_pen_btn]
@@ -1150,12 +1349,66 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.fill_combo = QComboBox(self)
         self.fill_combo.addItems(["透過(枠)", "塗りつぶし", "半透明塗り"])
         self.fill_combo.setStyleSheet(
-            "QComboBox { min-width: 72px; max-width: 82px; font-size: 8.0pt; padding: 1px 2px; }"
-            "QComboBox::drop-down { width: 14px; }"
+            "QComboBox { min-width: 66px; max-width: 74px; font-size: 7.9pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 12px; }"
         )
         self.fill_combo.setToolTip("図形やテキスト背景の塗りつぶし/透過モードを選択")
         self.fill_combo.currentIndexChanged.connect(self.change_fill_mode)
         self._ctx_actions["fill_combo"] = toolbar2.addWidget(self.fill_combo)
+
+        def _wrap_combo_with_stepper(combo, step_fn, up_tip, down_tip):
+            """コンボボックス右横に長押し対応の上下トグルボタン（▲/▼）を結合する"""
+            box = QWidget(toolbar2)
+            hl = QHBoxLayout(box)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(1)
+            hl.addWidget(combo)
+
+            btn_col = QVBoxLayout()
+            btn_col.setContentsMargins(0, 0, 0, 0)
+            btn_col.setSpacing(0)
+            btn_style_top = (
+                "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D2DE; "
+                "border-top-left-radius: 2px; border-top-right-radius: 2px; border-bottom: none; "
+                "color: #163B65; font-size: 5.5pt; padding: 0px; margin: 0px; }"
+                "QToolButton:hover { background-color: #E8F1FA; border-color: #005FB8; color: #005FB8; }"
+                "QToolButton:pressed { background-color: #CCE0F5; }"
+            )
+            btn_style_bot = (
+                "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D2DE; "
+                "border-bottom-left-radius: 2px; border-bottom-right-radius: 2px; "
+                "color: #163B65; font-size: 5.5pt; padding: 0px; margin: 0px; }"
+                "QToolButton:hover { background-color: #E8F1FA; border-color: #005FB8; color: #005FB8; }"
+                "QToolButton:pressed { background-color: #CCE0F5; }"
+            )
+            up_btn = QToolButton(box)
+            up_btn.setText("▲")
+            up_btn.setFixedSize(16, 11)
+            up_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            up_btn.setAutoRepeat(True)
+            up_btn.setAutoRepeatDelay(300)
+            up_btn.setAutoRepeatInterval(60)
+            up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            up_btn.setToolTip(up_tip)
+            up_btn.setStyleSheet(btn_style_top)
+            up_btn.clicked.connect(lambda _c=False, fn=step_fn: fn(1))
+
+            down_btn = QToolButton(box)
+            down_btn.setText("▼")
+            down_btn.setFixedSize(16, 11)
+            down_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            down_btn.setAutoRepeat(True)
+            down_btn.setAutoRepeatDelay(300)
+            down_btn.setAutoRepeatInterval(60)
+            down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            down_btn.setToolTip(down_tip)
+            down_btn.setStyleSheet(btn_style_bot)
+            down_btn.clicked.connect(lambda _c=False, fn=step_fn: fn(-1))
+
+            btn_col.addWidget(up_btn)
+            btn_col.addWidget(down_btn)
+            hl.addLayout(btn_col)
+            return box, up_btn, down_btn
 
         self._ctx_width_lbl = QLabel("太さ:")
         self._ctx_width_lbl.setStyleSheet(self._style_lbl_normal)
@@ -1163,20 +1416,26 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.width_combo = QComboBox(self)
         self.width_combo.setEditable(True)
         self.width_combo.setStyleSheet(
-            "QComboBox { min-width: 48px; max-width: 54px; font-size: 8.0pt; padding: 1px 2px; }"
-            "QComboBox::drop-down { width: 14px; }"
+            "QComboBox { min-width: 44px; max-width: 48px; font-size: 7.9pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 12px; }"
         )
         self.width_combo.setValidator(QDoubleValidator(0.1, 200.0, 1, self.width_combo))
         width_options = ["0.5", "1.0", "1.5", "2.0", "3.0", "4.0", "5.0", "6.0", "8.0", "10.0", "12.0", "15.0", "20.0", "30.0", "50.0"]
         self.width_combo.addItems(width_options)
         self._set_numeric_combo_text(self.width_combo, self.scene.pen_width)
-        self.width_combo.setToolTip("線・図形枠・消しゴムの太さ(px)を指定 ([ / ] キーでも増減)")
+        self.width_combo.setToolTip("線・図形枠・消しゴムの太さ(px)を指定（右の▲▼長押し / [ ] キーでも増減）")
         self.width_combo.activated.connect(self._on_width_combo_activated)
         self.width_combo.currentTextChanged.connect(self.change_pen_width_text)
         if self.width_combo.lineEdit():
             self.width_combo.lineEdit().setCursorPosition(0)
             self.width_combo.lineEdit().editingFinished.connect(self._commit_pending_property_state)
-        self._ctx_actions["width_combo"] = toolbar2.addWidget(self.width_combo)
+        width_stepper, self.width_up_btn, self.width_down_btn = _wrap_combo_with_stepper(
+            self.width_combo,
+            self.step_pen_width_delta,
+            "太さを上げる（長押しで連続変更）",
+            "太さを下げる（長押しで連続変更）",
+        )
+        self._ctx_actions["width_combo"] = toolbar2.addWidget(width_stepper)
 
         self._ctx_size_lbl = QLabel("サイズ:")
         self._ctx_size_lbl.setStyleSheet(self._style_lbl_normal)
@@ -1184,26 +1443,32 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.font_size_combo = QComboBox(self)
         self.font_size_combo.setEditable(True)
         self.font_size_combo.setStyleSheet(
-            "QComboBox { min-width: 48px; max-width: 54px; font-size: 8.0pt; padding: 1px 2px; }"
-            "QComboBox::drop-down { width: 14px; }"
+            "QComboBox { min-width: 44px; max-width: 48px; font-size: 7.9pt; padding: 1px 2px; }"
+            "QComboBox::drop-down { width: 12px; }"
         )
         self.font_size_combo.setValidator(QDoubleValidator(1.0, 500.0, 1, self.font_size_combo))
         font_size_options = ["8", "10", "12", "14", "16", "18", "20", "24", "28", "32", "36", "48", "60", "72", "96", "120"]
         self.font_size_combo.addItems(font_size_options)
         self._set_numeric_combo_text(self.font_size_combo, self.scene.current_font_size)
-        self.font_size_combo.setToolTip("テキストの文字サイズ(pt)を指定")
+        self.font_size_combo.setToolTip("テキストの文字サイズ(pt)を指定（右の▲▼長押しでも増減）")
         self.font_size_combo.activated.connect(self._on_font_size_combo_activated)
         self.font_size_combo.currentTextChanged.connect(self.change_font_size_text)
         if self.font_size_combo.lineEdit():
             self.font_size_combo.lineEdit().setCursorPosition(0)
             self.font_size_combo.lineEdit().editingFinished.connect(self._commit_pending_property_state)
-        self._ctx_actions["size_combo"] = toolbar2.addWidget(self.font_size_combo)
+        size_stepper, self.font_size_up_btn, self.font_size_down_btn = _wrap_combo_with_stepper(
+            self.font_size_combo,
+            self.step_font_size_delta,
+            "文字サイズを大きくする（長押しで連続変更）",
+            "文字サイズを小さくする（長押しで連続変更）",
+        )
+        self._ctx_actions["size_combo"] = toolbar2.addWidget(size_stepper)
 
         toolbar2.addSeparator()
 
         act_eyedropper = QAction("💉スポイト", self)
         act_eyedropper.setCheckable(True)
-        act_eyedropper.setToolTip("画像上の色を取得 (I) [左クリック: 線/枠色 / 右クリック: 背景/塗色]")
+        act_eyedropper.setToolTip("画像上の色を取得 (I) [左クリック: 線/枠色 / Shift+左クリック: 背景/塗色 / 右クリック: 選択に戻る]")
         act_eyedropper.triggered.connect(lambda checked: self.set_tool("eyedropper"))
         toolbar2.addAction(act_eyedropper)
         self.tool_actions["eyedropper"] = act_eyedropper
@@ -1277,7 +1542,12 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         sb = QStatusBar(self)
         self.setStatusBar(sb)
 
-        self.status_hint_label = QLabel(self.TOOL_HINTS["select"])
+        self._status_base_hint = self.TOOL_HINTS["select"]
+        self._status_temp_timer = QTimer(self)
+        self._status_temp_timer.setSingleShot(True)
+        self._status_temp_timer.timeout.connect(self._restore_status_hint)
+
+        self.status_hint_label = QLabel(self._status_base_hint)
         self.status_hint_label.setStyleSheet("color: #333333; padding: 1px 5px;")
         sb.addWidget(self.status_hint_label, 1)
 
@@ -1332,10 +1602,21 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         if txt != self._last_coords_text:
             self._last_coords_text = txt
             self.status_coords_label.setText(txt)
+    def _restore_status_hint(self):
+        if _is_qt_alive(getattr(self, "status_hint_label", None)):
+            self.status_hint_label.setText(getattr(self, "_status_base_hint", ""))
     def _show_status_hint(self, text, timeout_ms=0):
+        """ステータスバー左欄のテキスト重なりを防ぎつつ一時メッセージと常時ヒントを切り替える"""
+        if not _is_qt_alive(getattr(self, "status_hint_label", None)):
+            return
         if timeout_ms > 0:
-            self.statusBar().showMessage(text, timeout_ms)
+            self.status_hint_label.setText(text)
+            if hasattr(self, "_status_temp_timer"):
+                self._status_temp_timer.start(int(timeout_ms))
         else:
+            self._status_base_hint = text
+            if hasattr(self, "_status_temp_timer") and self._status_temp_timer.isActive():
+                self._status_temp_timer.stop()
             self.status_hint_label.setText(text)
     def _on_zoom_changed(self, zoom_factor):
         pct = int(round(zoom_factor * 100.0))
@@ -1480,4 +1761,372 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
     def show_toast(self, text, duration_ms=2500):
         """操作をブロックせずに完了メッセージを表示する"""
         self.toast.show_message(text, duration_ms)
-        self.statusBar().showMessage(text, duration_ms)
+        self._show_status_hint(text, duration_ms)
+    def show_canvas_context_menu_from_button(self):
+        """タブバー右端のボタンからキャンバス右クリックと同じ操作メニューを表示する"""
+        sc = self.scene
+        vw = self.view
+        if sc is None or vw is None or not _is_qt_alive(sc) or not _is_qt_alive(vw):
+            return
+        scene_pos = vw.mapToScene(vw.viewport().rect().center())
+        btn = getattr(self, "canvas_menu_btn", None)
+        if _is_qt_alive(btn):
+            screen_pos = btn.mapToGlobal(btn.rect().bottomLeft())
+        else:
+            screen_pos = vw.mapToGlobal(vw.viewport().rect().center())
+        sc._suppress_context_menu_until = 0.0
+        sc.show_annotation_context_menu(screen_pos, target_item=None, scene_pos=scene_pos)
+    def _restore_window_geometry_if_visible(self, geo):
+        """保存済みウィンドウ位置・サイズが利用可能な画面内にある場合のみ復元する"""
+        if not (isinstance(geo, (list, tuple)) and len(geo) == 4):
+            return False
+        target = QRect(int(geo[0]), int(geo[1]), int(geo[2]), int(geo[3]))
+        if target.width() < 640 or target.height() < 400:
+            return False
+        screens = QGuiApplication.screens()
+        if not screens:
+            return False
+        visible = any(s.availableGeometry().intersects(target) for s in screens)
+        if not visible:
+            return False
+        self.setGeometry(target)
+        return True
+    def open_pdf_search(self):
+        """PDF内の文字検索バー（Ctrl+F）を表示して入力欄へフォーカスする"""
+        if self.current_pdf_doc is None:
+            self.show_toast("PDF検索はPDFファイルを開いているときに使用できます", 2000)
+            return
+        self.pdf_search_bar.open_and_focus()
+        if self.pdf_search_bar.edit.text().strip():
+            self._on_pdf_search_query(self.pdf_search_bar.edit.text())
+    def _apply_search_highlights_to_active_scene(self):
+        tab = self._active_doc_tab
+        if tab is None or not _is_qt_alive(tab.scene):
+            return
+        matches = self._pdf_search_matches
+        if not matches:
+            tab.scene.set_search_highlights([])
+            self.pdf_search_bar.set_match_status(-1, 0)
+            return
+        active_idx = max(0, min(len(matches) - 1, self._pdf_search_index))
+        self._pdf_search_index = active_idx
+        self.pdf_search_bar.set_match_status(active_idx, len(matches))
+
+        highlights = []
+        if tab.is_continuous_active and tab.continuous_page_rects:
+            for idx, (p_idx, rc) in enumerate(matches):
+                if 0 <= p_idx < len(tab.continuous_page_rects):
+                    pr = tab.continuous_page_rects[p_idx]
+                    highlights.append((rc.translated(pr.topLeft()), idx == active_idx))
+        else:
+            cur_p = tab.current_pdf_page
+            for idx, (p_idx, rc) in enumerate(matches):
+                if p_idx == cur_p:
+                    highlights.append((rc, idx == active_idx))
+        tab.scene.set_search_highlights(highlights)
+    def _schedule_pdf_search_query(self, query):
+        """入力ごとの全ページ検索で操作が重くならないよう軽量デバウンスする"""
+        self._pdf_search_pending_query = query
+        self._pdf_search_timer.start()
+    def _flush_pdf_search_query(self):
+        if self._pdf_search_timer.isActive():
+            self._pdf_search_timer.stop()
+        self._on_pdf_search_query(self._pdf_search_pending_query)
+    def _on_pdf_search_query(self, query):
+        if self._pdf_search_timer.isActive():
+            self._pdf_search_timer.stop()
+        self._pdf_search_pending_query = query
+        tab = self._active_doc_tab
+        if tab is None or tab.current_pdf_doc is None:
+            self._pdf_search_matches = []
+            self._pdf_search_index = -1
+            if tab is not None and _is_qt_alive(tab.scene):
+                tab.scene.set_search_highlights([])
+            self.pdf_search_bar.set_match_status(-1, 0)
+            return
+        self._pdf_search_matches = search_pdf_matches(tab.current_pdf_doc, query)
+        self._pdf_search_index = 0 if self._pdf_search_matches else -1
+        self._apply_search_highlights_to_active_scene()
+        if self._pdf_search_matches:
+            self._focus_pdf_search_match(0)
+    def _focus_pdf_search_match(self, match_idx):
+        tab = self._active_doc_tab
+        if tab is None or not self._pdf_search_matches:
+            return
+        idx = match_idx % len(self._pdf_search_matches)
+        self._pdf_search_index = idx
+        p_idx, rc = self._pdf_search_matches[idx]
+        if tab.is_continuous_active and tab.continuous_page_rects:
+            tab.current_pdf_page = p_idx
+            target = rc.translated(tab.continuous_page_rects[p_idx].topLeft())
+            self._ensure_continuous_visible_pages(tab)
+            tab.view.centerOn(target.center())
+        else:
+            if p_idx != tab.current_pdf_page:
+                self.go_to_page(p_idx)
+            tab.view.centerOn(rc.center())
+        self._apply_search_highlights_to_active_scene()
+    def _jump_pdf_search(self, delta):
+        if self._pdf_search_timer.isActive():
+            self._flush_pdf_search_query()
+            return
+        if not self._pdf_search_matches:
+            return
+        self._focus_pdf_search_match(self._pdf_search_index + int(delta))
+    def _close_pdf_search(self):
+        if self._pdf_search_timer.isActive():
+            self._pdf_search_timer.stop()
+        self._pdf_search_pending_query = ""
+        self._pdf_search_matches = []
+        self._pdf_search_index = -1
+        if self.scene is not None:
+            self.scene.set_search_highlights([])
+        self.pdf_search_bar.hide()
+        if self.view is not None:
+            self.view.setFocus()
+    def toggle_annotation_panel(self, checked=None):
+        """右側の注釈一覧パネルの表示・非表示を切り替える"""
+        show = (not self.annotation_panel.isVisible()) if checked is None else bool(checked)
+        self.annotation_panel.setVisible(show)
+        if hasattr(self, "annotation_panel_action"):
+            self.annotation_panel_action.blockSignals(True)
+            self.annotation_panel_action.setChecked(show)
+            self.annotation_panel_action.blockSignals(False)
+        if show:
+            self.refresh_annotation_panel(force=True)
+    @staticmethod
+    def _summarize_scene_item(item):
+        """画像・パス等のコピーを行わずに注釈種別と要約文字列だけを高速取得する"""
+        if isinstance(item, ArrowItem):
+            return "arrow", ""
+        if isinstance(item, CurvedArrowItem):
+            return "curve_arrow", ""
+        if isinstance(item, DimensionItem):
+            return "dimension", (item.custom_label().strip() or item.display_text())
+        if isinstance(item, CustomLineItem):
+            return "line", ""
+        if isinstance(item, CustomRectItem):
+            return "rect", ""
+        if isinstance(item, CustomEllipseItem):
+            return "ellipse", ""
+        if isinstance(item, CustomPolygonItem):
+            return "polygon", ""
+        if isinstance(item, CustomPathItem):
+            return "path", ""
+        if isinstance(item, CustomTextItem):
+            return "text", item.toPlainText().replace("\n", " ").strip()[:80]
+        if isinstance(item, CalloutItem):
+            return "callout", item.text().replace("\n", " ").strip()[:80]
+        if isinstance(item, NumberStampItem):
+            return "stamp", f"#{item.number}"
+        if isinstance(item, LabelStampItem):
+            return "label_stamp", str(item.label())
+        if isinstance(item, CustomPixmapItem):
+            return "pixmap", ""
+        if isinstance(item, SpotlightItem):
+            return "spotlight", ""
+        if isinstance(item, MagnifierItem):
+            return "magnifier", ""
+        return "", ""
+    @staticmethod
+    def _summarize_annotation_dict(d):
+        if not isinstance(d, dict):
+            return ""
+        t = d.get("type", "")
+        if t in ("text", "callout"):
+            return str(d.get("text", "")).replace("\n", " ").strip()[:80]
+        if t == "stamp":
+            return f"#{d.get('number', '')}"
+        if t == "label_stamp":
+            return str(d.get("label", ""))
+        if t == "dimension":
+            return str(d.get("custom_label", "")).strip() or "自動計測"
+        return ""
+    def refresh_annotation_panel(self, force=False):
+        """アクティブタブ全ページの注釈を軽量収集し、変化があるときのみ一覧パネルを再描画する"""
+        if not hasattr(self, "annotation_panel") or not _is_qt_alive(self.annotation_panel):
+            return
+        tab = self._active_doc_tab
+        if tab is None or not _is_qt_alive(tab.scene):
+            if force or self._last_annotation_panel_sig is not None:
+                self._last_annotation_panel_sig = None
+                self.annotation_panel.set_entries([])
+            return
+        entries = []
+        sig = [id(tab)]
+        total = tab.total_page_count()
+        if tab.is_continuous_active and tab.continuous_page_rects:
+            for item in tab.scene.annotation_items():
+                item_type, summary = self._summarize_scene_item(item)
+                if not item_type:
+                    continue
+                br = item.sceneBoundingRect()
+                p_idx = max(0, min(total - 1, tab.scene.page_index_for_point(br.center()))) if total > 0 else 0
+                entries.append({
+                    "page": p_idx,
+                    "type": item_type,
+                    "summary": summary,
+                    "item_ref": item,
+                    "scene_pos": br.center(),
+                })
+        else:
+            if total > 1:
+                for p_idx in sorted(tab.pdf_page_states.keys()):
+                    if p_idx == tab.current_pdf_page:
+                        continue
+                    for d in tab.pdf_page_states[p_idx].get("items", []):
+                        entries.append({
+                            "page": p_idx,
+                            "type": d.get("type", ""),
+                            "summary": self._summarize_annotation_dict(d),
+                            "item_ref": None,
+                            "scene_pos": d.get("pos"),
+                        })
+            cur_p = tab.current_pdf_page if total > 1 else 0
+            for item in tab.scene.annotation_items():
+                item_type, summary = self._summarize_scene_item(item)
+                if not item_type:
+                    continue
+                entries.append({
+                    "page": cur_p,
+                    "type": item_type,
+                    "summary": summary,
+                    "item_ref": item,
+                    "scene_pos": item.sceneBoundingRect().center(),
+                })
+        entries.sort(key=lambda e: int(e.get("page", 0)))
+        sig.extend((e["page"], e["type"], e["summary"], id(e["item_ref"])) for e in entries)
+        sig_tuple = tuple(sig)
+        if not force and sig_tuple == self._last_annotation_panel_sig:
+            return
+        self._last_annotation_panel_sig = sig_tuple
+        self.annotation_panel.set_entries(entries)
+    def _on_annotation_entry_activated(self, entry):
+        """注釈一覧でクリックされたページ・アイテムへジャンプして選択する"""
+        tab = self._active_doc_tab
+        if tab is None or not _is_qt_alive(tab.scene):
+            return
+        p_idx = int(entry.get("page", 0))
+        if tab.total_page_count() > 1 and p_idx != tab.current_pdf_page:
+            self.go_to_page(p_idx)
+        item_ref = entry.get("item_ref")
+        if item_ref is not None and item_ref.scene() is tab.scene:
+            tab.scene.clearSelection()
+            item_ref.setSelected(True)
+            tab.view.centerOn(item_ref)
+            return
+        pos = entry.get("scene_pos")
+        if pos is not None:
+            tab.view.centerOn(pos)
+    def _run_autosave_tick(self):
+        """未保存タブがある場合のみ一時領域へ自動バックアップする（元ファイル非変更）"""
+        if self._is_closing or not getattr(self, "autosave_enabled", True):
+            return
+        dirty_tabs = []
+        active_idx = 0
+        for i in range(self.doc_tabs.count()):
+            tab = self._tab_map.get(self.doc_tabs.widget(i))
+            if tab is None or not tab.has_any_unsaved_changes():
+                continue
+            if tab is self._active_doc_tab:
+                active_idx = len(dirty_tabs)
+            dirty_tabs.append(tab)
+        if not dirty_tabs:
+            clear_autosave_snapshot()
+            return
+        try:
+            entries = []
+            for tab in dirty_tabs:
+                total_pages = tab.total_page_count()
+                if tab.current_pdf_doc is not None and total_pages > 6:
+                    # 大容量PDFで未編集の全ページを毎分描画・退避して固まるのを防止する
+                    self._stash_tab_pdf_page_state(tab)
+                    target_pages = sorted(tab.pdf_modified_pages)
+                    if not target_pages:
+                        target_pages = [max(0, min(total_pages - 1, tab.current_pdf_page))]
+                    page_states = []
+                    for p_idx in target_pages:
+                        if (not tab.is_continuous_active) and p_idx == tab.current_pdf_page:
+                            page_states.append(tab.scene.get_scene_state())
+                        elif p_idx in tab.pdf_page_states:
+                            page_states.append(tab.pdf_page_states[p_idx])
+                    if not page_states:
+                        continue
+                    cur_pos = target_pages.index(tab.current_pdf_page) if tab.current_pdf_page in target_pages else 0
+                    title = f"{tab.base_display_name()}（編集ページ復元）"
+                else:
+                    page_states = self._collect_tab_page_states(tab)
+                    cur_pos = tab.current_pdf_page
+                    title = tab.base_display_name()
+                entries.append({
+                    "title": title,
+                    "filename": tab.current_filename,
+                    "ext": tab.current_ext,
+                    "current_page": cur_pos,
+                    "page_states": page_states,
+                })
+            save_autosave_snapshot(entries, current_tab_index=active_idx)
+        except Exception:
+            pass
+    def _check_autosave_recovery(self):
+        """起動時に前回異常終了の自動バックアップがあれば復元確認ダイアログを表示する"""
+        if self._is_closing or getattr(self, "_skip_startup_recovery_prompt", False):
+            return
+        if not has_autosave_snapshot():
+            return
+        loaded = load_autosave_snapshot()
+        if not loaded:
+            clear_autosave_snapshot()
+            return
+        restored_tabs, cur_idx, ts = loaded
+        if not restored_tabs:
+            clear_autosave_snapshot()
+            return
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts > 0 else "前回作業時"
+        reply = QMessageBox.question(
+            self,
+            "自動バックアップの復元",
+            f"前回正常終了されなかった作業データが見つかりました。\n"
+            f"保存日時: {when}（{len(restored_tabs)} タブ）\n\n"
+            "作業内容を復元しますか？（「いいえ」を選ぶと破棄します）",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            try:
+                self._restore_workspace_tabs_data(restored_tabs, cur_idx)
+                self.show_toast(f"バックアップから {len(restored_tabs)} タブを復元しました", 2600)
+            except Exception as e:
+                QMessageBox.warning(self, "復元エラー", f"バックアップの復元に失敗しました。\n{e}")
+        clear_autosave_snapshot()
+    def _restore_workspace_tabs_data(self, restored_tabs, active_index=0):
+        """deserialize_workspace_tabs の結果から複数タブを安全に復元する"""
+        created = []
+        for entry in restored_tabs:
+            tab = self._prepare_tab_for_new_document()
+            self._close_tab_pdf(tab)
+            tab.custom_title = entry.get("title", "") or "復元データ"
+            tab.current_filename = entry.get("filename", "")
+            tab.current_ext = entry.get("ext", "")
+            page_states = entry.get("states") or []
+            if len(page_states) > 1:
+                tab.virtual_page_count = len(page_states)
+                for p_i, st in enumerate(page_states):
+                    tab.pdf_page_states[p_i] = st
+                    tab.pdf_modified_pages.add(p_i)
+                tab.current_pdf_page = max(0, min(len(page_states) - 1, int(entry.get("current_page", 0))))
+                if self.pdf_nav_wheel_mode == "continuous":
+                    self._enter_continuous_mode(tab)
+                else:
+                    tab.scene.load_state_as_clean(tab.pdf_page_states[tab.current_pdf_page], is_modified=True)
+            elif page_states:
+                tab.scene.load_state_as_clean(page_states[0], is_modified=True)
+            tab.scene.has_unsaved_changes = True
+            self._update_tab_title(tab)
+            created.append(tab)
+        if created:
+            target = created[max(0, min(len(created) - 1, int(active_index)))]
+            idx = self._tab_index_of(target)
+            if idx >= 0:
+                self.doc_tabs.setCurrentIndex(idx)
+            self.update_ui_state()

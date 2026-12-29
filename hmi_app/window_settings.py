@@ -8,6 +8,8 @@ from PyQt6.QtWidgets import QMessageBox
 from hmi_app.constants import ALLOWED_PDF_NAV_WHEEL_MODES, ALLOWED_PEN_STYLES, APP_NAME, APP_VERSION, DEFAULT_FONT_FAMILY, LINE_TYPES, SETTINGS_FORMAT_VERSION, SHAPE_TYPES, STAMP_PRESETS
 from hmi_app.helpers import _is_finite_number, _is_qt_alive, _is_strict_int, _normalize_recent_files, _write_json_atomic, get_settings_file_path
 from hmi_app.serializer import color_to_hex, hex_to_color
+from hmi_app.v31_stamps import sanitize_saved_stamps
+from hmi_app.v31_styles import DEFAULT_MY_STYLES, sanitize_my_styles
 
 
 class SettingsMixin:
@@ -22,6 +24,10 @@ class SettingsMixin:
             "settings_format_version": SETTINGS_FORMAT_VERSION,
             "show_quick_hint_bar": True,
             "show_grid": False,
+            "show_snap_guides": True,
+            "autosave_enabled": True,
+            "window_geometry": None,
+            "window_maximized": False,
             "pdf_nav_wheel_mode": "continuous",
             "pdf_nav_thumbnails": False,
             "pdf_nav_page_keys": True,
@@ -44,6 +50,8 @@ class SettingsMixin:
             "recent_files": [],
             "recent_colors": [],
             "favorite_colors": [],
+            "my_styles": [dict(s) for s in DEFAULT_MY_STYLES],
+            "saved_stamps": [],
         }
 
     @staticmethod
@@ -79,6 +87,9 @@ class SettingsMixin:
         for bool_key in (
             "show_quick_hint_bar",
             "show_grid",
+            "show_snap_guides",
+            "autosave_enabled",
+            "window_maximized",
             "pdf_nav_thumbnails",
             "pdf_nav_page_keys",
             "pdf_overwrite_protected",
@@ -89,6 +100,21 @@ class SettingsMixin:
         ):
             if isinstance(raw_data.get(bool_key), bool):
                 cleaned[bool_key] = raw_data[bool_key]
+
+        wg = raw_data.get("window_geometry")
+        if (
+            isinstance(wg, (list, tuple))
+            and len(wg) == 4
+            and all(_is_strict_int(v) for v in wg)
+            and 640 <= wg[2] <= 10000
+            and 400 <= wg[3] <= 8000
+        ):
+            cleaned["window_geometry"] = [int(v) for v in wg]
+
+        if "my_styles" in raw_data:
+            cleaned["my_styles"] = sanitize_my_styles(raw_data.get("my_styles"))
+        if "saved_stamps" in raw_data:
+            cleaned["saved_stamps"] = sanitize_saved_stamps(raw_data.get("saved_stamps"))
 
         wheel_mode = raw_data.get("pdf_nav_wheel_mode")
         if wheel_mode in ALLOWED_PDF_NAV_WHEEL_MODES:
@@ -170,6 +196,8 @@ class SettingsMixin:
             return
         if isinstance(settings_data.get("show_grid"), bool):
             sc.show_grid = settings_data["show_grid"]
+        if isinstance(settings_data.get("show_snap_guides"), bool):
+            sc.show_snap_guides = settings_data["show_snap_guides"]
 
         for key, attr in (
             ("pen_color", "current_pen_color"),
@@ -329,6 +357,17 @@ class SettingsMixin:
             "recent_files": _normalize_recent_files(self.recent_files),
             "recent_colors": self._normalize_color_hex_list(getattr(self, "recent_colors", [])),
             "favorite_colors": self._normalize_color_hex_list(getattr(self, "favorite_colors", [])),
+            "my_styles": sanitize_my_styles(getattr(self, "my_styles", None)),
+            "saved_stamps": sanitize_saved_stamps(getattr(self, "saved_stamps", [])),
+            "show_snap_guides": bool(self.scene.show_snap_guides) if self.scene is not None else True,
+            "autosave_enabled": bool(getattr(self, "autosave_enabled", True)),
+            "window_maximized": bool(self.isMaximized()),
+            "window_geometry": [
+                int(self.normalGeometry().x()),
+                int(self.normalGeometry().y()),
+                int(max(640, self.normalGeometry().width())),
+                int(max(400, self.normalGeometry().height())),
+            ],
         })
         sc = self.scene
         if sc is not None:
@@ -380,6 +419,20 @@ class SettingsMixin:
                 self.recent_colors = self._normalize_color_hex_list(data["recent_colors"])
             if "favorite_colors" in data:
                 self.favorite_colors = self._normalize_color_hex_list(data["favorite_colors"])
+            if "my_styles" in data:
+                self.my_styles = sanitize_my_styles(data["my_styles"])
+            if "saved_stamps" in data:
+                self.saved_stamps = sanitize_saved_stamps(data["saved_stamps"])
+            if isinstance(data.get("autosave_enabled"), bool):
+                self.autosave_enabled = data["autosave_enabled"]
+                if hasattr(self, "autosave_action"):
+                    self.autosave_action.blockSignals(True)
+                    self.autosave_action.setChecked(self.autosave_enabled)
+                    self.autosave_action.blockSignals(False)
+            if isinstance(data.get("show_snap_guides"), bool) and hasattr(self, "snap_guides_action"):
+                self.snap_guides_action.blockSignals(True)
+                self.snap_guides_action.setChecked(data["show_snap_guides"])
+                self.snap_guides_action.blockSignals(False)
             if isinstance(data.get("show_quick_hint_bar"), bool):
                 self._apply_quick_hint_bar_ui(data["show_quick_hint_bar"])
 

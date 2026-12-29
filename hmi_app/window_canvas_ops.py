@@ -2,7 +2,7 @@
 
 import math
 import os
-from PyQt6.QtCore import QLineF, QPoint, QPointF, QRectF, QTimer, Qt
+from PyQt6.QtCore import QLineF, QPoint, QPointF, QRect, QRectF, QTimer, Qt
 from PyQt6.QtGui import QBrush, QColor, QCursor, QFont, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
 from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QFontDialog, QGraphicsScene, QInputDialog, QLineEdit, QMessageBox, QSpinBox, QTextEdit
 from hmi_app.color_picker import (
@@ -13,13 +13,17 @@ from hmi_app.color_picker import (
     pick_color_simple,
 )
 from hmi_app.constants import FILE_DIALOG_IMAGE_PDF_FILTER, LINE_TYPES, SHAPE_TYPES
-from hmi_app.helpers import _get_pymupdf, _is_qt_alive, create_blur_pixmap, render_pdf_page_to_pixmap
+from hmi_app.helpers import _get_pymupdf, _is_qt_alive, create_blur_pixmap, create_mosaic_pixmap, render_pdf_page_to_pixmap
 from hmi_app.image_io import load_qimage_any
 from hmi_app.serializer import color_to_hex
-from hmi_app.items import ArrowItem, CalloutItem, CurvedArrowItem, CustomEllipseItem, CustomLineItem, CustomPathItem, CustomPixmapItem, CustomPolygonItem, CustomRectItem, CustomTextItem, LabelStampItem, MagnifierItem, MarginHandleItem, NumberStampItem, SpotlightItem
+from hmi_app.items import ArrowItem, CalloutItem, CurvedArrowItem, CustomEllipseItem, CustomLineItem, CustomPathItem, CustomPixmapItem, CustomPolygonItem, CustomRectItem, CustomTextItem, DimensionItem, LabelStampItem, MagnifierItem, MarginHandleItem, NumberStampItem, SpotlightItem
 from hmi_app.view import CustomGraphicsView
 from hmi_app.dialogs import CanvasFrameDialog, QuickTextDialog, ScreenCaptureOverlay, StitchImageDialog
 from hmi_app.scene import AnnotationScene
+from hmi_app.v31_enhance import DimensionScaleDialog, DocumentEnhanceDialog
+from hmi_app.v31_pdf_extras import SensitiveInfoDialog
+from hmi_app.v31_stamps import DateStampDialog, SavedStampsDialog, WatermarkDialog, render_watermark_pixmap
+from hmi_app.v31_styles import MyStylesDialog, apply_style_dict_to_items, extract_style_from_item, extract_style_from_scene
 
 
 class CanvasOpsMixin:
@@ -90,6 +94,48 @@ class CanvasOpsMixin:
         self.change_pen_width(new_val)
         self._commit_pending_property_state()
         self.show_toast(f"線の太さ: {new_val:g} px", 1000)
+    def step_pen_width_delta(self, direction):
+        """太さの上下トグル操作（長押し対応）で選択注釈と既定値をリアルタイム増減する"""
+        if self.scene is None or direction == 0:
+            return
+        try:
+            cur = float(self.scene.pen_width)
+        except (TypeError, ValueError):
+            cur = 5.0
+        if not math.isfinite(cur):
+            cur = 5.0
+        cur = max(0.1, min(200.0, cur))
+        if direction > 0:
+            step = 0.5 if cur < 2.0 else (1.0 if cur < 20.0 else (2.0 if cur < 50.0 else 5.0))
+            new_val = min(200.0, round(cur + step, 1))
+        else:
+            step = 0.1 if cur <= 0.5 else (0.5 if cur <= 2.0 else (1.0 if cur <= 20.0 else (2.0 if cur <= 50.0 else 5.0)))
+            new_val = max(0.1, round(cur - step, 1))
+        if abs(new_val - cur) < 1e-6:
+            return
+        self._set_numeric_combo_text(self.width_combo, new_val)
+        self.change_pen_width(new_val)
+    def step_font_size_delta(self, direction):
+        """文字サイズの上下トグル操作（長押し対応）で選択注釈と既定値をリアルタイム増減する"""
+        if self.scene is None or direction == 0:
+            return
+        try:
+            cur = float(self.scene.current_font_size)
+        except (TypeError, ValueError):
+            cur = 24.0
+        if not math.isfinite(cur):
+            cur = 24.0
+        cur = max(1.0, min(500.0, cur))
+        if direction > 0:
+            step = 1.0 if cur < 20.0 else (2.0 if cur < 60.0 else (4.0 if cur < 120.0 else 10.0))
+            new_val = min(500.0, round(cur + step, 1))
+        else:
+            step = 1.0 if cur <= 20.0 else (2.0 if cur <= 60.0 else (4.0 if cur <= 120.0 else 10.0))
+            new_val = max(1.0, round(cur - step, 1))
+        if abs(new_val - cur) < 1e-6:
+            return
+        self._set_numeric_combo_text(self.font_size_combo, new_val)
+        self.change_font_size(new_val)
     def _on_system_clipboard_changed(self):
         self._clipboard_source = "system"
         clipboard = QGuiApplication.clipboard()
@@ -422,11 +468,22 @@ class CanvasOpsMixin:
                 recent_texts=self.scene.recent_texts,
                 show_bg_option=True,
                 initial_bg_checked=self.scene.use_fill,
+                mode="text",
+                initial_font=self.scene._current_default_font(),
+                initial_text_color=self.scene.current_text_color,
+                initial_pen_color=self.scene.current_pen_color,
+                initial_pen_width=self.scene.pen_width,
+                initial_pen_style=self.scene.current_pen_style,
+                initial_brush=self.scene._current_preview_brush(True),
             )
             if dlg.exec() == QDialog.DialogCode.Accepted and dlg.get_text():
                 text = dlg.get_text()
+                chosen_font = dlg.get_font()
+                want_bg = dlg.want_background()
+                chosen_pw = dlg.get_pen_width() if want_bg else None
                 self.scene.remember_recent_text(text)
-                text_item = self.scene._build_text_item(text, want_bg=dlg.want_background())
+                self.scene._apply_dialog_font_defaults(chosen_font, pen_width=chosen_pw)
+                text_item = self.scene._build_text_item(text, want_bg=want_bg, font=chosen_font, pen_width=chosen_pw)
 
                 # 最初から現在のカーソル位置付近に表示して違和感をなくす
                 vp_pos = self.view.viewport().mapFromGlobal(QCursor.pos())
@@ -454,7 +511,7 @@ class CanvasOpsMixin:
         self._sync_view_mode_for_tool(self._active_doc_tab)
         self._update_context_toolbar()
 
-        self.status_hint_label.setText(self.TOOL_HINTS.get(tool_id, ""))
+        self._show_status_hint(self.TOOL_HINTS.get(tool_id, ""))
         self.view.setFocus()
     def change_line_type(self, index):
         if 0 <= index < len(LINE_TYPES):
@@ -1115,19 +1172,16 @@ class CanvasOpsMixin:
         self.scene.has_unsaved_changes = True
         self.scene.save_state()
         self.set_tool("select")
-    def rotate_canvas(self, angle_deg):
-        """背景画像とすべての注釈を90度単位で回転する（Undo完全対応）"""
-        if self.scene.bg_item is None:
-            QMessageBox.information(self, "案内", "回転する画像が開かれていません。")
-            return
-        if not self._ensure_single_page_for_canvas_op("キャンバスを回転"):
-            return
-
-        bg = self.scene.bg_item.pixmap()
+    @staticmethod
+    def _rotate_scene_contents(scene, angle_deg):
+        """指定シーンの背景画像と全注釈を90度単位で回転する（回転ボタン・サムネイル操作共用）"""
+        if scene is None or scene.bg_item is None:
+            return False
+        bg = scene.bg_item.pixmap()
         old_w = float(bg.width())
         old_h = float(bg.height())
         if old_w <= 0 or old_h <= 0:
-            return
+            return False
 
         t_img = QTransform().rotate(angle_deg)
         new_bg = bg.transformed(t_img, Qt.TransformationMode.SmoothTransformation)
@@ -1150,17 +1204,13 @@ class CanvasOpsMixin:
             t_scene.translate(old_w, old_h)
             t_scene.rotate(180.0)
 
-        for item in self.scene.annotation_items():
-            if self.scene._is_rotatable_item(item) and abs(item.rotation()) > 1e-6:
-                self.scene._ensure_rotation_origin(item)
+        for item in scene.annotation_items():
+            if scene._is_rotatable_item(item) and abs(item.rotation()) > 1e-6:
+                scene._ensure_rotation_origin(item)
                 c = item.mapToScene(item.transformOriginPoint())
                 new_c = rot_pt(c)
-                if isinstance(item, CustomPixmapItem):
-                    new_c_delta = new_c - c
-                    item.moveBy(new_c_delta.x(), new_c_delta.y())
-                else:
-                    delta = new_c - c
-                    item.moveBy(delta.x(), delta.y())
+                delta = new_c - c
+                item.moveBy(delta.x(), delta.y())
                 new_rot = ((item.rotation() + angle_deg + 180.0) % 360.0) - 180.0
                 item.setRotation(new_rot)
                 continue
@@ -1215,12 +1265,22 @@ class CanvasOpsMixin:
                 delta = new_center - center
                 item.moveBy(delta.x(), delta.y())
 
-        self.scene.bg_item.setPixmap(new_bg)
-        self.scene.setSceneRect(QRectF(new_bg.rect()))
-        if not self.scene.original_image_rect.isEmpty():
-            r = self.scene.original_image_rect
-            self.scene.original_image_rect = QRectF(rot_pt(r.topLeft()), rot_pt(r.bottomRight())).normalized()
+        scene.bg_item.setPixmap(new_bg)
+        scene.setSceneRect(QRectF(new_bg.rect()))
+        if not scene.original_image_rect.isEmpty():
+            r = scene.original_image_rect
+            scene.original_image_rect = QRectF(rot_pt(r.topLeft()), rot_pt(r.bottomRight())).normalized()
+        return True
 
+    def rotate_canvas(self, angle_deg):
+        """背景画像とすべての注釈を90度単位で回転する（Undo完全対応）"""
+        if self.scene.bg_item is None:
+            QMessageBox.information(self, "案内", "回転する画像が開かれていません。")
+            return
+        if not self._ensure_single_page_for_canvas_op("キャンバスを回転"):
+            return
+        if not self._rotate_scene_contents(self.scene, angle_deg):
+            return
         self.scene.update_margin_handles()
         self.scene.has_unsaved_changes = True
         self.scene.save_state()
@@ -1550,6 +1610,10 @@ class CanvasOpsMixin:
         self.raise_()
         self.activateWindow()
     def _on_capture_finished(self, pixmap):
+        overlay = self._capture_overlay
+        if overlay is not None and getattr(overlay, "last_capture_rect", None) is not None and pixmap is not None and not pixmap.isNull():
+            self._last_capture_rect = QRect(overlay.last_capture_rect)
+            self._last_capture_screen_index = int(getattr(overlay, "last_capture_screen_index", 0))
         self._capture_overlay = None
         self._restore_after_capture()
         if pixmap is None or pixmap.isNull():
@@ -1561,6 +1625,48 @@ class CanvasOpsMixin:
             self._prepare_tab_for_new_document()
             self._load_pixmap_as_new_canvas(pixmap, "screenshot")
             self.show_toast(f"画面を撮影しました ({pixmap.width()} × {pixmap.height()} px)")
+    def recapture_last_region(self):
+        """直前に撮影したモニター・範囲をそのまま再撮影する"""
+        if self._is_closing or not _is_qt_alive(self):
+            return
+        rect = getattr(self, "_last_capture_rect", None)
+        if rect is None or rect.isEmpty():
+            QMessageBox.information(
+                self, "案内",
+                "まだ画面撮影の範囲が記録されていません。\n先に「📸 撮影」（Ctrl+Shift+A）で撮影範囲を指定してください。"
+            )
+            return
+        self._capture_was_maximized = self.isMaximized()
+        self.hide()
+        QApplication.processEvents()
+        QTimer.singleShot(280, self._execute_recapture_last_region)
+    def _execute_recapture_last_region(self):
+        if self._is_closing or not _is_qt_alive(self):
+            return
+        pixmap = None
+        try:
+            screens = QGuiApplication.screens()
+            rect = getattr(self, "_last_capture_rect", None)
+            idx = int(getattr(self, "_last_capture_screen_index", 0))
+            if screens and rect is not None and not rect.isEmpty():
+                scr = screens[idx] if 0 <= idx < len(screens) else (QGuiApplication.primaryScreen() or screens[0])
+                full = scr.grabWindow(0)
+                if not full.isNull():
+                    clipped = rect.intersected(full.rect())
+                    if not clipped.isEmpty():
+                        pixmap = full.copy(clipped)
+                        pixmap.setDevicePixelRatio(1.0)
+        except Exception as e:
+            self._restore_after_capture()
+            QMessageBox.warning(self, "再撮影エラー", f"再撮影に失敗しました。\n{e}")
+            return
+        self._restore_after_capture()
+        if pixmap is None or pixmap.isNull():
+            QMessageBox.warning(self, "再撮影エラー", "直前の撮影範囲を取得できませんでした。")
+            return
+        self._prepare_tab_for_new_document()
+        self._load_pixmap_as_new_canvas(pixmap, "screenshot")
+        self.show_toast(f"直前の範囲を再撮影しました ({pixmap.width()} × {pixmap.height()} px)")
     def apply_margin(self, top, bottom, left, right, color):
         """余白を作成・削減して背景画像に適用し、既存の注釈をシフトして位置を補正する"""
         if self.scene.bg_item is None:
@@ -1673,3 +1779,325 @@ class CanvasOpsMixin:
                 self.show_toast(f"{tab.current_pdf_page + 1}ページ目の完成画像をクリップボードにコピーしました")
             else:
                 self.show_toast("完成画像をクリップボードにコピーしました")
+    def toggle_snap_guides(self, checked):
+        """図形・文字移動時のスナップ吸着ガイド表示を切り替える"""
+        enabled = bool(checked)
+        for tab in self._tab_map.values():
+            if _is_qt_alive(tab.scene):
+                tab.scene.show_snap_guides = enabled
+                if not enabled:
+                    tab.scene.clear_snap_guides()
+        self._update_app_settings({"show_snap_guides": enabled})
+        self.show_toast("スナップガイドを表示します" if enabled else "スナップガイドをオフにしました", 1500)
+    def set_autosave_enabled(self, checked):
+        """作業中データの自動バックアップON/OFFを切り替える"""
+        enabled = bool(checked)
+        self.autosave_enabled = enabled
+        self._update_app_settings({"autosave_enabled": enabled})
+        if not enabled:
+            from hmi_app.v31_backup import clear_autosave_snapshot
+            clear_autosave_snapshot()
+        self.show_toast("自動バックアップを有効にしました" if enabled else "自動バックアップをオフにしました", 1800)
+    def group_selected_items(self):
+        if self.scene is None:
+            return
+        if self.scene.group_selected_items():
+            self.show_toast("選択した注釈をグループ化しました", 1600)
+        else:
+            self.show_toast("グループ化には2個以上の注釈を選択してください", 2000)
+    def ungroup_selected_items(self):
+        if self.scene is None:
+            return
+        if self.scene.ungroup_selected_items():
+            self.show_toast("グループを解除しました", 1600)
+        else:
+            self.show_toast("グループ化された注釈が選択されていません", 2000)
+    def copy_selected_style(self):
+        """選択中の注釈（未選択時は現在の描画設定）の書式をコピーする"""
+        if self.scene is None:
+            return
+        targets = self._property_target_items()
+        item = targets[-1][0] if targets else None
+        self._copied_style = extract_style_from_item(item, self.scene)
+        self.show_toast("書式をコピーしました（Ctrl+Alt+V で他の注釈に貼り付け）", 1800)
+    def paste_style_to_selected(self):
+        """コピー済みの書式を選択注釈および現在の描画設定へ貼り付ける"""
+        if self.scene is None:
+            return
+        style = getattr(self, "_copied_style", None)
+        if not style:
+            QMessageBox.information(self, "案内", "先に書式をコピーしてください（Ctrl+Alt+C）。")
+            return
+        self._commit_pending_property_state()
+        apply_style_dict_to_items(style, self._property_target_items(), self.scene)
+        self._sync_toolbar_from_active_scene()
+        self.show_toast("書式を貼り付けました", 1500)
+    def open_my_styles_dialog(self):
+        """マイスタイル（お気に入り書式）管理・適用ダイアログを開く"""
+        def _on_apply(style):
+            self._commit_pending_property_state()
+            apply_style_dict_to_items(style, self._property_target_items(), self.scene)
+            self._sync_toolbar_from_active_scene()
+            self.show_toast(f"スタイル「{style['name']}」を適用しました", 1600)
+
+        def _on_changed(new_list):
+            self.my_styles = list(new_list)
+            self._update_app_settings({"my_styles": list(self.my_styles)})
+
+        dlg = MyStylesDialog(
+            self,
+            styles=getattr(self, "my_styles", []),
+            current_style_factory=lambda name: extract_style_from_scene(self.scene, name=name),
+            on_apply=_on_apply,
+            on_changed=_on_changed,
+        )
+        dlg.exec()
+    def _ensure_canvas_for_overlay(self):
+        if self.scene.bg_item is None:
+            blank = QPixmap(1280, 720)
+            blank.fill(Qt.GlobalColor.white)
+            self._load_pixmap_as_new_canvas(blank, "canvas")
+    def open_saved_stamps_dialog(self):
+        """署名・はんこ画像の登録・押印ダイアログを開く"""
+        def _on_insert(pm):
+            self._ensure_canvas_for_overlay()
+            self._insert_pixmap_annotation(pm)
+            self.show_toast("署名・はんこ画像を配置しました", 1600)
+
+        def _on_changed(new_list):
+            self.saved_stamps = list(new_list)
+            self._update_app_settings({"saved_stamps": list(self.saved_stamps)})
+
+        dlg = SavedStampsDialog(
+            self,
+            stamps=getattr(self, "saved_stamps", []),
+            on_insert=_on_insert,
+            on_changed=_on_changed,
+        )
+        dlg.exec()
+    def open_date_stamp_dialog(self):
+        """確認印・検印などの日付印を作成して配置する"""
+        dlg = DateStampDialog(self, initial_color=self.scene.current_pen_color)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        pm, target_sz = dlg.build_pixmap()
+        if pm.isNull():
+            return
+        self._ensure_canvas_for_overlay()
+        view_rect = self.view.viewport().rect()
+        scene_pos = self.view.mapToScene(view_rect.center())
+        item = CustomPixmapItem(pm, QRectF(0.0, 0.0, target_sz, target_sz))
+        item.setPos(scene_pos - QPointF(target_sz * 0.5, target_sz * 0.5))
+        item.setZValue(self.scene.get_next_z_value())
+        self.scene.addItem(item)
+        self.scene.clearSelection()
+        item.setSelected(True)
+        self.scene.has_unsaved_changes = True
+        self.scene.save_state()
+        self.set_tool("select")
+        self.show_toast("日付印を配置しました", 1600)
+    def open_watermark_dialog(self):
+        """現在ページまたは複数ページ全体へ半透明透かしを追加する"""
+        if self.scene.bg_item is None:
+            QMessageBox.information(self, "案内", "先に画像やPDFを開くか新規キャンバスを作成してください。")
+            return
+        tab = self._active_doc_tab
+        total = tab.total_page_count() if tab is not None else 0
+        dlg = WatermarkDialog(self, has_multi_pages=(total > 1))
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        opts = dlg.get_options()
+        self._commit_pending_property_state()
+
+        if opts["all_pages"] and tab is not None and total > 1:
+            was_cont = tab.is_continuous_active
+            self._stash_current_pdf_page_state()
+            if was_cont:
+                self._exit_continuous_mode(tab)
+            for p_idx in range(total):
+                if p_idx not in tab.pdf_page_states:
+                    if tab.current_pdf_doc is not None and p_idx < len(tab.current_pdf_doc):
+                        bg_pix = render_pdf_page_to_pixmap(tab.current_pdf_doc.load_page(p_idx))
+                    else:
+                        continue
+                    pr = QRectF(bg_pix.rect())
+                    tab.pdf_page_states[p_idx] = {
+                        "items": [],
+                        "bg_pixmap": bg_pix,
+                        "bg_rect": pr,
+                        "original_image_rect": QRectF(pr),
+                        "next_stamp_number": 1,
+                    }
+                st = tab.pdf_page_states[p_idx]
+                bg_pix = st.get("bg_pixmap")
+                if not isinstance(bg_pix, QPixmap) or bg_pix.isNull():
+                    continue
+                wm_pm = render_watermark_pixmap(
+                    opts["text"],
+                    (bg_pix.width(), bg_pix.height()),
+                    opts["color"],
+                    opacity_pct=opts["opacity_pct"],
+                    angle=opts["angle"],
+                    font_size=opts["font_size"],
+                    tiled=opts["tiled"],
+                )
+                tmp = AnnotationScene()
+                tmp.restore_scene_state(st)
+                wm_item = CustomPixmapItem(wm_pm, QRectF(0.0, 0.0, float(bg_pix.width()), float(bg_pix.height())))
+                wm_item.setPos(QPointF(0.0, 0.0))
+                wm_item.setZValue(0.2)
+                tmp.addItem(wm_item)
+                tab.pdf_page_states[p_idx] = tmp.get_scene_state()
+                tab.pdf_modified_pages.add(p_idx)
+            self.load_pdf_page()
+            if was_cont and self.pdf_nav_wheel_mode == "continuous":
+                self._enter_continuous_mode(tab)
+            tab.scene.has_unsaved_changes = True
+            self.update_ui_state()
+            self.show_toast(f"全 {total} ページに透かしを追加しました", 2200)
+            return
+
+        # 単一ページ / 現在表示中のページ
+        rect = self.scene.sceneRect()
+        if tab is not None and tab.is_continuous_active and tab.continuous_page_rects:
+            cur = max(0, min(len(tab.continuous_page_rects) - 1, tab.current_pdf_page))
+            rect = tab.continuous_page_rects[cur]
+        wm_pm = render_watermark_pixmap(
+            opts["text"],
+            (rect.width(), rect.height()),
+            opts["color"],
+            opacity_pct=opts["opacity_pct"],
+            angle=opts["angle"],
+            font_size=opts["font_size"],
+            tiled=opts["tiled"],
+        )
+        wm_item = CustomPixmapItem(wm_pm, QRectF(0.0, 0.0, rect.width(), rect.height()))
+        wm_item.setPos(rect.topLeft())
+        wm_item.setZValue(0.2)
+        self.scene.addItem(wm_item)
+        self.scene.clearSelection()
+        wm_item.setSelected(True)
+        self.scene.has_unsaved_changes = True
+        self.scene.save_state()
+        self.set_tool("select")
+        self.show_toast(f"透かし「{opts['text']}」を追加しました", 1800)
+    def open_document_enhance_dialog(self):
+        """書類・写真の明るさ/コントラスト/シャープ/白黒/傾きを補正する（Undo対応）"""
+        if self.scene.bg_item is None:
+            QMessageBox.information(self, "案内", "先に画像やPDFを開いてください。")
+            return
+        if not self._ensure_single_page_for_canvas_op("書類を見やすく補正"):
+            return
+        dlg = DocumentEnhanceDialog(self, self.scene.bg_item.pixmap())
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        out_pix = dlg.render_full_pixmap()
+        if out_pix.isNull():
+            return
+        self.scene.bg_item.setPixmap(out_pix)
+        self.scene.has_unsaved_changes = True
+        self.scene.save_state()
+        self.update_ui_state()
+        self.show_toast("書類・画像の補正を適用しました（Ctrl+Z で戻せます）", 2200)
+    def open_dimension_scale_dialog(self):
+        """寸法・計測線の基準縮尺（px → mm/cm/m）を設定する"""
+        px_hint = 100.0
+        for it in self.scene.selectedItems():
+            if isinstance(it, DimensionItem) and it.line().length() >= 1.0:
+                px_hint = it.line().length()
+                break
+        dlg = DimensionScaleDialog(
+            self,
+            current_px=px_hint,
+            current_scale=getattr(self.scene, "dimension_scale", 1.0),
+            current_unit=getattr(self.scene, "dimension_unit", "px"),
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        scale, unit = dlg.get_scale_and_unit()
+        self.scene.dimension_scale = scale
+        self.scene.dimension_unit = unit
+        self.scene.update()
+        self.scene.has_unsaved_changes = True
+        self.scene.save_state()
+        self.show_toast(f"寸法の単位を {unit} に設定しました", 1800)
+    def open_sensitive_info_dialog(self):
+        """テキスト付きPDFから個人情報・機密候補を検出して一括目隠しする"""
+        tab = self._active_doc_tab
+        if tab is None or tab.current_pdf_doc is None:
+            QMessageBox.information(
+                self, "案内",
+                "この機能はテキスト情報を含むPDFファイルで使用できます。\n画像ファイルの場合は「モザイク (M)」や「ぼかし (U)」をご利用ください。"
+            )
+            return
+        dlg = SensitiveInfoDialog(self, tab.current_pdf_doc)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        entries, mode = dlg.get_selected_redactions()
+        if not entries:
+            return
+
+        self._commit_pending_property_state()
+        was_cont = tab.is_continuous_active
+        self._stash_current_pdf_page_state()
+        if was_cont:
+            self._exit_continuous_mode(tab)
+
+        grouped = {}
+        for e in entries:
+            grouped.setdefault(int(e["page"]), []).append(e["rect"])
+
+        applied_count = 0
+        for p_idx, rects in grouped.items():
+            if not (0 <= p_idx < len(tab.current_pdf_doc)):
+                continue
+            if p_idx not in tab.pdf_page_states:
+                bg_pix = render_pdf_page_to_pixmap(tab.current_pdf_doc.load_page(p_idx))
+                pr = QRectF(bg_pix.rect())
+                tab.pdf_page_states[p_idx] = {
+                    "items": [],
+                    "bg_pixmap": bg_pix,
+                    "bg_rect": pr,
+                    "original_image_rect": QRectF(pr),
+                    "next_stamp_number": 1,
+                }
+            st = tab.pdf_page_states[p_idx]
+            bg_pix = st.get("bg_pixmap")
+            if not isinstance(bg_pix, QPixmap) or bg_pix.isNull():
+                continue
+            tmp = AnnotationScene()
+            tmp.restore_scene_state(st)
+            base_z = tmp.get_next_z_value()
+            for off, rc in enumerate(rects):
+                clipped = rc.intersected(QRectF(bg_pix.rect()))
+                if clipped.width() < 2.0 or clipped.height() < 2.0:
+                    continue
+                if mode in ("black", "white"):
+                    col = QColor(Qt.GlobalColor.black if mode == "black" else Qt.GlobalColor.white)
+                    item = CustomRectItem(QRectF(0.0, 0.0, clipped.width(), clipped.height()), QPen(Qt.PenStyle.NoPen))
+                    item.setBrush(QBrush(col))
+                    item.setPos(clipped.topLeft())
+                    item.setZValue(base_z + off)
+                    tmp.addItem(item)
+                else:
+                    aligned = clipped.toAlignedRect().intersected(bg_pix.rect())
+                    if aligned.isEmpty():
+                        continue
+                    sub = bg_pix.copy(aligned)
+                    if sub.isNull():
+                        continue
+                    patched = create_blur_pixmap(sub, strength=14) if mode == "blur" else create_mosaic_pixmap(sub, block_size=12)
+                    item = CustomPixmapItem(patched, QRectF(0.0, 0.0, clipped.width(), clipped.height()))
+                    item.setPos(clipped.topLeft())
+                    item.setZValue(base_z + off)
+                    tmp.addItem(item)
+                applied_count += 1
+            tab.pdf_page_states[p_idx] = tmp.get_scene_state()
+            tab.pdf_modified_pages.add(p_idx)
+
+        self.load_pdf_page()
+        if was_cont and self.pdf_nav_wheel_mode == "continuous" and tab.total_page_count() > 1:
+            self._enter_continuous_mode(tab)
+        tab.scene.has_unsaved_changes = True
+        self.update_ui_state()
+        self.show_toast(f"{applied_count} 箇所に目隠し（{mode}）を適用しました", 2400)

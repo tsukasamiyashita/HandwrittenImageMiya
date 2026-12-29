@@ -3,8 +3,8 @@
 import contextlib
 import os
 from PyQt6.QtCore import QRect, QRectF, QSize, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PyQt6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QRadioButton, QSpinBox, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout, QWidget
+from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QRadioButton, QSpinBox, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout, QWidget
 from hmi_app.color_picker import pick_color_simple
 from hmi_app.constants import APP_NAME, APP_VERSION, DEFAULT_FONT_FAMILY, FILE_DIALOG_IMAGE_PDF_FILTER, PROJECT_FORMAT_VERSION, QUICK_TEXT_TEMPLATES
 from hmi_app.helpers import _is_qt_alive, create_color_icon, find_readme_path, render_pdf_page_to_pixmap, resource_path
@@ -111,8 +111,184 @@ class _SubmitTextEdit(QTextEdit):
             return
         super().keyPressEvent(event)
 
+def compute_callout_auto_size(font, text):
+    """吹き出しの自動フィット枠サイズ (width, height) を算出する共通ヘルパー"""
+    fm = QFontMetricsF(font)
+    pad_x = 18.0
+    pad_y = 12.0
+    max_w = 420.0
+    bound = fm.boundingRect(
+        QRectF(0, 0, max_w, 2000.0),
+        int(Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap),
+        text or " ",
+    )
+    new_w = max(80.0, min(max_w + pad_x * 2.0, bound.width() + pad_x * 2.0 + 10.0))
+    new_h = max(42.0, bound.height() + pad_y * 2.0 + 6.0)
+    return new_w, new_h
+
+
+class _TextAnnotationPreview(QWidget):
+    """入力中の文字・吹き出しを実物に近い見た目でリアルタイム表示するプレビュー面"""
+    _CHECKER_TILE = None
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(112)
+        self.setMaximumHeight(210)
+        self._state = {}
+        self._mode = "text"
+        self._cached_outline_key = None
+        self._cached_outline_path = None
+        self._cached_metrics_key = None
+        self._cached_metrics = None
+
+    @classmethod
+    def _get_checker_tile(cls):
+        if cls._CHECKER_TILE is None or cls._CHECKER_TILE.isNull():
+            tile = QPixmap(20, 20)
+            tile.fill(QColor("#F8FAFC"))
+            tp = QPainter(tile)
+            try:
+                tp.fillRect(0, 0, 10, 10, QColor("#EDF1F6"))
+                tp.fillRect(10, 10, 10, 10, QColor("#EDF1F6"))
+            finally:
+                tp.end()
+            cls._CHECKER_TILE = tile
+        return cls._CHECKER_TILE
+
+    def update_state(self, state, mode="text"):
+        self._state = dict(state or {})
+        self._mode = mode
+        self._cached_metrics_key = None
+        self.update()
+
+    def compute_metrics(self, state, mode, avail_size):
+        text = state.get("text", "")
+        font = QFont(state.get("font", QFont(DEFAULT_FONT_FAMILY, 20)))
+        pen_width = max(0.5, float(state.get("pen_width", 3.0)))
+        want_bg = bool(state.get("want_bg", False))
+        bw_in = float(state.get("box_width", 140.0))
+        bh_in = float(state.get("box_height", 60.0))
+        key = (
+            mode, text, font.family(), font.pointSizeF(), font.bold(), font.italic(),
+            round(pen_width, 2), want_bg, round(bw_in, 1), round(bh_in, 1),
+            avail_size.width(), avail_size.height(),
+        )
+        if key == self._cached_metrics_key and self._cached_metrics is not None:
+            return self._cached_metrics
+
+        if mode == "callout":
+            box_w = max(36.0, bw_in)
+            box_h = max(28.0, bh_in)
+            obj_w = box_w + pen_width * 2.0 + 12.0
+            obj_h = box_h + 18.0 + pen_width * 2.0 + 8.0
+        else:
+            fm = QFontMetricsF(font)
+            display_txt = text if text else "（ここに入力内容が表示されます）"
+            lines = display_txt.split("\n")
+            box_w = max(24.0, max((fm.horizontalAdvance(ln) for ln in lines), default=0.0) + 12.0)
+            box_h = max(20.0, max(fm.height(), fm.lineSpacing() * len(lines)) + 8.0)
+            pad_b = pen_width * 2.0 + 8.0 if want_bg else 8.0
+            obj_w = box_w + pad_b
+            obj_h = box_h + pad_b
+        avail_w = max(120.0, float(avail_size.width() - 24))
+        avail_h = max(90.0, float(avail_size.height() - 20))
+        scale = min(1.0, avail_w / max(1.0, obj_w), avail_h / max(1.0, obj_h))
+        result = ((box_w, box_h), int(round(scale * 100.0)), scale)
+        self._cached_metrics_key = key
+        self._cached_metrics = result
+        return result
+
+    def _callout_outline(self, box_w, box_h):
+        key = (round(box_w, 1), round(box_h, 1))
+        if key != self._cached_outline_key or self._cached_outline_path is None:
+            br = QRectF(-box_w * 0.5, -(box_h + 12.0) * 0.5, box_w, box_h)
+            rad = min(10.0, br.width() * 0.25, br.height() * 0.25)
+            box_path = QPainterPath()
+            box_path.addRoundedRect(br, rad, rad)
+            tail = QPainterPath()
+            tail.moveTo(br.left() + br.width() * 0.28, br.bottom() - 2.0)
+            tail.lineTo(br.left() + br.width() * 0.16, br.bottom() + 14.0)
+            tail.lineTo(br.left() + br.width() * 0.44, br.bottom() - 2.0)
+            tail.closeSubpath()
+            self._cached_outline_key = key
+            self._cached_outline_path = (br, box_path.united(tail).simplified())
+        return self._cached_outline_path
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        try:
+            painter.setRenderHints(
+                QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing
+            )
+            outer = self.rect()
+            painter.drawTiledPixmap(outer, self._get_checker_tile())
+            painter.setPen(QPen(QColor("#CBD5E1"), 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(outer.adjusted(0, 0, -1, -1), 4, 4)
+
+            text = self._state.get("text", "")
+            font = QFont(self._state.get("font", QFont(DEFAULT_FONT_FAMILY, 20)))
+            text_color = QColor(self._state.get("text_color", QColor("#E53935")))
+            pen_color = QColor(self._state.get("pen_color", QColor("#E53935")))
+            pen_width = max(0.5, float(self._state.get("pen_width", 3.0)))
+            pen_style = self._state.get("pen_style", Qt.PenStyle.SolidLine)
+            brush = QBrush(self._state.get("brush", QBrush(Qt.BrushStyle.NoBrush)))
+            want_bg = bool(self._state.get("want_bg", False))
+
+            (box_w, box_h), _scale_pct, scale = self.compute_metrics(self._state, self._mode, outer.size())
+
+            painter.save()
+            painter.translate(outer.width() * 0.5, outer.height() * 0.5)
+            painter.scale(scale, scale)
+
+            if self._mode == "callout":
+                br, outline = self._callout_outline(box_w, box_h)
+
+                c_pen = QPen(pen_color)
+                c_pen.setWidthF(pen_width)
+                c_pen.setStyle(pen_style)
+                painter.setPen(c_pen)
+                c_brush = brush if brush.style() != Qt.BrushStyle.NoBrush else QBrush(Qt.GlobalColor.white)
+                painter.setBrush(c_brush)
+                painter.drawPath(outline)
+
+                painter.setFont(font)
+                painter.setPen(QPen(text_color if text else QColor("#94A3B8")))
+                painter.drawText(
+                    br.adjusted(10.0, 6.0, -10.0, -6.0),
+                    int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+                    text if text else "（入力プレビュー）",
+                )
+            else:
+                tr = QRectF(-box_w * 0.5, -box_h * 0.5, box_w, box_h)
+                if want_bg or brush.style() != Qt.BrushStyle.NoBrush:
+                    bg_b = brush if brush.style() != Qt.BrushStyle.NoBrush else QBrush(QColor("#FFFFFF"))
+                    painter.setBrush(bg_b)
+                    if want_bg and pen_style != Qt.PenStyle.NoPen:
+                        t_pen = QPen(pen_color)
+                        t_pen.setWidthF(pen_width)
+                        t_pen.setStyle(pen_style)
+                        painter.setPen(t_pen)
+                    else:
+                        painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(tr, 4.0, 4.0)
+                painter.setFont(font)
+                painter.setPen(QPen(text_color if text else QColor("#94A3B8")))
+                painter.drawText(
+                    tr.adjusted(4.0, 2.0, -4.0, -2.0),
+                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                    text if text else "（入力プレビュー）",
+                )
+            painter.restore()
+        finally:
+            painter.end()
+
+
 class QuickTextDialog(QDialog):
-    """定型文ボタン・履歴・Ctrl+Enter即確定を備えた高速テキスト入力ダイアログ"""
+    """定型文ボタン・履歴・リアルタイムプレビュー・サイズ/枠調整を備えたテキスト/吹き出し入力ダイアログ"""
+    previewChanged = pyqtSignal(dict)
+
     def __init__(
         self,
         parent=None,
@@ -122,13 +298,45 @@ class QuickTextDialog(QDialog):
         recent_texts=None,
         show_bg_option=False,
         initial_bg_checked=False,
+        *,
+        mode="text",
+        initial_font=None,
+        initial_text_color=None,
+        initial_pen_color=None,
+        initial_pen_width=3.0,
+        initial_pen_style=Qt.PenStyle.SolidLine,
+        initial_brush=None,
+        initial_box_size=None,
+        initial_manual_box_size=False,
+        show_border_width=None,
     ):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
-        self.resize(440, 260)
+        self._mode = "callout" if mode == "callout" else "text"
+        self._syncing_controls = False
+
+        base_font = QFont(initial_font) if isinstance(initial_font, QFont) else QFont(DEFAULT_FONT_FAMILY)
+        if base_font.pointSizeF() <= 0:
+            base_font.setPointSizeF(24.0 if self._mode == "text" else 20.0)
+        self._font_family = base_font.family() or DEFAULT_FONT_FAMILY
+        self._text_color = QColor(initial_text_color) if (initial_text_color is not None and QColor(initial_text_color).isValid()) else QColor("#E53935")
+        self._pen_color = QColor(initial_pen_color) if (initial_pen_color is not None and QColor(initial_pen_color).isValid()) else QColor("#E53935")
+        self._pen_style = initial_pen_style if initial_pen_style is not None else Qt.PenStyle.SolidLine
+        self._base_brush = QBrush(initial_brush) if isinstance(initial_brush, QBrush) else QBrush(Qt.BrushStyle.NoBrush)
+        self._show_bg_option = bool(show_bg_option)
+        self._show_border_width = (
+            bool(show_border_width)
+            if show_border_width is not None
+            else (self._mode == "callout" or show_bg_option or self._base_brush.style() != Qt.BrushStyle.NoBrush)
+        )
+
+        self.resize(580, 470 if self._mode == "callout" else 425)
+        self.setMinimumSize(480, 360)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
         layout.addWidget(QLabel(prompt, self))
 
         # 定型文クイックチップ
@@ -162,14 +370,125 @@ class QuickTextDialog(QDialog):
         self.text_edit = _SubmitTextEdit(self)
         self.text_edit.setPlainText(initial_text)
         self.text_edit.setFont(QFont(DEFAULT_FONT_FAMILY, 10))
+        self.text_edit.setMinimumHeight(74)
+        self.text_edit.setMaximumHeight(120)
         self.text_edit.submitRequested.connect(self.accept)
-        layout.addWidget(self.text_edit, 1)
+        self.text_edit.textChanged.connect(self._emit_live_update)
+        layout.addWidget(self.text_edit)
+
+        # リアルタイム見た目調整（文字サイズ・太字・斜体・枠太さ・吹き出し枠サイズ）
+        ctrl_frame = QFrame(self)
+        ctrl_frame.setObjectName("quickTextCtrlFrame")
+        ctrl_frame.setStyleSheet(
+            "QFrame#quickTextCtrlFrame { background-color: #F6F8FB; border: 1px solid #D8E0EA; border-radius: 5px; }"
+            "QFrame#quickTextCtrlFrame QLabel { border: none; background: transparent; font-size: 8.5pt; color: #2C3E50; }"
+            "QFrame#quickTextCtrlFrame QCheckBox { border: none; background: transparent; font-size: 8.5pt; color: #2C3E50; spacing: 5px; }"
+        )
+        ctrl_v = QVBoxLayout(ctrl_frame)
+        ctrl_v.setContentsMargins(8, 6, 8, 6)
+        ctrl_v.setSpacing(5)
+
+        style_row = QHBoxLayout()
+        style_row.setSpacing(6)
+        style_row.addWidget(QLabel("文字サイズ:", ctrl_frame))
+        self.font_size_spin = QDoubleSpinBox(ctrl_frame)
+        self.font_size_spin.setRange(4.0, 500.0)
+        self.font_size_spin.setSingleStep(1.0)
+        self.font_size_spin.setDecimals(1)
+        self.font_size_spin.setValue(max(4.0, min(500.0, float(base_font.pointSizeF()))))
+        self.font_size_spin.setSuffix(" pt")
+        self.font_size_spin.setFixedWidth(84)
+        self.font_size_spin.valueChanged.connect(self._emit_live_update)
+        style_row.addWidget(self.font_size_spin)
+
+        self.bold_cb = QCheckBox("太字", ctrl_frame)
+        self.bold_cb.setChecked(bool(base_font.bold()))
+        self.bold_cb.toggled.connect(self._emit_live_update)
+        style_row.addWidget(self.bold_cb)
+
+        self.italic_cb = QCheckBox("斜体", ctrl_frame)
+        self.italic_cb.setChecked(bool(base_font.italic()))
+        self.italic_cb.toggled.connect(self._emit_live_update)
+        style_row.addWidget(self.italic_cb)
+
+        self.border_width_spin = None
+        if self._show_border_width:
+            style_row.addSpacing(8)
+            self._border_lbl = QLabel("枠の太さ:", ctrl_frame)
+            style_row.addWidget(self._border_lbl)
+            self.border_width_spin = QDoubleSpinBox(ctrl_frame)
+            self.border_width_spin.setRange(0.5, 50.0)
+            self.border_width_spin.setSingleStep(0.5)
+            self.border_width_spin.setDecimals(1)
+            self.border_width_spin.setValue(max(0.5, min(50.0, float(initial_pen_width or 2.0))))
+            self.border_width_spin.setSuffix(" px")
+            self.border_width_spin.setFixedWidth(78)
+            self.border_width_spin.valueChanged.connect(self._emit_live_update)
+            style_row.addWidget(self.border_width_spin)
+
+        style_row.addStretch(1)
+        ctrl_v.addLayout(style_row)
 
         self.bg_checkbox = None
         if show_bg_option:
-            self.bg_checkbox = QCheckBox("見やすい背景・枠を付ける（塗りつぶしON）", self)
+            self.bg_checkbox = QCheckBox("見やすい背景・枠を付ける（塗りつぶしON）", ctrl_frame)
             self.bg_checkbox.setChecked(bool(initial_bg_checked))
-            layout.addWidget(self.bg_checkbox)
+            self.bg_checkbox.toggled.connect(self._on_bg_toggled)
+            ctrl_v.addWidget(self.bg_checkbox)
+
+        self.auto_fit_cb = None
+        self.box_width_spin = None
+        self.box_height_spin = None
+        if self._mode == "callout":
+            box_row = QHBoxLayout()
+            box_row.setSpacing(6)
+            self.auto_fit_cb = QCheckBox("枠サイズを文字に自動フィット", ctrl_frame)
+            self.auto_fit_cb.setChecked(not bool(initial_manual_box_size))
+            self.auto_fit_cb.toggled.connect(self._on_auto_fit_toggled)
+            box_row.addWidget(self.auto_fit_cb)
+
+            box_row.addSpacing(6)
+            box_row.addWidget(QLabel("幅:", ctrl_frame))
+            self.box_width_spin = QDoubleSpinBox(ctrl_frame)
+            self.box_width_spin.setDecimals(0)
+            self.box_width_spin.setRange(60.0, 1600.0)
+            self.box_width_spin.setSingleStep(10.0)
+            self.box_width_spin.setSuffix(" px")
+            self.box_width_spin.setFixedWidth(82)
+            box_row.addWidget(self.box_width_spin)
+
+            box_row.addWidget(QLabel("高さ:", ctrl_frame))
+            self.box_height_spin = QDoubleSpinBox(ctrl_frame)
+            self.box_height_spin.setDecimals(0)
+            self.box_height_spin.setRange(36.0, 1200.0)
+            self.box_height_spin.setSingleStep(8.0)
+            self.box_height_spin.setSuffix(" px")
+            self.box_height_spin.setFixedWidth(82)
+            box_row.addWidget(self.box_height_spin)
+
+            init_w = float(initial_box_size[0]) if (initial_box_size and len(initial_box_size) == 2) else 160.0
+            init_h = float(initial_box_size[1]) if (initial_box_size and len(initial_box_size) == 2) else 64.0
+            self.box_width_spin.setValue(max(60.0, min(1600.0, round(init_w))))
+            self.box_height_spin.setValue(max(36.0, min(1200.0, round(init_h))))
+            self.box_width_spin.valueChanged.connect(self._on_manual_box_changed)
+            self.box_height_spin.valueChanged.connect(self._on_manual_box_changed)
+            box_row.addStretch(1)
+            ctrl_v.addLayout(box_row)
+
+        layout.addWidget(ctrl_frame)
+
+        # リアルタイムプレビュー欄
+        prev_header = QHBoxLayout()
+        prev_title = QLabel("リアルタイムプレビュー（入力やサイズ変更がすぐ反映されます）", self)
+        prev_title.setStyleSheet("font-size: 8.3pt; font-weight: bold; color: #163B65;")
+        self._preview_info_lbl = QLabel("", self)
+        self._preview_info_lbl.setStyleSheet("font-size: 8.1pt; color: #5E6B7D;")
+        prev_header.addWidget(prev_title, 1)
+        prev_header.addWidget(self._preview_info_lbl)
+        layout.addLayout(prev_header)
+
+        self.preview_widget = _TextAnnotationPreview(self)
+        layout.addWidget(self.preview_widget, 1)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
@@ -177,13 +496,90 @@ class QuickTextDialog(QDialog):
         ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok_btn is not None:
             ok_btn.setText("確定 (Ctrl+Enter)")
+            ok_btn.setMinimumWidth(148)
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setText("キャンセル")
+            cancel_btn.setMinimumWidth(92)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+        self._sync_border_enabled()
+        self._last_preview_state = None
+        self._emit_live_update()
         self.text_edit.setFocus()
         if initial_text:
             self.text_edit.selectAll()
+
+    def _sync_border_enabled(self):
+        if self.border_width_spin is None or self.bg_checkbox is None:
+            return
+        enabled = self.bg_checkbox.isChecked()
+        self.border_width_spin.setEnabled(enabled)
+        if hasattr(self, "_border_lbl"):
+            self._border_lbl.setEnabled(enabled)
+
+    def _on_bg_toggled(self, _checked):
+        self._sync_border_enabled()
+        self._last_preview_state = None
+        self._emit_live_update()
+
+    def _on_auto_fit_toggled(self, _checked):
+        self._emit_live_update()
+
+    def _on_manual_box_changed(self, _value):
+        if self._syncing_controls:
+            return
+        if self.auto_fit_cb is not None and self.auto_fit_cb.isChecked():
+            self._syncing_controls = True
+            try:
+                self.auto_fit_cb.setChecked(False)
+            finally:
+                self._syncing_controls = False
+        self._emit_live_update()
+
+    def _effective_brush(self):
+        if self._mode == "callout":
+            if self._base_brush.style() != Qt.BrushStyle.NoBrush:
+                return QBrush(self._base_brush)
+            return QBrush(Qt.GlobalColor.white)
+        if self.bg_checkbox is not None:
+            if not self.bg_checkbox.isChecked():
+                return QBrush(Qt.BrushStyle.NoBrush)
+            if self._base_brush.style() != Qt.BrushStyle.NoBrush:
+                return QBrush(self._base_brush)
+            return QBrush(Qt.GlobalColor.white)
+        return QBrush(self._base_brush)
+
+    def _update_preview_info_label(self, state):
+        (rw, rh), scale_pct, _ = self.preview_widget.compute_metrics(
+            state, self._mode, self.preview_widget.size()
+        )
+        scale_note = f"（縮小表示 {scale_pct}%）" if scale_pct < 100 else ""
+        self._preview_info_lbl.setText(f"目安サイズ: {round(rw)} × {round(rh)} px{scale_note}")
+
+    def _emit_live_update(self):
+        if self._syncing_controls:
+            return
+        state = self.get_preview_state()
+        if self._mode == "callout" and self.auto_fit_cb is not None and self.auto_fit_cb.isChecked():
+            self._syncing_controls = True
+            try:
+                self.box_width_spin.setValue(max(60.0, min(1600.0, round(state["box_width"]))))
+                self.box_height_spin.setValue(max(36.0, min(1200.0, round(state["box_height"]))))
+            finally:
+                self._syncing_controls = False
+        self._last_preview_state = state
+        self.preview_widget.update_state(state, mode=self._mode)
+        self._update_preview_info_label(state)
+        self.previewChanged.emit(state)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        state = getattr(self, "_last_preview_state", None)
+        if state is not None and hasattr(self, "preview_widget") and hasattr(self, "_preview_info_lbl"):
+            self._update_preview_info_label(state)
 
     def _insert_template(self, text):
         cur = self.text_edit.toPlainText()
@@ -205,6 +601,42 @@ class QuickTextDialog(QDialog):
 
     def want_background(self):
         return bool(self.bg_checkbox.isChecked()) if self.bg_checkbox is not None else False
+
+    def get_font(self):
+        f = QFont(self._font_family)
+        f.setPointSizeF(float(self.font_size_spin.value()))
+        f.setBold(bool(self.bold_cb.isChecked()))
+        f.setItalic(bool(self.italic_cb.isChecked()))
+        return f
+
+    def get_pen_width(self):
+        if self.border_width_spin is not None:
+            return float(self.border_width_spin.value())
+        return 2.0
+
+    def get_callout_box_size(self):
+        if self._mode != "callout" or self.auto_fit_cb is None:
+            return None, None, False
+        if self.auto_fit_cb.isChecked():
+            aw, ah = compute_callout_auto_size(self.get_font(), self.get_text())
+            return aw, ah, False
+        return float(self.box_width_spin.value()), float(self.box_height_spin.value()), True
+
+    def get_preview_state(self):
+        bw, bh, is_manual = self.get_callout_box_size()
+        return {
+            "text": self.get_text(),
+            "font": self.get_font(),
+            "text_color": QColor(self._text_color),
+            "pen_color": QColor(self._pen_color),
+            "pen_width": self.get_pen_width(),
+            "pen_style": self._pen_style,
+            "brush": self._effective_brush(),
+            "want_bg": self.want_background() if self._show_bg_option else (self._mode == "callout" or self._base_brush.style() != Qt.BrushStyle.NoBrush),
+            "box_width": bw if bw is not None else 0.0,
+            "box_height": bh if bh is not None else 0.0,
+            "manual_box_size": is_manual,
+        }
 
 class ColorSwatchButton(QToolButton):
     """ワンクリックで定番色を切り替えられるクイックカラーボタン"""
@@ -466,6 +898,8 @@ class ScreenCaptureOverlay(QWidget):
         self._start_pos = None
         self._current_rect = QRect()
         self._done = False
+        self.last_capture_rect = None
+        self.last_capture_screen_index = 0
         self._badge_font = QFont(DEFAULT_FONT_FAMILY, 9)
         self._badge_font.setBold(True)
         self._badge_fm = QFontMetricsF(self._badge_font)
@@ -581,6 +1015,8 @@ class ScreenCaptureOverlay(QWidget):
                 )
                 cropped = self.full_pixmap.copy(src)
                 cropped.setDevicePixelRatio(1.0)
+                self.last_capture_rect = QRect(src)
+                self.last_capture_screen_index = int(self._screen_index)
                 self._finish(cropped)
             else:
                 self._current_rect = QRect()
@@ -594,6 +1030,8 @@ class ScreenCaptureOverlay(QWidget):
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             full_copy = self.full_pixmap.copy()
             full_copy.setDevicePixelRatio(1.0)
+            self.last_capture_rect = QRect(self.full_pixmap.rect())
+            self.last_capture_screen_index = int(self._screen_index)
             self._finish(full_copy)
 
 class ToastBanner(QLabel):
@@ -783,7 +1221,7 @@ class HelpCenterDialog(QDialog):
                 ("💬 吹き出し", "B", "指したい場所からコメントを置きたい場所へドラッグ→文字入力で、矢印しっぽ付き吹き出しを1発作成。オレンジ丸ハンドルで先端だけ動かせます。"),
                 ("🔤 文字入力", "T", "定型文ボタン・入力履歴・Ctrl+Enter即確定に対応。「見やすい背景・枠を付ける」にチェックすれば背景写真の上でもくっきり読めます。"),
                 ("🎨 色選択（線・枠 / 文字 / 背景・塗色）", "クリック", "ツールバー2段目に「線・枠の色」「文字の色」「背景・塗色」「塗り」「太さ」「サイズ」を単純な色見本と文字付きで常に表示しています。各色ボタンを押すと16色のミニパレット（＋最近使った色・お気に入り・「同じ色にする」）が開き、「🎨 もっと細かく選ぶ...」から48色パレットや色コード・不透明度・自由作成タブも使えます。"),
-                ("💉 スポイト", "I", "画像上の任意の色を吸い取ります。左クリックで線/枠色、右クリック（またはShift+左クリック）で背景/塗色へセットします。"),
+                ("💉 スポイト", "I", "画像上の任意の色を吸い取ります。左クリックで線/枠色、Shift+左クリックで背景/塗色へセットします（右クリックで選択ツールに戻ります）。"),
                 ("✂️ 切り抜き", "C", "必要な部分だけをドラッグ選択し、Enterキー・ダブルクリック・下部ボタンでトリミングします。既存注釈も自動で位置補正されます。"),
                 ("⏹️ 余白調整", "ドラッグ", "周囲の青いバーを外へドラッグすると余白が広がり、広げた余白は内へドラッグして削れます（元画像自体は保護されます）。"),
             ],
@@ -819,6 +1257,11 @@ class HelpCenterDialog(QDialog):
                 ("Ctrl + Shift + S", "名前を付けて保存（JPG / PNG / PDF）"),
                 ("Ctrl + P", "再編集用プロジェクト(.hwi)として保存"),
                 ("Ctrl + Shift + P", "開いている全タブを1つのPDF / .hwiにまとめて保存"),
+                ("Ctrl + Shift + R", "直前と同じ範囲を再撮影"),
+                ("Ctrl + F", "PDF内の文字を検索"),
+                ("Ctrl + Shift + L", "右側に注釈一覧パネルを表示 / 非表示"),
+                ("Ctrl + Shift + G / Ctrl + Alt + G", "選択注釈をグループ化 / グループ解除"),
+                ("Ctrl + Alt + C / Ctrl + Alt + V", "選択注釈の書式をコピー / 貼り付け"),
                 ("Ctrl + Alt + P", "印刷プレビューを開いて印刷（ページ指定・全タブ印刷対応）"),
             ],
         ),
@@ -878,7 +1321,7 @@ class HelpCenterDialog(QDialog):
         ),
         (
             "🪄 レシピ2：修正液テクニック（画像上の不要文字を自然に消す）",
-            "1. 「I」キーでスポイトを選び、消したい文字の周りの背景色を「右クリック」で吸い取ります（背景/塗色が自動設定されます）。\n"
+            "1. 「I」キーでスポイトを選び、消したい文字の周りの背景色を「Shift+左クリック」で吸い取ります（背景/塗色が自動設定されます）。\n"
             "2. 「R」キーで四角ツールを選び、線/枠色も背景色に合わせるか細くして、消したい部分を四角く囲めば綺麗に隠せます。",
         ),
         (
@@ -1064,7 +1507,7 @@ class HelpCenterDialog(QDialog):
             </tr>
             <tr>
               <td style="border-bottom: 1px solid #E1E5EB;"><b>💉 スポイト (I)</b></td>
-              <td style="border-bottom: 1px solid #E1E5EB;">左クリックで線色、右クリックで背景/塗色に画像の色を取得。文字の消し込みにも活躍します。</td>
+              <td style="border-bottom: 1px solid #E1E5EB;">左クリックで線色、Shift+左クリックで背景/塗色に取得。右クリックで選択に戻り、「☰ 操作メニュー」ボタンから右クリックメニューも開けます。</td>
             </tr>
           </table>
         </div>
@@ -1197,8 +1640,9 @@ class HelpCenterDialog(QDialog):
         return guide_hits, sc_hits, tips_hits
 
 class PageThumbnailPanel(QFrame):
-    """複数ページPDF / プロジェクトのページ一覧サムネイルパネル（遅延描画・キャッシュ付き）"""
+    """複数ページPDF / プロジェクトのページ一覧サムネイルパネル（遅延描画・キャッシュ・右クリック編集付き）"""
     pageSelected = pyqtSignal(int)
+    pageActionRequested = pyqtSignal(str, int)
     closeRequested = pyqtSignal()
 
     THUMB_W = 92
@@ -1253,6 +1697,8 @@ class PageThumbnailPanel(QFrame):
             "QListWidget::item:selected { background-color: #DCEBFA; border: 2px solid #005FB8; color: #00458A; font-weight: bold; }"
         )
         self.list_widget.currentRowChanged.connect(self._on_row_changed)
+        self.list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_widget.customContextMenuRequested.connect(self._show_context_menu)
         layout.addWidget(self.list_widget, 1)
 
         placeholder_pix = QPixmap(self.THUMB_W, int(self.THUMB_H * 0.72))
@@ -1270,6 +1716,38 @@ class PageThumbnailPanel(QFrame):
         if self._syncing or row < 0:
             return
         self.pageSelected.emit(row)
+
+    def _show_context_menu(self, pos):
+        item = self.list_widget.itemAt(pos)
+        if item is None:
+            return
+        row = self.list_widget.row(item)
+        if row < 0:
+            return
+        total = self.list_widget.count()
+        menu = QMenu(self)
+        act_rot_r = menu.addAction("↻ 右に90°回転")
+        act_rot_l = menu.addAction("↺ 左に90°回転")
+        act_rot_180 = menu.addAction("🔄 180°回転")
+        menu.addSeparator()
+        act_dup = menu.addAction("📄 このページを複製")
+        act_blank = menu.addAction("📃 後ろに白紙ページを挿入")
+        act_ins = menu.addAction("📎 後ろにファイルからページ挿入...")
+        menu.addSeparator()
+        act_del = menu.addAction("🗑️ このページを削除")
+        act_del.setEnabled(total > 1)
+        chosen = menu.exec(self.list_widget.viewport().mapToGlobal(pos))
+        mapping = {
+            act_rot_r: "rot90",
+            act_rot_l: "rot_90",
+            act_rot_180: "rot180",
+            act_dup: "duplicate",
+            act_blank: "insert_blank",
+            act_ins: "insert_file",
+            act_del: "delete",
+        }
+        if chosen in mapping:
+            self.pageActionRequested.emit(mapping[chosen], row)
 
     def clear_panel(self):
         self._render_timer.stop()
