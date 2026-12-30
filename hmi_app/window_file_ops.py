@@ -12,6 +12,7 @@ from PyQt6.QtGui import QGuiApplication, QImage, QPixmap
 from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QLineEdit, QMessageBox
 from hmi_app.constants import APP_NAME, FILE_DIALOG_OPEN_FILTER, SUPPORTED_OPEN_EXTS
 from hmi_app.icons import get_svg_icon
+from hmi_app.theme import apply_scaled_stylesheet
 from hmi_app.image_io import load_qimage_with_page_count, save_qimage_any_atomic
 from hmi_app.helpers import (
     _calc_pdf_page_pixel_size,
@@ -168,7 +169,7 @@ class FileOpsMixin:
                 btn.setIcon(ic)
                 btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 btn.setToolTip(tip_text)
-                btn.setStyleSheet(st)
+                apply_scaled_stylesheet(btn, st)
 
         if hasattr(self, "save_action"):
             if is_protected and self.current_file_path:

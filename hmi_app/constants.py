@@ -123,3 +123,10 @@ SETTINGS_FILENAME = f"{APP_NAME}_settings.json"
 SETTINGS_FORMAT_VERSION = 1
 ALLOWED_PDF_NAV_WHEEL_MODES = ("none", "continuous", "edge", "alt", "always")
 ALLOWED_PEN_STYLES = (Qt.PenStyle.SolidLine, Qt.PenStyle.DashLine, Qt.PenStyle.DotLine)
+PDF_TEXT_ANNO_KINDS = ("marker", "underline", "strike", "redact")
+PDF_TEXT_ANNO_LABELS = {
+    "marker": "マーカー",
+    "underline": "下線",
+    "strike": "取消線",
+    "redact": "目隠し",
+}

@@ -17,6 +17,7 @@ from hmi_app.constants import FILE_DIALOG_IMAGE_PDF_FILTER, LINE_TYPES, SHAPE_TY
 from hmi_app.helpers import _get_pymupdf, _is_qt_alive, create_blur_pixmap, create_mosaic_pixmap, create_progress_dialog, render_pdf_page_to_pixmap
 from hmi_app.image_io import load_qimage_any
 from hmi_app.serializer import color_to_hex
+from hmi_app.theme import apply_scaled_stylesheet
 from hmi_app.items import ArrowItem, CalloutItem, CurvedArrowItem, CustomEllipseItem, CustomLineItem, CustomPathItem, CustomPixmapItem, CustomPolygonItem, CustomRectItem, CustomTextItem, DimensionItem, LabelStampItem, MagnifierItem, MarginHandleItem, NumberStampItem, SpotlightItem
 from hmi_app.view import CustomGraphicsView
 from hmi_app.dialogs import CanvasFrameDialog, QuickTextDialog, ScreenCaptureOverlay, StitchImageDialog
@@ -248,18 +249,18 @@ class CanvasOpsMixin:
             pen_btn.setProperty("color_role_base_tip", f"{pen_label}を変更")
             pen_btn.setProperty("color_icon_role", pen_icon_role)
             if btn_normal and btn_active:
-                pen_btn.setStyleSheet(btn_active if "pen_color" in relevant else btn_normal)
+                apply_scaled_stylesheet(pen_btn, btn_active if "pen_color" in relevant else btn_normal)
 
         text_btn = getattr(self, "_ctx_text_btn", None)
         if _is_qt_alive(text_btn) and btn_normal and btn_active:
-            text_btn.setStyleSheet(btn_active if "text_color" in relevant else btn_normal)
+            apply_scaled_stylesheet(text_btn, btn_active if "text_color" in relevant else btn_normal)
 
         brush_btn = getattr(self, "_ctx_brush_btn", None)
         if _is_qt_alive(brush_btn):
             brush_btn.setText(brush_label)
             brush_btn.setProperty("color_role_base_tip", f"{brush_label}を変更")
             if btn_normal and btn_active:
-                brush_btn.setStyleSheet(btn_active if "brush_color" in relevant else btn_normal)
+                apply_scaled_stylesheet(brush_btn, btn_active if "brush_color" in relevant else btn_normal)
 
         for lbl_attr, key in (
             ("_ctx_fill_lbl", "fill_lbl"),
@@ -268,7 +269,7 @@ class CanvasOpsMixin:
         ):
             lbl = getattr(self, lbl_attr, None)
             if _is_qt_alive(lbl) and lbl_normal and lbl_active:
-                lbl.setStyleSheet(lbl_active if key in relevant else lbl_normal)
+                apply_scaled_stylesheet(lbl, lbl_active if key in relevant else lbl_normal)
 
         hint_lbl = getattr(self, "_ctx_hint_lbl", None)
         if _is_qt_alive(hint_lbl):
@@ -356,6 +357,9 @@ class CanvasOpsMixin:
         return isinstance(w, (QLineEdit, QTextEdit, QAbstractSpinBox))
     def _safe_delete_selected(self):
         if not self._is_text_input_focused():
+            if self.scene.current_tool == "pdf_text_select" and self.scene.has_pdf_text_selection():
+                self.delete_pdf_text_selection_annotations()
+                return
             self._commit_pending_property_state()
             self.scene.delete_selected_items()
     def _shortcut_copy(self):
@@ -2034,34 +2038,36 @@ class CanvasOpsMixin:
 
     def _build_pdf_rect_item(self, bg_pix, clipped, kind, mode, pen_col, marker_col):
         """PDF上の1矩形に対するマーカー・下線・取消線・目隠しアイテムを生成する共通ヘルパー"""
+        item = None
         if kind == "marker":
             pad_r = clipped.adjusted(-1.0, -1.0, 1.0, 1.0).intersected(QRectF(bg_pix.rect()))
             item = CustomRectItem(QRectF(0.0, 0.0, pad_r.width(), pad_r.height()), QPen(Qt.PenStyle.NoPen))
             item.setBrush(QBrush(marker_col))
             item.setPos(pad_r.topLeft())
-            return item
-        if kind in ("underline", "strike"):
+        elif kind in ("underline", "strike"):
             y_pos = clipped.bottom() - 1.0 if kind == "underline" else clipped.center().y()
             l_pen = QPen(pen_col, max(2.0, clipped.height() * 0.11))
             l_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            return CustomLineItem(QLineF(clipped.left(), y_pos, clipped.right(), y_pos), l_pen)
-        if mode in ("black", "white"):
+            item = CustomLineItem(QLineF(clipped.left(), y_pos, clipped.right(), y_pos), l_pen)
+        elif mode in ("black", "white"):
             col = QColor(Qt.GlobalColor.black if mode == "black" else Qt.GlobalColor.white)
             item = CustomRectItem(QRectF(0.0, 0.0, clipped.width(), clipped.height()), QPen(Qt.PenStyle.NoPen))
             item.setBrush(QBrush(col))
             item.setPos(clipped.topLeft())
-            return item
-        aligned = clipped.toAlignedRect().intersected(bg_pix.rect())
-        if aligned.isEmpty():
-            return None
-        sub = bg_pix.copy(aligned)
-        if sub.isNull():
-            return None
-        fx = create_blur_pixmap(sub, strength=14) if mode == "blur" else create_mosaic_pixmap(sub, block_size=12)
-        if fx.isNull():
-            return None
-        item = CustomPixmapItem(fx, QRectF(0.0, 0.0, clipped.width(), clipped.height()))
-        item.setPos(clipped.topLeft())
+        else:
+            aligned = clipped.toAlignedRect().intersected(bg_pix.rect())
+            if aligned.isEmpty():
+                return None
+            sub = bg_pix.copy(aligned)
+            if sub.isNull():
+                return None
+            fx = create_blur_pixmap(sub, strength=14) if mode == "blur" else create_mosaic_pixmap(sub, block_size=12)
+            if fx.isNull():
+                return None
+            item = CustomPixmapItem(fx, QRectF(0.0, 0.0, clipped.width(), clipped.height()))
+            item.setPos(clipped.topLeft())
+        if item is not None:
+            item.setData(2, kind)
         return item
 
     def _apply_pdf_rects_annotation(self, page_rects, kind, *, mode="mosaic", state_label=""):
@@ -2208,7 +2214,19 @@ class CanvasOpsMixin:
         self.scene.clear_pdf_text_selection()
         cnt = self._apply_pdf_rects_annotation(page_rects, kind, mode=mode, state_label=st_lbl)
         if cnt > 0:
-            self.show_toast(f"選択箇所へ{msg}（{cnt} 箇所 / Ctrl+Z で戻せます）", 2200)
+            self.show_toast(f"選択箇所へ{msg}（{cnt} 箇所 / 再選択して「削除」または Ctrl+Z で消せます）", 2600)
+
+    def delete_pdf_text_selection_annotations(self):
+        """PDF文字選択範囲と重なるマーカー・下線・取消線・目隠しをUndo対応で削除する"""
+        if self.scene is None or not self.scene.has_pdf_text_selection():
+            return 0
+        self._commit_pending_property_state()
+        cnt, counts = self.scene.delete_pdf_text_annotations_in_selection()
+        if cnt > 0:
+            self.update_ui_state()
+            detail = self._format_pdf_anno_counts(counts)
+            self.show_toast(f"選択箇所の注釈を削除しました（{detail or f'{cnt} 件'} / Ctrl+Z で戻せます）", 2400)
+        return cnt
 
     def annotate_pdf_search_matches(self, kind, mode="mosaic"):
         """PDF検索バー（Ctrl+F）で一致した全箇所へ一括でマーカーまたは目隠しを適用する"""

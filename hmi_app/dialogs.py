@@ -4,11 +4,21 @@ import contextlib
 import os
 from PyQt6.QtCore import QRect, QRectF, QSize, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap
-from PyQt6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QRadioButton, QSpinBox, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox, QPushButton, QRadioButton, QSlider, QSpinBox, QTabWidget, QTextBrowser, QTextEdit, QToolButton, QVBoxLayout, QWidget
 from hmi_app.color_picker import pick_color_simple
 from hmi_app.constants import APP_NAME, APP_VERSION, DEFAULT_FONT_FAMILY, FILE_DIALOG_IMAGE_PDF_FILTER, PROJECT_FORMAT_VERSION, QUICK_TEXT_TEMPLATES
 from hmi_app.helpers import _is_qt_alive, create_color_icon, find_readme_path, render_pdf_page_to_pixmap, resource_path
-from hmi_app.theme import localize_button_box
+from hmi_app.theme import (
+    UI_FONT_SCALE_DEFAULT,
+    UI_FONT_SCALE_MAX,
+    UI_FONT_SCALE_MIN,
+    apply_scaled_stylesheet,
+    clamp_ui_font_scale_pct,
+    get_ui_font_scale_pct,
+    localize_button_box,
+    make_scaled_ui_font,
+    scale_ui_pt,
+)
 
 
 class NewCanvasDialog(QDialog):
@@ -763,6 +773,7 @@ class CropActionBar(QFrame):
             "QPushButton:hover { background-color: #004E98; }"
         )
         ok_btn.clicked.connect(self.confirmClicked.emit)
+        self.ok_btn = ok_btn
 
         cancel_btn = QPushButton("✕ キャンセル (Esc)", self)
         cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -772,6 +783,7 @@ class CropActionBar(QFrame):
             "QPushButton:hover { background-color: #E5ECF4; }"
         )
         cancel_btn.clicked.connect(self.cancelClicked.emit)
+        self.cancel_btn = cancel_btn
 
         layout.addWidget(ok_btn)
         layout.addWidget(cancel_btn)
@@ -1250,6 +1262,152 @@ class AboutDialog(QDialog):
         if parent is not None and hasattr(parent, "show_help_center"):
             parent.show_help_center(0)
 
+class UiFontScaleDialog(QDialog):
+    """ツールバー・各説明文・メニューの文字サイズをライブ確認しながら調整するダイアログ"""
+
+    def __init__(self, parent=None, current_pct=100, on_preview_cb=None):
+        super().__init__(parent)
+        self.setWindowTitle("文字サイズの調整（ツールバー・説明文）")
+        self.setModal(True)
+        self.resize(560, 330)
+        self._initial_pct = clamp_ui_font_scale_pct(current_pct)
+        self._selected_pct = self._initial_pct
+        self._on_preview_cb = on_preview_cb
+        self._accepted = False
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(55)
+        self._preview_timer.timeout.connect(self._flush_preview)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 12)
+        layout.setSpacing(10)
+
+        desc = QLabel(
+            "ツールバー・メニュー・右クリックの説明カード・ヘルプ画面・ヒントバー・ステータスバーの文字サイズをまとめて調整できます。",
+            self,
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #344356; font-size: 9pt;")
+        layout.addWidget(desc)
+
+        slider_row = QHBoxLayout()
+        slider_row.setSpacing(10)
+        slider_row.addWidget(QLabel("文字サイズ:", self))
+        self.slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.slider.setRange(UI_FONT_SCALE_MIN, UI_FONT_SCALE_MAX)
+        self.slider.setSingleStep(5)
+        self.slider.setPageStep(10)
+        self.slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.slider.setTickInterval(10)
+        self.slider.setValue(self._initial_pct)
+        self.slider.valueChanged.connect(self._on_slider_changed)
+        slider_row.addWidget(self.slider, 1)
+
+        self.pct_lbl = QLabel(f"{self._initial_pct}%", self)
+        self.pct_lbl.setMinimumWidth(48)
+        self.pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.pct_lbl.setStyleSheet("color: #005FB8; font-size: 11pt; font-weight: bold;")
+        slider_row.addWidget(self.pct_lbl)
+        layout.addLayout(slider_row)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(6)
+        preset_row.addWidget(QLabel("プリセット:", self))
+        for pct, lbl in ((85, "小 85%"), (100, "標準 100%"), (120, "大 120%"), (135, "特大 135%"), (150, "最大 150%")):
+            b = QPushButton(lbl, self)
+            b.setStyleSheet("QPushButton { padding: 3px 8px; min-width: 0px; font-size: 8.5pt; }")
+            b.clicked.connect(lambda _c=False, v=pct: self.slider.setValue(v))
+            preset_row.addWidget(b)
+        preset_row.addStretch(1)
+        layout.addLayout(preset_row)
+
+        preview_box = QFrame(self)
+        preview_box.setStyleSheet(
+            "QFrame { background-color: #FFFFFF; border: 1px solid #C5DCF5; border-radius: 6px; }"
+        )
+        pl = QVBoxLayout(preview_box)
+        pl.setContentsMargins(12, 10, 12, 10)
+        pl.setSpacing(5)
+        self.preview_title = QLabel("プレビュー: 吹き出し（コールアウト）ツール", preview_box)
+        self.preview_body = QLabel(
+            "指したい場所からドラッグしてコメントを作成します。ツールバーの「保存」「撮影」「編集」や右クリック説明文がこの大きさで表示されます。",
+            preview_box,
+        )
+        self.preview_body.setWordWrap(True)
+        pl.addWidget(self.preview_title)
+        pl.addWidget(self.preview_body)
+        layout.addWidget(preview_box, 1)
+
+        note = QLabel("※ 次回起動時にも同じサイズを使う場合は「設定保存」をクリックしてください。", self)
+        note.setStyleSheet("color: #5E6B7D; font-size: 8.2pt;")
+        layout.addWidget(note)
+
+        btn_row = QHBoxLayout()
+        reset_btn = QPushButton("標準 (100%) に戻す", self)
+        reset_btn.clicked.connect(lambda: self.slider.setValue(UI_FONT_SCALE_DEFAULT))
+        btn_row.addWidget(reset_btn)
+        btn_row.addStretch(1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        localize_button_box(buttons, ok_text="このサイズにする", cancel_text="キャンセル")
+        for std_btn in (QDialogButtonBox.StandardButton.Ok, QDialogButtonBox.StandardButton.Cancel):
+            b = buttons.button(std_btn)
+            if b is not None:
+                b.setMinimumWidth(0)
+                b.setStyleSheet("QPushButton { padding: 5px 14px; min-width: 0px; }")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        btn_row.addWidget(buttons)
+        layout.addLayout(btn_row)
+
+        self._update_preview_labels(self._initial_pct)
+
+    def _update_preview_labels(self, pct):
+        self.pct_lbl.setText(f"{pct}%")
+        apply_scaled_stylesheet(
+            self.preview_title,
+            "border: none; color: #163B65; font-size: 9.6pt; font-weight: bold;",
+        )
+        apply_scaled_stylesheet(
+            self.preview_body,
+            "border: none; color: #1B2430; font-size: 8.5pt;",
+        )
+
+    def _flush_preview(self):
+        if callable(self._on_preview_cb):
+            self._on_preview_cb(self._selected_pct)
+
+    def _on_slider_changed(self, value):
+        pct = clamp_ui_font_scale_pct(value)
+        self._selected_pct = pct
+        self._update_preview_labels(pct)
+        if callable(self._on_preview_cb):
+            self._preview_timer.start()
+
+    def accept(self):
+        self._preview_timer.stop()
+        self._accepted = True
+        self._flush_preview()
+        super().accept()
+
+    def reject(self):
+        self._preview_timer.stop()
+        if not self._accepted and callable(self._on_preview_cb) and self._selected_pct != self._initial_pct:
+            self._on_preview_cb(self._initial_pct)
+        super().reject()
+
+    def closeEvent(self, event):
+        self._preview_timer.stop()
+        super().closeEvent(event)
+
+    def get_scale_pct(self):
+        return self._selected_pct
+
+
 class HelpCenterDialog(QDialog):
     """検索対応・タブ切替式のわかりやすい統合ヘルプセンター"""
 
@@ -1340,7 +1498,7 @@ class HelpCenterDialog(QDialog):
             "1キーで瞬時にツール切替（文字入力欄以外）",
             [
                 ("V / Esc", "選択・移動ツールへ戻る（配置待ち・切り抜きキャンセルも可）"),
-                ("X", "PDF文字選択ツール（ドラッグ / ダブルクリックで単語 / トリプルクリックで1行 / Ctrl+Aで全選択 → コピー・マーカー・下線・取消線・目隠し）"),
+                ("X", "PDF文字選択ツール（ドラッグ / ダブルクリックで単語 / トリプルクリックで1行 / Ctrl+Aで全選択 → コピー・マーカー・下線・取消線・目隠し・削除）"),
                 ("E", "消しゴムツール（ドラッグで触れた注釈を消去）"),
                 ("L / A / K / J", "直線 / 矢印 / カーブ矢印 / 折れ線(L字)矢印"),
                 ("P / H", "曲線（フリーハンド） / マーカー（蛍光ペン）"),
@@ -1420,8 +1578,9 @@ class HelpCenterDialog(QDialog):
         ),
     ]
 
-    def __init__(self, parent=None, initial_tab=0):
+    def __init__(self, parent=None, initial_tab=0, initial_query="", on_font_scale_changed=None):
         super().__init__(parent)
+        self._on_font_scale_changed = on_font_scale_changed
         self.setWindowTitle(f"{APP_NAME} ヘルプセンター ({APP_VERSION})")
         self.resize(800, 600)
         self.setMinimumSize(640, 480)
@@ -1486,9 +1645,29 @@ class HelpCenterDialog(QDialog):
 
         # フッター
         footer = QHBoxLayout()
-        hint = QLabel("ヒント: F1キーでいつでもこのヘルプを開けます。上部検索欄でツールやショートカットを絞り込めます。", self)
-        hint.setStyleSheet("color: #666666; font-size: 9pt;")
+        footer.setSpacing(6)
+        hint = QLabel("F1キーでいつでも開けます。上部検索欄で絞り込めます。", self)
+        hint.setStyleSheet("color: #666666; font-size: 8.8pt;")
         footer.addWidget(hint, 1)
+
+        footer.addWidget(QLabel("文字サイズ:", self))
+        font_down_btn = QToolButton(self)
+        font_down_btn.setText("－")
+        font_down_btn.setToolTip("説明文・ツールバーの文字を小さくする (-10%)")
+        font_down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        font_down_btn.clicked.connect(lambda: self._step_ui_font_scale(-10))
+        self.help_font_pct_lbl = QLabel(f"{get_ui_font_scale_pct()}%", self)
+        self.help_font_pct_lbl.setMinimumWidth(38)
+        self.help_font_pct_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.help_font_pct_lbl.setStyleSheet("color: #163B65; font-weight: bold; font-size: 8.6pt;")
+        font_up_btn = QToolButton(self)
+        font_up_btn.setText("＋")
+        font_up_btn.setToolTip("説明文・ツールバーの文字を大きくする (+10%)")
+        font_up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        font_up_btn.clicked.connect(lambda: self._step_ui_font_scale(10))
+        footer.addWidget(font_down_btn)
+        footer.addWidget(self.help_font_pct_lbl)
+        footer.addWidget(font_up_btn)
 
         about_btn = QPushButton("ℹ️ バージョン情報", self)
         about_btn.clicked.connect(self._open_about)
@@ -1505,29 +1684,53 @@ class HelpCenterDialog(QDialog):
 
         if 0 <= initial_tab < self.tabs.count():
             self.tabs.setCurrentIndex(initial_tab)
+        if initial_query:
+            self.search_input.setText(str(initial_query))
 
     def _make_browser(self):
         b = QTextBrowser(self)
         b.setOpenExternalLinks(True)
-        b.setFont(QFont(DEFAULT_FONT_FAMILY, 9))
+        b.setFont(make_scaled_ui_font(9.0))
         b.setStyleSheet("QTextBrowser { background-color: #FFFFFF; border: none; padding: 8px; }")
         return b
+
+    def _step_ui_font_scale(self, delta):
+        target = clamp_ui_font_scale_pct(get_ui_font_scale_pct() + delta)
+        if callable(self._on_font_scale_changed):
+            self._on_font_scale_changed(target)
+        else:
+            from hmi_app.theme import set_ui_font_scale_pct
+            set_ui_font_scale_pct(target)
+        self.refresh_font_scale()
+
+    def refresh_font_scale(self):
+        pct = get_ui_font_scale_pct()
+        if hasattr(self, "help_font_pct_lbl"):
+            self.help_font_pct_lbl.setText(f"{pct}%")
+        base_f = make_scaled_ui_font(9.0)
+        for b in (self.quick_browser, self.guide_browser, self.shortcut_browser, self.tips_browser, self.readme_browser):
+            b.setFont(base_f)
+        self._render_quick_start()
+        self._apply_filter(self.search_input.text().strip())
 
     def _open_about(self):
         dlg = AboutDialog(self.parent() or self)
         dlg.exec()
 
     def _render_quick_start(self):
+        fs9 = scale_ui_pt(9.0)
+        fs10 = scale_ui_pt(10.0)
+        fs11 = scale_ui_pt(11.0)
         html = f"""
-        <div style="font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: 9pt; color: #222222;">
-          <div style="font-size: 11pt; font-weight: bold; color: #163B65; margin-bottom: 8px;">
+        <div style="font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: {fs9:g}pt; color: #222222;">
+          <div style="font-size: {fs11:g}pt; font-weight: bold; color: #163B65; margin-bottom: 8px;">
             最短 3 ステップで「撮って・書いて・すぐ伝える」
           </div>
 
           <table width="100%" cellpadding="10" cellspacing="6">
             <tr>
               <td width="33%" valign="top" style="background-color: #EEF5FD; border: 1px solid #C6DDF5;">
-                <div style="font-size: 10pt; font-weight: bold; color: #005FB8; margin-bottom: 4px;">STEP 1. 用意する</div>
+                <div style="font-size: {fs10:g}pt; font-weight: bold; color: #005FB8; margin-bottom: 4px;">STEP 1. 用意する</div>
                 <div>
                   ・<b>📸 画面撮影</b>（Ctrl+Shift+A）で画面を切り取り<br>
                   ・<b>📂 開く</b> またはドラッグ＆ドロップで画像・PDFを開く<br>
@@ -1535,7 +1738,7 @@ class HelpCenterDialog(QDialog):
                 </div>
               </td>
               <td width="33%" valign="top" style="background-color: #EEF8F0; border: 1px solid #C3E3C8;">
-                <div style="font-size: 10pt; font-weight: bold; color: #2E7D32; margin-bottom: 4px;">STEP 2. サッと書く</div>
+                <div style="font-size: {fs10:g}pt; font-weight: bold; color: #2E7D32; margin-bottom: 4px;">STEP 2. サッと書く</div>
                 <div>
                   ・<b>💬 吹き出し (B)</b> や <b>矢印 (A)</b> で指し示す<br>
                   ・<b>🔦 スポットライト (S)</b> で注目箇所を際立たせる<br>
@@ -1543,7 +1746,7 @@ class HelpCenterDialog(QDialog):
                 </div>
               </td>
               <td width="33%" valign="top" style="background-color: #FFF6E8; border: 1px solid #F3D4A5;">
-                <div style="font-size: 10pt; font-weight: bold; color: #C66A00; margin-bottom: 4px;">STEP 3. すぐ送る</div>
+                <div style="font-size: {fs10:g}pt; font-weight: bold; color: #C66A00; margin-bottom: 4px;">STEP 3. すぐ送る</div>
                 <div>
                   ・<b>📋 画像コピー</b>（Ctrl+Shift+C）を1クリック<br>
                   ・チャットやメール・資料に <b>Ctrl+V</b> で送信完了<br>
@@ -1553,7 +1756,7 @@ class HelpCenterDialog(QDialog):
             </tr>
           </table>
 
-          <div style="font-size: 10pt; font-weight: bold; color: #163B65; margin-top: 12px; margin-bottom: 6px;">
+          <div style="font-size: {fs10:g}pt; font-weight: bold; color: #163B65; margin-top: 12px; margin-bottom: 6px;">
             よく使うおすすめ機能ピックアップ
           </div>
           <table width="100%" cellpadding="6" cellspacing="0" style="border-collapse: collapse;">
@@ -1621,9 +1824,12 @@ class HelpCenterDialog(QDialog):
 
     def _apply_filter(self, query):
         q = query.lower()
+        fs8 = scale_ui_pt(8.0)
+        fs9 = scale_ui_pt(9.0)
+        fs10 = scale_ui_pt(10.0)
 
         # 1. ツールガイド
-        guide_parts = [f"<div style=\"font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: 9pt; color: #222222;\">"]
+        guide_parts = [f"<div style=\"font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: {fs9:g}pt; color: #222222;\">"]
         guide_hits = 0
         for cat_title, bg_hex, accent_hex, rows in self.TOOL_GUIDE_DATA:
             matched = [
@@ -1635,7 +1841,7 @@ class HelpCenterDialog(QDialog):
             guide_hits += len(matched)
             guide_parts.append(
                 f"<div style='background-color: {bg_hex}; border-left: 4px solid {accent_hex}; "
-                f"padding: 5px 10px; font-weight: bold; color: {accent_hex}; font-size: 10pt; margin-top: 8px;'>"
+                f"padding: 5px 10px; font-weight: bold; color: {accent_hex}; font-size: {fs10:g}pt; margin-top: 8px;'>"
                 f"{cat_title}</div>"
                 "<table width='100%' cellpadding='6' cellspacing='0' style='border-collapse: collapse; margin-bottom: 6px;'>"
             )
@@ -1644,7 +1850,7 @@ class HelpCenterDialog(QDialog):
                     f"<tr>"
                     f"<td width='165' valign='top' style='border-bottom: 1px solid #E5E9EF;'><b>{name}</b></td>"
                     f"<td width='105' valign='top' style='border-bottom: 1px solid #E5E9EF;'>"
-                    f"<span style='background-color: #EEF1F5; border: 1px solid #CFD6DF; padding: 1px 6px; color: #333333; font-size: 8pt;'>{key_hint}</span></td>"
+                    f"<span style='background-color: #EEF1F5; border: 1px solid #CFD6DF; padding: 1px 6px; color: #333333; font-size: {fs8:g}pt;'>{key_hint}</span></td>"
                     f"<td valign='top' style='border-bottom: 1px solid #E5E9EF;'>{desc}</td>"
                     f"</tr>"
                 )
@@ -1655,7 +1861,7 @@ class HelpCenterDialog(QDialog):
         self.guide_browser.setHtml("".join(guide_parts))
 
         # 2. ショートカット一覧
-        sc_parts = [f"<div style=\"font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: 9pt; color: #222222;\">"]
+        sc_parts = [f"<div style=\"font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: {fs9:g}pt; color: #222222;\">"]
         sc_hits = 0
         for cat_title, rows in self.SHORTCUT_DATA:
             matched = [
@@ -1667,7 +1873,7 @@ class HelpCenterDialog(QDialog):
             sc_hits += len(matched)
             sc_parts.append(
                 f"<div style='background-color: #F0F4F9; border-left: 4px solid #005FB8; "
-                f"padding: 5px 10px; font-weight: bold; color: #163B65; font-size: 10pt; margin-top: 8px;'>"
+                f"padding: 5px 10px; font-weight: bold; color: #163B65; font-size: {fs10:g}pt; margin-top: 8px;'>"
                 f"{cat_title}</div>"
                 "<table width='100%' cellpadding='5' cellspacing='0' style='border-collapse: collapse; margin-bottom: 6px;'>"
             )
@@ -1687,7 +1893,7 @@ class HelpCenterDialog(QDialog):
         self.shortcut_browser.setHtml("".join(sc_parts))
 
         # 3. 活用コツ・Q&A
-        tips_parts = [f"<div style=\"font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: 9pt; color: #222222;\">"]
+        tips_parts = [f"<div style=\"font-family: '{DEFAULT_FONT_FAMILY}', sans-serif; font-size: {fs9:g}pt; color: #222222;\">"]
         tips_hits = 0
         for title, body in self.TIPS_AND_FAQ_DATA:
             if q and q not in title.lower() and q not in body.lower():
@@ -1700,7 +1906,7 @@ class HelpCenterDialog(QDialog):
             tips_parts.append(
                 f"<table width='100%' cellpadding='8' cellspacing='0' style='margin-bottom: 8px; background-color: {bg}; border-left: 4px solid {accent}; border-top: 1px solid #E2E7EE; border-right: 1px solid #E2E7EE; border-bottom: 1px solid #E2E7EE;'>"
                 f"<tr><td>"
-                f"<div style='font-weight: bold; color: #163B65; font-size: 10pt; margin-bottom: 4px;'>{title}</div>"
+                f"<div style='font-weight: bold; color: #163B65; font-size: {fs10:g}pt; margin-bottom: 4px;'>{title}</div>"
                 f"<div style='color: #333333; line-height: 1.5;'>{body_html}</div>"
                 f"</td></tr></table>"
             )
@@ -1749,6 +1955,8 @@ class PageThumbnailPanel(QFrame):
         close_btn.clicked.connect(self.closeRequested.emit)
         h_layout.addWidget(self.title_label, 1)
         h_layout.addWidget(close_btn)
+        self.header_frame = header
+        self.close_btn = close_btn
         layout.addWidget(header)
 
         self.list_widget = QListWidget(self)

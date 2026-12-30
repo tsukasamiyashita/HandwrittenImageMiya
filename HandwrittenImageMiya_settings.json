@@ -3,13 +3,14 @@
   "version": "v3.3.0",
   "settings_format_version": 1,
   "show_quick_hint_bar": true,
+  "ui_font_scale_pct": 100,
   "show_grid": false,
   "show_snap_guides": true,
   "autosave_enabled": true,
   "window_geometry": [
     100,
     100,
-    1280,
+    1412,
     820
   ],
   "window_maximized": true,

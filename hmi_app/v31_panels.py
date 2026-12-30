@@ -34,6 +34,10 @@ _TYPE_LABELS = {
     "pixmap": "画像/目隠し",
     "spotlight": "注目枠",
     "magnifier": "ルーペ",
+    "pdf_marker": "PDFマーカー",
+    "pdf_underline": "PDF下線",
+    "pdf_strike": "PDF取消線",
+    "pdf_redact": "PDF目隠し",
 }
 
 
@@ -82,6 +86,8 @@ class AnnotationListPanel(QFrame):
         hl.addWidget(self.title_lbl, 1)
         hl.addWidget(refresh_btn)
         hl.addWidget(close_btn)
+        self.header_frame = header
+        self.close_btn = close_btn
         layout.addWidget(header)
 
         self.filter_edit = QLineEdit(self)
@@ -108,12 +114,15 @@ class AnnotationListPanel(QFrame):
         copy_btn.setToolTip("一覧をテキスト形式でクリップボードへコピー")
         copy_btn.setStyleSheet("QPushButton { padding: 3px 6px; min-width: 0px; font-size: 8pt; }")
         copy_btn.clicked.connect(self.copy_as_text)
+        self.copy_btn = copy_btn
         csv_btn = QPushButton("📄 CSV保存", footer)
         csv_btn.setToolTip("一覧をExcel対応CSV(UTF-8 BOM付)として保存")
         csv_btn.setStyleSheet("QPushButton { padding: 3px 6px; min-width: 0px; font-size: 8pt; }")
         csv_btn.clicked.connect(self.export_as_csv)
+        self.csv_btn = csv_btn
         fl.addWidget(copy_btn, 1)
         fl.addWidget(csv_btn, 1)
+        self.footer_frame = footer
         layout.addWidget(footer)
 
     def _emit_refresh_placeholder(self):

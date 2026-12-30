@@ -7,7 +7,7 @@ import uuid
 from PyQt6.QtCore import QLineF, QPointF, QRect, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
 from PyQt6.QtWidgets import QApplication, QDialog, QFontDialog, QGraphicsItem, QGraphicsScene, QInputDialog, QLineEdit, QMenu
-from hmi_app.constants import CLOSED_PATH_SHAPES, DEFAULT_FONT_FAMILY, MAX_UNDO_MEMORY_BYTES, MAX_UNDO_STEPS, PATH_SHAPES, STAMP_PRESETS
+from hmi_app.constants import CLOSED_PATH_SHAPES, DEFAULT_FONT_FAMILY, MAX_UNDO_MEMORY_BYTES, MAX_UNDO_STEPS, PATH_SHAPES, PDF_TEXT_ANNO_KINDS, STAMP_PRESETS
 from hmi_app.helpers import _is_qt_alive, build_shape_path, create_blur_pixmap, create_mosaic_pixmap, snap_line_point, snap_square_point
 from hmi_app.items import ArrowItem, CalloutItem, CurvedArrowItem, CustomEllipseItem, CustomLineItem, CustomPathItem, CustomPixmapItem, CustomPolygonItem, CustomRectItem, CustomTextItem, DimensionItem, LabelStampItem, MagnifierItem, MarginHandleItem, NumberStampItem, SpotlightItem
 from hmi_app.dialogs import QuickTextDialog
@@ -475,6 +475,8 @@ class AnnotationScene(QGraphicsScene):
             data["origin"] = QPointF(item.transformOriginPoint())
         if data is not None and item.data(1):
             data["group_id"] = str(item.data(1))
+        if data is not None and item.data(2):
+            data["pdf_anno_kind"] = str(item.data(2))
         return data
 
     def _create_item_from_dict(self, data):
@@ -574,6 +576,8 @@ class AnnotationScene(QGraphicsScene):
                 new_item.setRotation(rot)
         if new_item is not None and data.get("group_id"):
             new_item.setData(1, str(data["group_id"]))
+        if new_item is not None and data.get("pdf_anno_kind"):
+            new_item.setData(2, str(data["pdf_anno_kind"]))
         return new_item
 
     def _sync_continuous_page_index(self):
@@ -1274,6 +1278,70 @@ class AnnotationScene(QGraphicsScene):
             for rc in rects:
                 out.append((pi, rc))
         return out
+
+    def find_pdf_text_annotations_in_selection(self):
+        """選択中のPDF文字範囲と重なるPDF注釈（マーカー・下線・取消線・目隠し）を返す"""
+        if self._pdf_sel_anchor is None or self._pdf_sel_end is None or not self._pdf_sel_text:
+            return []
+        tagged = [
+            it for it in self.items()
+            if it is not self.bg_item and it.zValue() >= 0 and it.data(0) != "transient_ui" and it.data(2) in PDF_TEXT_ANNO_KINDS
+        ]
+        if not tagged:
+            return []
+        page_rects = self.get_selected_pdf_page_rects()
+        if not page_rects:
+            return []
+        p_lo = min(p for p, _ in page_rects)
+        p_hi = max(p for p, _ in page_rects)
+        offsets = self._pdf_page_offsets_map(p_lo, p_hi)
+        sel_scene_rects = [
+            rc.translated(*offsets.get(p_idx, (0.0, 0.0)))
+            for p_idx, rc in page_rects
+        ]
+        matched = []
+        for item in tagged:
+            kind = str(item.data(2))
+            ir = item.sceneBoundingRect()
+            hit = False
+            for src in sel_scene_rects:
+                if kind == "underline":
+                    check_rc = src.adjusted(-1.0, -1.0, 1.0, 3.0)
+                    inter = ir.intersected(check_rc)
+                    if inter.width() >= 2.0 and inter.height() >= 1.0:
+                        hit = True
+                        break
+                else:
+                    inter = ir.intersected(src)
+                    min_h = min(4.0, max(1.5, min(src.height(), ir.height()) * 0.35))
+                    if inter.width() >= 2.0 and inter.height() >= min_h:
+                        hit = True
+                        break
+            if hit:
+                matched.append(item)
+        return matched
+
+    def delete_pdf_text_annotations_in_selection(self):
+        """選択中のPDF文字範囲と重なるPDF注釈を削除し、(削除件数, 種別件数辞書) を返す"""
+        targets = self.find_pdf_text_annotations_in_selection()
+        if not targets:
+            return 0, {}
+        counts = {}
+        prev_blocked = self.signalsBlocked()
+        self.blockSignals(True)
+        try:
+            for item in targets:
+                kind = str(item.data(2))
+                counts[kind] = counts.get(kind, 0) + 1
+                if item.scene() is self:
+                    self.removeItem(item)
+        finally:
+            self.blockSignals(prev_blocked)
+        self.clear_pdf_text_selection()
+        self.has_unsaved_changes = True
+        self.save_state("PDF注釈の削除")
+        self.invalidate_handles()
+        return len(targets), counts
 
     def _emit_pdf_selection_state(self):
         if self._pdf_sel_rects and self._pdf_sel_text:
@@ -2802,7 +2870,7 @@ class AnnotationScene(QGraphicsScene):
             self._emit_pdf_selection_state()
             if self._pdf_sel_text:
                 self.statusMessageRequested.emit(
-                    f"選択中: {len(self._pdf_sel_text)} 文字（Ctrl+C でコピー / バーからマーカー・下線・目隠し可）", 0
+                    f"選択中: {len(self._pdf_sel_text)} 文字（Ctrl+C でコピー / バーからマーカー・下線・目隠し・削除可）", 0
                 )
             event.accept()
             return
@@ -3054,7 +3122,14 @@ class AnnotationScene(QGraphicsScene):
             return
 
         if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            self.delete_selected_items()
+            if self.current_tool == "pdf_text_select" and self.has_pdf_text_selection():
+                main_win = self.parent()
+                if hasattr(main_win, "delete_pdf_text_selection_annotations"):
+                    main_win.delete_pdf_text_selection_annotations()
+                else:
+                    self.delete_pdf_text_annotations_in_selection()
+            else:
+                self.delete_selected_items()
             event.accept()
             return
 

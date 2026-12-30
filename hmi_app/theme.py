@@ -2,11 +2,77 @@
 
 import atexit
 import contextlib
+import re
 import weakref
 from PyQt6.QtCore import QEvent, QLibraryInfo, QObject, QTranslator, Qt
 from PyQt6.QtGui import QColor, QFont, QPalette
 from PyQt6.QtWidgets import QDialogButtonBox, QMessageBox
 from hmi_app.constants import DEFAULT_FONT_FAMILY
+
+UI_FONT_SCALE_PRESETS = (85, 90, 100, 110, 120, 135, 150)
+UI_FONT_SCALE_MIN = 80
+UI_FONT_SCALE_MAX = 150
+UI_FONT_SCALE_DEFAULT = 100
+_CURRENT_UI_FONT_SCALE_PCT = UI_FONT_SCALE_DEFAULT
+_BASE_APP_QSS = ""
+_FONT_SIZE_RE = re.compile(r"(font-size\s*:\s*)(\d+(?:\.\d+)?)(pt|px)", re.IGNORECASE)
+
+
+def clamp_ui_font_scale_pct(pct):
+    try:
+        val = round(float(pct))
+    except (TypeError, ValueError):
+        return UI_FONT_SCALE_DEFAULT
+    return max(UI_FONT_SCALE_MIN, min(UI_FONT_SCALE_MAX, val))
+
+
+def get_ui_font_scale_pct():
+    return int(_CURRENT_UI_FONT_SCALE_PCT)
+
+
+def get_ui_font_scale():
+    return _CURRENT_UI_FONT_SCALE_PCT / 100.0
+
+
+def set_ui_font_scale_pct(pct):
+    global _CURRENT_UI_FONT_SCALE_PCT
+    _CURRENT_UI_FONT_SCALE_PCT = clamp_ui_font_scale_pct(pct)
+    return _CURRENT_UI_FONT_SCALE_PCT
+
+
+def scale_ui_pt(base_pt, pct=None):
+    scale = get_ui_font_scale() if pct is None else (clamp_ui_font_scale_pct(pct) / 100.0)
+    return max(5.0, round(float(base_pt) * scale, 1))
+
+
+def make_scaled_ui_font(base_pt=9.0, pct=None):
+    f = QFont(DEFAULT_FONT_FAMILY)
+    f.setPointSizeF(scale_ui_pt(base_pt, pct=pct))
+    return f
+
+
+def scale_qss_fonts(qss, pct=None):
+    """QSS内のfont-size値を基準倍率でスケーリングする（100%時は無変換）"""
+    if not qss:
+        return ""
+    scale = get_ui_font_scale() if pct is None else (clamp_ui_font_scale_pct(pct) / 100.0)
+    if abs(scale - 1.0) < 1e-4:
+        return qss
+
+    def _repl(match):
+        prefix, num_str, unit = match.group(1), match.group(2), match.group(3)
+        scaled = max(5.0, round(float(num_str) * scale, 1))
+        return f"{prefix}{scaled:g}{unit}"
+
+    return _FONT_SIZE_RE.sub(_repl, qss)
+
+
+def apply_scaled_stylesheet(widget, base_qss):
+    """元QSSを保持したまま現在UI文字サイズ倍率でスタイルを適用する（累積誤差なし）"""
+    if widget is None:
+        return
+    widget.setProperty("_hmi_base_qss", base_qss or "")
+    widget.setStyleSheet(scale_qss_fonts(base_qss or ""))
 
 _STD_BTN_JA = {
     "cancel": "キャンセル",
@@ -58,10 +124,12 @@ def localize_button_box(button_box, *, ok_text=None, cancel_text="キャンセ�
             b.setText(close_text)
 
 
-def apply_light_theme(app):
+def apply_light_theme(app, font_scale_pct=None):
     """OSがダークモードであってもアプリ全体を常に完全なライトモードに固定する"""
+    if font_scale_pct is not None:
+        set_ui_font_scale_pct(font_scale_pct)
     app.setStyle("Fusion")
-    app.setFont(QFont(DEFAULT_FONT_FAMILY, 9))
+    app.setFont(make_scaled_ui_font(9.0))
 
     # Qt標準ダイアログ・メッセージボックスのボタンを日本語へ統一（PyInstaller環境でも確実動作）
     if not hasattr(app, "_hmi_jp_translator"):
@@ -483,4 +551,17 @@ def apply_light_theme(app):
         width: 0px;
     }}
     """
-    app.setStyleSheet(style)
+    global _BASE_APP_QSS
+    _BASE_APP_QSS = style
+    app.setStyleSheet(scale_qss_fonts(style))
+
+
+def apply_ui_font_scale_to_app(app, font_scale_pct):
+    """パレットや翻訳器を再生成せず、グローバルフォントとキャッシュ済みQSSのみ高速に倍率更新する"""
+    pct = set_ui_font_scale_pct(font_scale_pct)
+    if not _BASE_APP_QSS:
+        apply_light_theme(app, font_scale_pct=pct)
+        return pct
+    app.setFont(make_scaled_ui_font(9.0, pct=pct))
+    app.setStyleSheet(scale_qss_fonts(_BASE_APP_QSS, pct=pct))
+    return pct

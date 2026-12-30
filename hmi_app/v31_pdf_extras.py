@@ -291,6 +291,7 @@ class PdfSearchBar(QFrame):
         prev_btn.setToolTip("前の候補へ移動 (Shift+Enter)")
         prev_btn.clicked.connect(self.prevRequested.emit)
         layout.addWidget(prev_btn)
+        self.prev_btn = prev_btn
 
         next_btn = QToolButton(self)
         next_btn.setText("次へ")
@@ -299,6 +300,7 @@ class PdfSearchBar(QFrame):
         next_btn.setToolTip("次の候補へ移動 (Enter)")
         next_btn.clicked.connect(self.nextRequested.emit)
         layout.addWidget(next_btn)
+        self.next_btn = next_btn
 
         self.matches_menu = QMenu(self)
         self.matches_list_btn = QToolButton(self)
@@ -350,6 +352,7 @@ class PdfSearchBar(QFrame):
         close_btn.setToolTip("検索バーを閉じる (Esc)")
         close_btn.clicked.connect(self.closeRequested.emit)
         layout.addWidget(close_btn)
+        self.close_btn = close_btn
 
         self.hide()
 
@@ -399,6 +402,7 @@ class PdfTextSelectionBar(QFrame):
     underlineRequested = pyqtSignal()
     strikeRequested = pyqtSignal()
     redactRequested = pyqtSignal(str)
+    deleteRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -409,6 +413,7 @@ class PdfTextSelectionBar(QFrame):
             "QFrame#pdfTextSelectionBar QToolButton { background-color: transparent; border: 1px solid transparent; "
             "border-radius: 4px; color: #1B2430; font-size: 8.1pt; font-weight: bold; padding: 3px 6px; min-height: 20px; }"
             "QFrame#pdfTextSelectionBar QToolButton:hover { background-color: #E8F1FA; border-color: #8FB5DE; color: #005FB8; }"
+            "QFrame#pdfTextSelectionBar QToolButton:disabled { color: #9AA5B1; background-color: transparent; border-color: transparent; }"
             "QFrame#pdfTextSelectionBar QToolButton::menu-indicator { image: none; width: 0px; }"
         )
         hl = QHBoxLayout(self)
@@ -418,7 +423,7 @@ class PdfTextSelectionBar(QFrame):
         def _mk(text, icon_name, color, tip, slot):
             b = QToolButton(self)
             b.setText(text)
-            b.setIcon(get_svg_icon(icon_name, color=color, size=13))
+            b.setIcon(get_svg_icon(icon_name, color=color, disabled_color="#B4BDC7", size=13))
             b.setIconSize(QSize(13, 13))
             b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             b.setToolTip(tip)
@@ -427,10 +432,10 @@ class PdfTextSelectionBar(QFrame):
             hl.addWidget(b)
             return b
 
-        _mk("コピー", "copy", "#005FB8", "選択文字をコピー (Ctrl+C)", self.copyRequested.emit)
-        _mk("マーカー", "highlighter", "#B7791F", "選択箇所へ蛍光マーカーを引く", self.markerRequested.emit)
-        _mk("下線", "underline", "#1E88E5", "選択箇所へ下線を引く", self.underlineRequested.emit)
-        _mk("取消線", "strikethrough", "#C62828", "選択箇所へ取り消し線を引く", self.strikeRequested.emit)
+        self.copy_btn = _mk("コピー", "copy", "#005FB8", "選択文字をコピー (Ctrl+C)", self.copyRequested.emit)
+        self.marker_btn = _mk("マーカー", "highlighter", "#B7791F", "選択箇所へ蛍光マーカーを引く", self.markerRequested.emit)
+        self.underline_btn = _mk("下線", "underline", "#1E88E5", "選択箇所へ下線を引く", self.underlineRequested.emit)
+        self.strike_btn = _mk("取消線", "strikethrough", "#C62828", "選択箇所へ取り消し線を引く", self.strikeRequested.emit)
 
         redact_menu = QMenu(self)
         a_mos = QAction("モザイクで目隠し", self)
@@ -453,8 +458,36 @@ class PdfTextSelectionBar(QFrame):
         redact_btn.setToolTip("選択箇所をモザイク・黒塗り・白塗りで目隠し")
         redact_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         hl.addWidget(redact_btn)
+        self.redact_btn = redact_btn
+
+        sep = QFrame(self)
+        sep.setFrameShape(QFrame.Shape.VLine)
+        sep.setFixedWidth(1)
+        sep.setFixedHeight(18)
+        sep.setStyleSheet("background-color: #D8E0EA; border: none; margin: 0px 2px;")
+        hl.addWidget(sep)
+
+        self.delete_btn = _mk(
+            "削除",
+            "trash",
+            "#C62828",
+            "この選択範囲に削除できるマーカー・下線・取消線・目隠しはありません",
+            self.deleteRequested.emit,
+        )
+        self.delete_btn.setEnabled(False)
+        self.delete_btn.setCursor(Qt.CursorShape.ArrowCursor)
 
         self.hide()
+
+    def set_delete_state(self, count, detail_text=""):
+        enabled = int(count) > 0
+        self.delete_btn.setEnabled(enabled)
+        self.delete_btn.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+        if enabled:
+            detail = detail_text or f"{count} 件"
+            self.delete_btn.setToolTip(f"選択箇所の注釈を削除（{detail} / Delete）")
+        else:
+            self.delete_btn.setToolTip("この選択範囲に削除できるマーカー・下線・取消線・目隠しはありません")
 
     def show_near_rect(self, anchor_rect):
         parent = self.parentWidget()
@@ -464,12 +497,12 @@ class PdfTextSelectionBar(QFrame):
         self.adjustSize()
         bw, bh = self.width(), self.height()
         pw, ph = parent.width(), parent.height()
-        x = int(round(anchor_rect.center().x() - bw * 0.5))
+        x = round(anchor_rect.center().x() - bw * 0.5)
         x = max(8, min(max(8, pw - bw - 8), x))
         # 上側に余裕があれば選択文字の真上、なければ真下へ配置して文字を隠さない
-        y = int(round(anchor_rect.top() - bh - 10))
+        y = round(anchor_rect.top() - bh - 10)
         if y < 8:
-            y = int(round(anchor_rect.bottom() + 10))
+            y = round(anchor_rect.bottom() + 10)
         if y + bh > ph - 8:
             y = max(8, ph - bh - 8)
         self.move(x, y)

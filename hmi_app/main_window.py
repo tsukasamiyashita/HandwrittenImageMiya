@@ -4,8 +4,8 @@ import os
 import time
 from PyQt6.QtCore import QRect, QSize, QTimer, Qt
 from PyQt6.QtGui import QAction, QActionGroup, QDoubleValidator, QGuiApplication, QIcon, QKeySequence
-from PyQt6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QStatusBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget
-from hmi_app.constants import ALLOWED_PDF_NAV_WHEEL_MODES, APP_NAME, LINE_OPTIONS, SETTINGS_FILENAME, SHAPE_OPTIONS, STAMP_PRESETS
+from PyQt6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QSizePolicy, QStatusBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget
+from hmi_app.constants import ALLOWED_PDF_NAV_WHEEL_MODES, APP_NAME, LINE_OPTIONS, PDF_TEXT_ANNO_KINDS, PDF_TEXT_ANNO_LABELS, SETTINGS_FILENAME, SHAPE_OPTIONS, STAMP_PRESETS
 from hmi_app.helpers import _is_qt_alive, _normalize_recent_files, create_progress_dialog, resource_path
 from hmi_app.icons import get_svg_icon
 from hmi_app.items import (
@@ -26,7 +26,25 @@ from hmi_app.items import (
     NumberStampItem,
     SpotlightItem,
 )
-from hmi_app.dialogs import AboutDialog, CropActionBar, HelpCenterDialog, PageThumbnailPanel, ToastBanner
+from hmi_app.dialogs import AboutDialog, CropActionBar, HelpCenterDialog, PageThumbnailPanel, ToastBanner, UiFontScaleDialog
+from hmi_app.theme import (
+    UI_FONT_SCALE_MAX,
+    UI_FONT_SCALE_MIN,
+    UI_FONT_SCALE_PRESETS,
+    apply_ui_font_scale_to_app,
+    clamp_ui_font_scale_pct,
+    get_ui_font_scale_pct,
+    scale_qss_fonts,
+    scale_ui_pt,
+)
+from hmi_app.toolbar_help import (
+    attach_lineedit_help_menu,
+    attach_toolbar_help,
+    get_fill_mode_tip,
+    get_line_option_tip,
+    get_shape_option_tip,
+    install_container_help_proxy,
+)
 from hmi_app.v31_backup import clear_autosave_snapshot, has_autosave_snapshot, load_autosave_snapshot, save_autosave_snapshot
 from hmi_app.v31_panels import AnnotationListPanel
 from hmi_app.v31_pdf_extras import PdfSearchBar, PdfTextSelectionBar, search_pdf_matches
@@ -43,7 +61,7 @@ from hmi_app.window_settings import SettingsMixin
 class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintMixin, SettingsMixin, QMainWindow):
     TOOL_HINTS = {
         "select": "クリックで選択・移動 / ダブルクリックで文字編集 / 複数選択→右クリックまたは「操作メニュー」で整列 / 上部緑丸で回転",
-        "pdf_text_select": "PDF上の文字をドラッグ選択（ダブルクリックで単語・Ctrl+Aで全選択）→ Ctrl+C でコピー / 右クリックまたはEscで選択に戻る",
+        "pdf_text_select": "PDF上の文字をドラッグ選択（ダブルクリックで単語・Ctrl+Aで全選択）→ バーからコピー・マーカー・下線・取消線・目隠し・削除（Delete可）/ 右クリックまたはEscで選択に戻る",
         "line": "ドラッグで描画 / Shiftで水平・垂直・45°固定 / カーブ・折れ線矢印は選択後に中央オレンジ丸で変形 / 右クリックで選択に戻る",
         "shape": "ドラッグで描画（連番・定型スタンプはクリック配置）/ Shiftで正方形・正円 / ルーペは水色丸で引き出し拡大 / 右クリックで選択に戻る",
         "text": "左クリックで文字を配置（そのままクリック位置に連続追加可 / 右クリックまたはEscキーで選択に戻る）",
@@ -83,10 +101,10 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self._pdf_search_index = -1
 
         saved_geo = self._app_settings.get("window_geometry")
-        saved_max = bool(self._app_settings.get("window_maximized", False))
+        # ツールバー拡大設定時や前回非最大化終了時も含め、起動時は常に最大化して画面いっぱいに表示する
         self._startup_should_maximize = True
         if saved_geo is not None:
-            self._startup_should_maximize = saved_max
+            # 元のサイズへ戻した際の位置・サイズと、最大化先のモニターだけ復元しておく
             self._restore_window_geometry_if_visible(saved_geo)
 
         # タブ間共有の注釈オブジェクトクリップボード
@@ -214,6 +232,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         )
         add_tab_btn.clicked.connect(lambda: self.new_empty_tab(switch=True))
         corner_layout.addWidget(add_tab_btn)
+        self._tab_corner_widget = corner_widget
+        self._add_tab_btn = add_tab_btn
 
         self.doc_tabs.setCornerWidget(corner_widget, Qt.Corner.TopRightCorner)
 
@@ -252,6 +272,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.pdf_sel_bar.underlineRequested.connect(lambda: self.annotate_pdf_text_selection("underline"))
         self.pdf_sel_bar.strikeRequested.connect(lambda: self.annotate_pdf_text_selection("strike"))
         self.pdf_sel_bar.redactRequested.connect(lambda m: self.annotate_pdf_text_selection("redact", mode=m))
+        self.pdf_sel_bar.deleteRequested.connect(self.delete_pdf_text_selection_annotations)
 
         self.doc_tabs.currentChanged.connect(self._on_tab_changed)
         self.doc_tabs.tabCloseRequested.connect(self.close_tab)
@@ -290,6 +311,10 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.init_menubar()
         self.init_toolbar()
         self.init_statusbar()
+        self._applied_ui_font_scale_pct = get_ui_font_scale_pct()
+        init_scale_pct = clamp_ui_font_scale_pct(self._app_settings.get("ui_font_scale_pct", 100))
+        if init_scale_pct != self._applied_ui_font_scale_pct:
+            self.apply_ui_font_scale_pct(init_scale_pct, mark_dirty=False)
 
         self._apply_scene_settings(self.scene, self._app_settings)
         self._sync_toolbar_from_active_scene()
@@ -390,6 +415,10 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
     def _overwrite_protected(self, value):
         if self._active_doc_tab is not None:
             self._active_doc_tab.overwrite_protected = bool(value)
+    def showEvent(self, event):
+        super().showEvent(event)
+        if hasattr(self, "toolbar_help_hint_btn") and _is_qt_alive(self.toolbar_help_hint_btn):
+            self._sync_menubar_corner_width()
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if self.toast.isVisible():
@@ -398,6 +427,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             self.crop_bar.reposition()
         if hasattr(self, "pdf_sel_bar") and _is_qt_alive(self.pdf_sel_bar) and self.pdf_sel_bar.isVisible() and _is_qt_alive(self.scene):
             self.scene._emit_pdf_selection_state()
+        if hasattr(self, "toolbar_help_hint_btn") and _is_qt_alive(self.toolbar_help_hint_btn):
+            self._sync_menubar_corner_width()
     def keyPressEvent(self, event):
         """テキスト入力中でなければ1キーでツールや太さを瞬時に切り替える"""
         if not self._is_text_input_focused():
@@ -1055,6 +1086,38 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.page_nav_menu = self._build_page_nav_menu(self)
         view_menu.addMenu(self.page_nav_menu)
 
+        # ツールバー・各説明文の文字サイズ調整サブメニュー
+        ui_font_menu = view_menu.addMenu("文字サイズ（ツールバー・説明文）")
+        ui_font_menu.setIcon(get_svg_icon("type", size=14))
+        self.ui_font_menu = ui_font_menu
+        self.ui_font_scale_actions = {}
+        ui_font_group = QActionGroup(self)
+        ui_font_group.setExclusive(True)
+        for pct in UI_FONT_SCALE_PRESETS:
+            lbl = f"標準 ({pct}%)" if pct == 100 else f"{pct}%"
+            act = QAction(lbl, self)
+            act.setCheckable(True)
+            act.setChecked(pct == get_ui_font_scale_pct())
+            act.triggered.connect(lambda _c=False, v=pct: self.apply_ui_font_scale_pct(v, mark_dirty=True, notify=True))
+            ui_font_group.addAction(act)
+            ui_font_menu.addAction(act)
+            self.ui_font_scale_actions[pct] = act
+        ui_font_menu.addSeparator()
+        act_ui_bigger = QAction("文字を大きく (+10%)", self)
+        act_ui_bigger.triggered.connect(lambda: self.apply_ui_font_scale_pct(get_ui_font_scale_pct() + 10, mark_dirty=True, notify=True))
+        ui_font_menu.addAction(act_ui_bigger)
+        act_ui_smaller = QAction("文字を小さく (-10%)", self)
+        act_ui_smaller.triggered.connect(lambda: self.apply_ui_font_scale_pct(get_ui_font_scale_pct() - 10, mark_dirty=True, notify=True))
+        ui_font_menu.addAction(act_ui_smaller)
+        act_ui_reset = QAction("標準サイズに戻す (100%)", self)
+        act_ui_reset.triggered.connect(lambda: self.apply_ui_font_scale_pct(100, mark_dirty=True, notify=True))
+        ui_font_menu.addAction(act_ui_reset)
+        ui_font_menu.addSeparator()
+        act_ui_custom = QAction("スライダーで細かく調整...", self)
+        act_ui_custom.setIcon(get_svg_icon("edit_sliders", size=14))
+        act_ui_custom.triggered.connect(self.open_ui_font_scale_dialog)
+        ui_font_menu.addAction(act_ui_custom)
+
         view_menu.addSeparator()
 
         next_tab_act = QAction("次のタブへ切り替え", self)
@@ -1105,10 +1168,180 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         version_action.setIcon(get_svg_icon("info", size=14))
         version_action.triggered.connect(self.show_version_info)
         help_menu.addAction(version_action)
-    def show_help_center(self, initial_tab=0):
+    def show_help_center(self, initial_tab=0, initial_query=""):
         """検索対応・タブ切替式の統合ヘルプセンターを開く"""
-        dialog = HelpCenterDialog(self, initial_tab=initial_tab)
+        dialog = HelpCenterDialog(
+            self,
+            initial_tab=initial_tab,
+            initial_query=initial_query,
+            on_font_scale_changed=lambda v: self.apply_ui_font_scale_pct(v, mark_dirty=True, notify=False),
+        )
         dialog.exec()
+
+    def open_ui_font_scale_dialog(self):
+        """ツールバー・各説明文・メニューの文字サイズをスライダーで調整する"""
+        prev_pct = get_ui_font_scale_pct()
+        dlg = UiFontScaleDialog(
+            self,
+            current_pct=prev_pct,
+            on_preview_cb=lambda v: self.apply_ui_font_scale_pct(v, mark_dirty=False, notify=False),
+        )
+        if dlg.exec() == UiFontScaleDialog.DialogCode.Accepted:
+            chosen = dlg.get_scale_pct()
+            self.apply_ui_font_scale_pct(chosen, mark_dirty=(chosen != prev_pct), notify=True)
+        else:
+            self.apply_ui_font_scale_pct(prev_pct, mark_dirty=False, notify=False)
+
+    def _refresh_quick_hint_bar_fonts(self, scale):
+        labels = getattr(self, "_hint_item_labels", None)
+        if not labels:
+            return
+        fs = scale_ui_pt(7.8)
+        for lbl, key_label, desc in labels:
+            if _is_qt_alive(lbl):
+                lbl.setText(
+                    f"<span style='background-color: #FFFFFF; border: 1px solid #C8D0DA; "
+                    f"color: #2C3E50; padding: 0px 4px; font-size: {fs:g}pt; font-weight: bold;'>{key_label}</span>"
+                    f"<span style='color: #5C6672; font-size: {fs:g}pt;'> {desc}</span>"
+                )
+        if _is_qt_alive(getattr(self, "quick_hint_bar", None)):
+            self.quick_hint_bar.setFixedHeight(max(20, int(round(20 * max(0.95, scale)))))
+
+    def apply_ui_font_scale_pct(self, pct, *, mark_dirty=True, notify=False):
+        """ツールバー・メニュー・各説明文・パネル・ツールチップの文字サイズ倍率を一括適用する"""
+        pct = clamp_ui_font_scale_pct(pct)
+        if pct == getattr(self, "_applied_ui_font_scale_pct", 100) and pct == get_ui_font_scale_pct():
+            if mark_dirty:
+                self._update_app_settings({"ui_font_scale_pct": int(pct)})
+            elif hasattr(self, "_app_settings") and isinstance(self._app_settings, dict):
+                self._app_settings["ui_font_scale_pct"] = int(pct)
+            if notify:
+                self.show_toast(f"文字サイズは既に {pct}% です", 1800)
+            return
+
+        scale = pct / 100.0
+        w_mult = max(1.0, scale)
+
+        app = QApplication.instance()
+        if app is not None:
+            apply_ui_font_scale_to_app(app, pct)
+        self._applied_ui_font_scale_pct = pct
+
+        # コンボボックスおよび動的再スタイル対象をスキップし、二重再適用による無駄を省く
+        skip_widgets = {
+            getattr(self, "line_combo", None),
+            getattr(self, "shape_combo", None),
+            getattr(self, "fill_combo", None),
+            getattr(self, "width_combo", None),
+            getattr(self, "font_size_combo", None),
+            getattr(self, "toolbar_save_settings_btn", None),
+            getattr(self, "status_save_settings_btn", None),
+            getattr(self, "overwrite_protect_btn", None),
+            getattr(self, "status_overwrite_btn", None),
+            getattr(self, "_ctx_pen_btn", None),
+            getattr(self, "_ctx_text_btn", None),
+            getattr(self, "_ctx_brush_btn", None),
+            getattr(self, "_ctx_fill_lbl", None),
+            getattr(self, "_ctx_width_lbl", None),
+            getattr(self, "_ctx_size_lbl", None),
+        }
+        for w in [self, *self.findChildren(QWidget)]:
+            if not _is_qt_alive(w) or w in skip_widgets:
+                continue
+            base_qss = w.property("_hmi_base_qss")
+            if base_qss is None:
+                cur_qss = w.styleSheet()
+                if cur_qss and "font-size:" in cur_qss.lower():
+                    w.setProperty("_hmi_base_qss", cur_qss)
+                    base_qss = cur_qss
+            if isinstance(base_qss, str) and base_qss:
+                target_qss = scale_qss_fonts(base_qss, pct)
+                if w.styleSheet() != target_qss:
+                    w.setStyleSheet(target_qss)
+
+        # ツールバーコンボボックスの幅と文字サイズを見切れなく同期
+        combo_specs = (
+            ("line_combo", 68, 78, 7.7, 11),
+            ("shape_combo", 58, 70, 7.7, 11),
+            ("fill_combo", 58, 66, 7.7, 11),
+            ("width_combo", 44, 48, 7.9, 12),
+            ("font_size_combo", 44, 48, 7.9, 12),
+        )
+        for attr, min_w, max_w, base_pt, dd_w in combo_specs:
+            cb = getattr(self, attr, None)
+            if _is_qt_alive(cb):
+                mw = int(round(min_w * w_mult))
+                xw = int(round(max_w * w_mult))
+                dw = max(dd_w, int(round(dd_w * min(1.3, w_mult))))
+                cb.setStyleSheet(
+                    f"QComboBox {{ min-width: {mw}px; max-width: {xw}px; font-size: {scale_ui_pt(base_pt, pct):g}pt; padding: 1px 2px; }}"
+                    f"QComboBox::drop-down {{ width: {dw}px; }}"
+                )
+
+        # 色ボタンの最小幅と上下トグルボタンサイズ・パネル幅・アイコンサイズを同期
+        for attr, base_w in (("_ctx_pen_btn", 64), ("_ctx_text_btn", 56), ("_ctx_brush_btn", 64)):
+            btn = getattr(self, attr, None)
+            if _is_qt_alive(btn):
+                btn.setMinimumWidth(int(round(base_w * w_mult)))
+        sw = max(16, int(round(16 * min(1.3, w_mult))))
+        sh = max(11, int(round(11 * max(0.95, scale))))
+        for attr in ("width_up_btn", "width_down_btn", "font_size_up_btn", "font_size_down_btn"):
+            sb = getattr(self, attr, None)
+            if _is_qt_alive(sb):
+                sb.setFixedSize(sw, sh)
+
+        tb1 = getattr(self, "_toolbar1", None)
+        if _is_qt_alive(tb1):
+            is1 = max(12, int(round(13 * min(1.35, max(0.92, scale)))))
+            tb1.setIconSize(QSize(is1, is1))
+        tb2 = getattr(self, "_toolbar2", None)
+        if _is_qt_alive(tb2):
+            is2 = max(11, int(round(12 * min(1.35, max(0.92, scale)))))
+            tb2.setIconSize(QSize(is2, is2))
+
+        if _is_qt_alive(getattr(self, "thumbnail_panel", None)):
+            self.thumbnail_panel.setFixedWidth(int(round(138 * w_mult)))
+        if _is_qt_alive(getattr(self, "annotation_panel", None)):
+            self.annotation_panel.setFixedWidth(int(round(240 * w_mult)))
+        if _is_qt_alive(getattr(self, "pdf_search_bar", None)) and _is_qt_alive(getattr(self.pdf_search_bar, "edit", None)):
+            self.pdf_search_bar.edit.setFixedWidth(int(round(220 * w_mult)))
+
+        self._refresh_quick_hint_bar_fonts(scale)
+
+        # メニューチェック状態同期
+        for p, act in getattr(self, "ui_font_scale_actions", {}).items():
+            if _is_qt_alive(act):
+                act.blockSignals(True)
+                act.setChecked(p == pct)
+                act.blockSignals(False)
+
+        # ツールバー直上の文字サイズクイック切替UIを同期
+        pct_btn = getattr(self, "mb_ui_font_pct_btn", None)
+        if _is_qt_alive(pct_btn):
+            pct_btn.setText(f"{pct}% ▾")
+        down_btn = getattr(self, "mb_ui_font_down_btn", None)
+        if _is_qt_alive(down_btn):
+            down_btn.setEnabled(pct > UI_FONT_SCALE_MIN)
+        up_btn = getattr(self, "mb_ui_font_up_btn", None)
+        if _is_qt_alive(up_btn):
+            up_btn.setEnabled(pct < UI_FONT_SCALE_MAX)
+
+        # 動的スタイルボタンを再同期
+        if hasattr(self, "_update_save_settings_button_ui"):
+            self._update_save_settings_button_ui()
+        if hasattr(self, "_sync_overwrite_protect_ui"):
+            self._sync_overwrite_protect_ui()
+        if hasattr(self, "_update_context_toolbar"):
+            self._update_context_toolbar()
+        if hasattr(self, "_sync_menubar_corner_width"):
+            self._sync_menubar_corner_width()
+
+        if mark_dirty:
+            self._update_app_settings({"ui_font_scale_pct": int(pct)})
+        elif hasattr(self, "_app_settings") and isinstance(self._app_settings, dict):
+            self._app_settings["ui_font_scale_pct"] = int(pct)
+        if notify:
+            self.show_toast(f"文字サイズを {pct}% に変更しました（次回起動時も使うには「設定保存」）", 2400)
     def show_shortcuts_dialog(self):
         """統合ヘルプセンターのショートカット一覧タブを開く"""
         self.show_help_center(2)
@@ -1147,10 +1380,154 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             mb_layout.addWidget(b)
             return b
 
-        _add_mb_btn("", "表示を縮小 (Ctrl+- / Ctrl+ホイール下)", self.zoom_out, icon_name="zoom_out")
-        _add_mb_btn("", "表示を拡大 (Ctrl++ / Ctrl+ホイール上)", self.zoom_in, icon_name="zoom_in")
-        _add_mb_btn("100%", "等倍(100%)表示に戻す (Ctrl+0)", self.zoom_reset)
-        _add_mb_btn("全体", "画面サイズに合わせて全体を表示 (Ctrl+9)", self.fit_to_view)
+        # ツールバー直上に常時表示する右クリック説明の案内バッジ（高さを増やさず空きスペースを活用）
+        self.toolbar_help_hint_btn = QToolButton(mb_corner)
+        self.toolbar_help_hint_btn.setText("各アイコンを右クリックで説明")
+        self.toolbar_help_hint_btn.setIcon(get_svg_icon("info", color="#005FB8", size=12))
+        self.toolbar_help_hint_btn.setIconSize(QSize(12, 12))
+        self.toolbar_help_hint_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.toolbar_help_hint_btn.setToolTip(
+            "ツールバー（グレー表示で押せないボタン含む）・タブバー右端・ステータスバーの各アイコンを右クリックすると、使い方の説明メニューが開きます"
+        )
+        self.toolbar_help_hint_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toolbar_help_hint_btn.setStyleSheet(
+            "QToolButton { background-color: #EAF3FC; border: 1px solid #B8D4F0; border-radius: 9px; "
+            "color: #0E4278; font-size: 7.7pt; font-weight: bold; padding: 0px 8px; min-height: 17px; margin-right: 4px; }"
+            "QToolButton:hover { background-color: #DCEBFA; border-color: #6FA8DC; color: #004E98; }"
+            "QToolButton:pressed { background-color: #CCE0F5; }"
+        )
+        self.toolbar_help_hint_btn.clicked.connect(
+            lambda: self.show_toast(
+                "各アイコン（グレー表示のボタンやタブバー・ステータスバー含む）を右クリックすると、使い方の説明メニューが開きます",
+                3600,
+            )
+        )
+        mb_layout.addWidget(self.toolbar_help_hint_btn)
+
+        mb_sep_hint = QFrame(mb_corner)
+        mb_sep_hint.setFrameShape(QFrame.Shape.VLine)
+        mb_sep_hint.setStyleSheet("color: #DCE3EC;")
+        mb_sep_hint.setFixedHeight(15)
+        mb_layout.addWidget(mb_sep_hint)
+        self._mb_sep_hint = mb_sep_hint
+
+        # グループ1（淡緑枠）: ツールバー・メニュー・説明文の文字サイズ
+        ui_font_box = QFrame(mb_corner)
+        ui_font_box.setObjectName("mbUiFontBox")
+        ui_font_box.setStyleSheet(
+            "QFrame#mbUiFontBox { background-color: #F1F8F4; border: 1px solid #B7DCC5; "
+            "border-radius: 5px; margin-right: 4px; }"
+        )
+        uf_layout = QHBoxLayout(ui_font_box)
+        uf_layout.setContentsMargins(5, 1, 3, 1)
+        uf_layout.setSpacing(2)
+
+        self._mb_ui_font_ico_lbl = QLabel(ui_font_box)
+        self._mb_ui_font_ico_lbl.setPixmap(get_svg_icon("type", color="#1F5F3B", size=11).pixmap(11, 11))
+        self._mb_ui_font_ico_lbl.setStyleSheet("border: none; background: transparent;")
+        uf_layout.addWidget(self._mb_ui_font_ico_lbl)
+
+        self._mb_ui_font_lbl = QLabel("ボタン・説明", ui_font_box)
+        self._mb_ui_font_lbl.setToolTip("ツールバー・メニュー・説明文の文字サイズ（開いている画像やPDFの倍率は変わりません）")
+        self._mb_ui_font_lbl.setStyleSheet(
+            "color: #1F5F3B; font-size: 7.7pt; font-weight: bold; padding-right: 2px; border: none; background: transparent;"
+        )
+        uf_layout.addWidget(self._mb_ui_font_lbl)
+
+        step_btn_qss = (
+            "QToolButton { background-color: #FFFFFF; border: 1px solid #B7DCC5; border-radius: 3px; "
+            "color: #1F5F3B; font-size: 8.0pt; font-weight: bold; padding: 0px 3px; min-height: 15px; min-width: 17px; }"
+            "QToolButton:hover { background-color: #E2F2E8; border-color: #2E7D32; color: #164B2C; }"
+            "QToolButton:pressed { background-color: #CFE9D9; }"
+            "QToolButton:disabled { background-color: #F4F7F5; color: #9DB2A5; border-color: #D5E5DB; }"
+        )
+        self.mb_ui_font_down_btn = QToolButton(ui_font_box)
+        self.mb_ui_font_down_btn.setText("－")
+        self.mb_ui_font_down_btn.setToolTip("【ボタン・説明】ツールバーや説明文の文字を小さくする (-10%)")
+        self.mb_ui_font_down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mb_ui_font_down_btn.setStyleSheet(step_btn_qss)
+        self.mb_ui_font_down_btn.clicked.connect(
+            lambda: self.apply_ui_font_scale_pct(get_ui_font_scale_pct() - 10, mark_dirty=True, notify=True)
+        )
+        uf_layout.addWidget(self.mb_ui_font_down_btn)
+
+        self.mb_ui_font_pct_btn = QToolButton(ui_font_box)
+        self.mb_ui_font_pct_btn.setText(f"{get_ui_font_scale_pct()}% ▾")
+        self.mb_ui_font_pct_btn.setToolTip("【ボタン・説明】クリックしてプリセット（85%〜150%）やスライダー調整画面を開く")
+        self.mb_ui_font_pct_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.mb_ui_font_pct_btn.setMenu(self.ui_font_menu)
+        self.mb_ui_font_pct_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mb_ui_font_pct_btn.setStyleSheet(
+            "QToolButton { background-color: #FFFFFF; border: 1px solid #B7DCC5; border-radius: 3px; "
+            "color: #1F5F3B; font-size: 7.8pt; font-weight: bold; padding: 0px 4px; min-height: 15px; }"
+            "QToolButton:hover { background-color: #E2F2E8; border-color: #2E7D32; color: #164B2C; }"
+            "QToolButton:pressed { background-color: #CFE9D9; }"
+            "QToolButton::menu-indicator { image: none; width: 0px; }"
+        )
+        uf_layout.addWidget(self.mb_ui_font_pct_btn)
+
+        self.mb_ui_font_up_btn = QToolButton(ui_font_box)
+        self.mb_ui_font_up_btn.setText("＋")
+        self.mb_ui_font_up_btn.setToolTip("【ボタン・説明】ツールバーや説明文の文字を大きくする (+10%)")
+        self.mb_ui_font_up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mb_ui_font_up_btn.setStyleSheet(step_btn_qss)
+        self.mb_ui_font_up_btn.clicked.connect(
+            lambda: self.apply_ui_font_scale_pct(get_ui_font_scale_pct() + 10, mark_dirty=True, notify=True)
+        )
+        uf_layout.addWidget(self.mb_ui_font_up_btn)
+
+        mb_layout.addWidget(ui_font_box)
+        self._mb_ui_font_box = ui_font_box
+
+        # グループ2（淡グレー枠）: 開いている画像・PDFファイルの表示倍率（拡大・縮小）
+        zoom_box = QFrame(mb_corner)
+        zoom_box.setObjectName("mbZoomBox")
+        zoom_box.setStyleSheet(
+            "QFrame#mbZoomBox { background-color: #F4F6F9; border: 1px solid #CBD5E1; border-radius: 5px; }"
+        )
+        zm_layout = QHBoxLayout(zoom_box)
+        zm_layout.setContentsMargins(5, 1, 3, 1)
+        zm_layout.setSpacing(1)
+
+        self._mb_zoom_ico_lbl = QLabel(zoom_box)
+        self._mb_zoom_ico_lbl.setPixmap(get_svg_icon("image_plus", color="#163B65", size=11).pixmap(11, 11))
+        self._mb_zoom_ico_lbl.setStyleSheet("border: none; background: transparent;")
+        zm_layout.addWidget(self._mb_zoom_ico_lbl)
+
+        self._mb_zoom_lbl = QLabel("画像・PDF", zoom_box)
+        self._mb_zoom_lbl.setToolTip("開いている画像やPDFファイル自体の表示倍率（拡大・縮小）")
+        self._mb_zoom_lbl.setStyleSheet(
+            "color: #163B65; font-size: 7.7pt; font-weight: bold; padding-right: 2px; border: none; background: transparent;"
+        )
+        zm_layout.addWidget(self._mb_zoom_lbl)
+
+        def _add_zoom_btn(text, tip, slot, icon_name=None):
+            b = QToolButton(zoom_box)
+            b.setText(text)
+            if icon_name:
+                b.setIcon(get_svg_icon(icon_name, color="#163B65", size=12))
+                b.setIconSize(QSize(12, 12))
+                if text:
+                    b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            b.setToolTip(tip)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QToolButton { background: transparent; padding: 0px 4px; font-size: 7.8pt; min-height: 15px; "
+                "border: 1px solid transparent; border-radius: 3px; color: #1B2430; }"
+                "QToolButton:hover { background-color: #E3EEF9; border-color: #B5CCE5; color: #005FB8; }"
+                "QToolButton:pressed { background-color: #D2E3F5; }"
+            )
+            b.clicked.connect(slot)
+            zm_layout.addWidget(b)
+            return b
+
+        btn_zoom_out = _add_zoom_btn("", "【画像・PDF】ファイルを縮小表示 (Ctrl+- / Ctrl+ホイール下)", self.zoom_out, icon_name="zoom_out")
+        btn_zoom_in = _add_zoom_btn("", "【画像・PDF】ファイルを拡大表示 (Ctrl++ / Ctrl+ホイール上)", self.zoom_in, icon_name="zoom_in")
+        btn_zoom_reset = _add_zoom_btn("100%", "【画像・PDF】ファイルを等倍(100%)表示に戻す (Ctrl+0)", self.zoom_reset)
+        btn_fit_view = _add_zoom_btn("全体", "【画像・PDF】ファイルを画面サイズに合わせて全体表示 (Ctrl+9)", self.fit_to_view)
+
+        mb_layout.addWidget(zoom_box)
+        self._mb_zoom_box = zoom_box
 
         mb_sep0 = QFrame(mb_corner)
         mb_sep0.setFrameShape(QFrame.Shape.VLine)
@@ -1251,6 +1628,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             "QToolButton { padding: 1px 2px; font-size: 8.0pt; min-height: 18px; }"
         )
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar1)
+        self._toolbar1 = toolbar1
 
         # 1. ファイル操作（メニューバーと同一QActionインスタンスを共有し、長い表示名のみ短縮）
         toolbar1.addAction(self.save_action)
@@ -1266,11 +1644,11 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.overwrite_protect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.overwrite_protect_btn.clicked.connect(self.toggle_overwrite_protection)
         toolbar1.addWidget(self.overwrite_protect_btn)
-        _add_compact_action_btn(toolbar1, self.save_as_action, "別名保存")
-        _add_compact_action_btn(toolbar1, self.save_as_resize_action, "容量変更")
-        _add_compact_action_btn(toolbar1, self.save_project_action, "プロジェクト")
-        _add_compact_action_btn(toolbar1, self.save_all_tabs_action, "まとめ")
-        _add_compact_action_btn(toolbar1, self.file_tools_action, "分割/結合")
+        btn_save_as = _add_compact_action_btn(toolbar1, self.save_as_action, "別名保存")
+        btn_save_as_resize = _add_compact_action_btn(toolbar1, self.save_as_resize_action, "容量変更")
+        btn_save_project = _add_compact_action_btn(toolbar1, self.save_project_action, "プロジェクト")
+        btn_save_all_tabs = _add_compact_action_btn(toolbar1, self.save_all_tabs_action, "まとめ")
+        btn_file_tools = _add_compact_action_btn(toolbar1, self.file_tools_action, "分割/結合")
         toolbar1.addAction(self.open_action)
 
         capture_toolbar_action = QAction("撮影", self)
@@ -1332,6 +1710,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             "QToolBar QLabel { font-size: 7.6pt; padding-left: 1px; padding-right: 0px; }"
         )
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar2)
+        self._toolbar2 = toolbar2
 
         self.tool_actions = {}
 
@@ -1614,6 +1993,255 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.tool_actions["eyedropper"] = act_eyedropper
 
         self._ctx_hint_lbl = None
+
+        # 全ツールバーアイコン・コントロールへ右クリック使い方説明メニューを接続
+        self._bind_toolbar_help_menus(
+            toolbar1,
+            toolbar2,
+            mb_buttons=(
+                (btn_zoom_out, "zoom_out", self.zoom_out),
+                (btn_zoom_in, "zoom_in", self.zoom_in),
+                (btn_zoom_reset, "zoom_reset", self.zoom_reset),
+                (btn_fit_view, "fit_to_view", self.fit_to_view),
+            ),
+            compact_buttons=(
+                (btn_save_as, "save_as", self.save_as_action),
+                (btn_save_as_resize, "save_as_resize", self.save_as_resize_action),
+                (btn_save_project, "save_project", self.save_project_action),
+                (btn_save_all_tabs, "save_all_tabs", self.save_all_tabs_action),
+                (btn_file_tools, "file_tools", self.file_tools_action),
+            ),
+            capture_toolbar_action=capture_toolbar_action,
+            copy_img_toolbar_action=copy_img_toolbar_action,
+            insert_img_action=act_insert_img,
+            width_stepper=width_stepper,
+            size_stepper=size_stepper,
+        )
+
+    def _bind_toolbar_help_menus(
+        self,
+        toolbar1,
+        toolbar2,
+        *,
+        mb_buttons,
+        compact_buttons,
+        capture_toolbar_action,
+        copy_img_toolbar_action,
+        insert_img_action,
+        width_stepper,
+        size_stepper,
+    ):
+        """メニューバー右端・ツールバー1段目/2段目の全ボタン・設定欄に右クリック説明メニューを紐づける"""
+        # メニューバー右端
+        attach_toolbar_help(
+            self.toolbar_help_hint_btn,
+            "toolbar_help_hint",
+            self,
+            action_label_fn=lambda: "案内の通知を表示",
+            action_slot=self.toolbar_help_hint_btn.click,
+            extra_actions=[("文字サイズを調整（ツールバー・説明文）...", "type", self.open_ui_font_scale_dialog)],
+        )
+        attach_toolbar_help(self._mb_ui_font_ico_lbl, "ui_font_scale", self, action_label_fn=lambda: "スライダーで調整...", action_slot=self.open_ui_font_scale_dialog)
+        attach_toolbar_help(self._mb_ui_font_lbl, "ui_font_scale", self, action_label_fn=lambda: "スライダーで調整...", action_slot=self.open_ui_font_scale_dialog)
+        attach_toolbar_help(self.mb_ui_font_down_btn, "ui_font_scale", self, action_label_fn=lambda: "文字を小さくする (-10%)", action_slot=self.mb_ui_font_down_btn.click)
+        attach_toolbar_help(self.mb_ui_font_pct_btn, "ui_font_scale", self, action_label_fn=lambda: "文字サイズ一覧を開く", action_slot=self.mb_ui_font_pct_btn.showMenu)
+        attach_toolbar_help(self.mb_ui_font_up_btn, "ui_font_scale", self, action_label_fn=lambda: "文字を大きくする (+10%)", action_slot=self.mb_ui_font_up_btn.click)
+        attach_toolbar_help(self._mb_zoom_ico_lbl, "zoom_group", self, action_label_fn=lambda: "全体表示に合わせる", action_slot=self.fit_to_view)
+        attach_toolbar_help(self._mb_zoom_lbl, "zoom_group", self, action_label_fn=lambda: "全体表示に合わせる", action_slot=self.fit_to_view)
+        for btn, key, slot in mb_buttons:
+            attach_toolbar_help(btn, key, self, action_slot=slot)
+        attach_toolbar_help(self.prev_page_btn, "prev_page", self, action_slot=self.prev_page_action.trigger, enabled_fn=self.prev_page_action.isEnabled)
+        attach_toolbar_help(self.page_jump_btn, "page_jump", self, action_slot=self.page_jump_action.trigger, enabled_fn=self.page_jump_action.isEnabled)
+        attach_toolbar_help(self.next_page_btn, "next_page", self, action_slot=self.next_page_action.trigger, enabled_fn=self.next_page_action.isEnabled)
+        attach_toolbar_help(self.page_nav_btn, "page_nav", self, action_label_fn=lambda: "移動方法メニューを開く", action_slot=self.page_nav_btn.showMenu)
+        attach_toolbar_help(self.toolbar_save_settings_btn, "save_settings", self, action_slot=lambda: self.save_app_settings(notify=True))
+
+        # 1段目ツールバー
+        attach_toolbar_help(toolbar1.widgetForAction(self.save_action), "save", self, action_slot=self.save_action.trigger, enabled_fn=self.save_action.isEnabled)
+        attach_toolbar_help(
+            self.overwrite_protect_btn,
+            "overwrite_protect",
+            self,
+            extra_tip_fn=lambda: f"現在のタブ状態: {'上書き禁止中' if self.overwrite_protect_btn.isChecked() else '上書き可'}",
+            action_label_fn=lambda: "上書き禁止を解除" if self.overwrite_protect_btn.isChecked() else "上書き禁止にする",
+            action_slot=self.toggle_overwrite_protection,
+        )
+        for btn, key, act in compact_buttons:
+            attach_toolbar_help(btn, key, self, action_slot=act.trigger, enabled_fn=act.isEnabled)
+        for act, key in (
+            (self.open_action, "open"),
+            (capture_toolbar_action, "capture"),
+            (copy_img_toolbar_action, "copy_image"),
+            (self.print_preview_action, "print"),
+            (self.undo_action, "undo"),
+            (self.redo_action, "redo"),
+            (self.copy_action, "copy"),
+            (self.cut_action, "cut"),
+            (self.paste_action, "paste"),
+            (self.delete_action, "delete"),
+        ):
+            attach_toolbar_help(toolbar1.widgetForAction(act), key, self, action_slot=act.trigger, enabled_fn=act.isEnabled)
+        attach_toolbar_help(self.edit_extra_btn, "edit_extra", self, action_label_fn=lambda: "編集メニューを開く", action_slot=self.edit_extra_btn.showMenu)
+
+        # 2段目ツールバー（描画ツール）
+        for tid, key in (
+            ("select", "select"),
+            ("pdf_text_select", "pdf_text_select"),
+            ("line", "line"),
+            ("shape", "shape"),
+            ("text", "text"),
+            ("callout", "callout"),
+            ("crop", "crop"),
+            ("margin", "margin"),
+            ("eraser", "eraser"),
+            ("eyedropper", "eyedropper"),
+        ):
+            act = self.tool_actions.get(tid)
+            if act is not None:
+                attach_toolbar_help(toolbar2.widgetForAction(act), key, self, action_slot=act.trigger, enabled_fn=act.isEnabled)
+        attach_toolbar_help(toolbar2.widgetForAction(insert_img_action), "insert_image", self, action_slot=insert_img_action.trigger, enabled_fn=insert_img_action.isEnabled)
+
+        # 線種・図形種コンボボックス（選択中の種類に応じた補足付き）
+        attach_toolbar_help(
+            self.line_combo,
+            "line_combo",
+            self,
+            extra_tip_fn=lambda: get_line_option_tip(
+                LINE_OPTIONS[self.line_combo.currentIndex()][1],
+                LINE_OPTIONS[self.line_combo.currentIndex()][0],
+            ) if 0 <= self.line_combo.currentIndex() < len(LINE_OPTIONS) else "",
+            action_label_fn=lambda: "線種リストを開く",
+            action_slot=self.line_combo.showPopup,
+        )
+        attach_toolbar_help(
+            self.shape_combo,
+            "shape_combo",
+            self,
+            extra_tip_fn=lambda: get_shape_option_tip(
+                SHAPE_OPTIONS[self.shape_combo.currentIndex()][1],
+                SHAPE_OPTIONS[self.shape_combo.currentIndex()][0],
+            ) if 0 <= self.shape_combo.currentIndex() < len(SHAPE_OPTIONS) else "",
+            action_label_fn=lambda: "図形リストを開く",
+            action_slot=self.shape_combo.showPopup,
+        )
+
+        # 色ボタン（現在ツールに合わせたボタン名をそのまま見出しに反映）
+        attach_toolbar_help(
+            self._ctx_pen_btn,
+            "pen_color",
+            self,
+            title_fn=lambda: self._ctx_pen_btn.text(),
+            action_label_fn=lambda: "色パレットを開く",
+            action_slot=lambda: self._show_color_popup("pen", self._ctx_pen_btn),
+        )
+        attach_toolbar_help(
+            self._ctx_text_btn,
+            "text_color",
+            self,
+            title_fn=lambda: self._ctx_text_btn.text(),
+            action_label_fn=lambda: "色パレットを開く",
+            action_slot=lambda: self._show_color_popup("text", self._ctx_text_btn),
+        )
+        attach_toolbar_help(
+            self._ctx_brush_btn,
+            "brush_color",
+            self,
+            title_fn=lambda: self._ctx_brush_btn.text(),
+            action_label_fn=lambda: "色パレットを開く",
+            action_slot=lambda: self._show_color_popup("brush", self._ctx_brush_btn),
+        )
+
+        # 塗りモード・太さ・文字サイズ
+        def _fill_tip():
+            return get_fill_mode_tip(self.fill_combo.currentIndex(), self.fill_combo.currentText())
+        attach_toolbar_help(self._ctx_fill_lbl, "fill_mode", self, extra_tip_fn=_fill_tip, action_label_fn=lambda: "塗りモード一覧を開く", action_slot=self.fill_combo.showPopup)
+        attach_toolbar_help(self.fill_combo, "fill_mode", self, extra_tip_fn=_fill_tip, action_label_fn=lambda: "塗りモード一覧を開く", action_slot=self.fill_combo.showPopup)
+
+        for w in (self._ctx_width_lbl, width_stepper, self.width_combo, self.width_up_btn, self.width_down_btn):
+            attach_toolbar_help(w, "pen_width", self, action_label_fn=lambda: "太さの一覧を開く", action_slot=self.width_combo.showPopup)
+        attach_lineedit_help_menu(
+            self.width_combo.lineEdit(), "pen_width", self,
+            action_label_fn=lambda: "太さの一覧を開く", action_slot=self.width_combo.showPopup,
+        )
+        for w in (self._ctx_size_lbl, size_stepper, self.font_size_combo, self.font_size_up_btn, self.font_size_down_btn):
+            attach_toolbar_help(w, "font_size", self, action_label_fn=lambda: "サイズの一覧を開く", action_slot=self.font_size_combo.showPopup)
+        attach_lineedit_help_menu(
+            self.font_size_combo.lineEdit(), "font_size", self,
+            action_label_fn=lambda: "サイズの一覧を開く", action_slot=self.font_size_combo.showPopup,
+        )
+
+        # タブバー右端
+        attach_toolbar_help(self.canvas_menu_btn, "canvas_menu", self, action_slot=self.show_canvas_context_menu_from_button)
+        attach_toolbar_help(self.tab_sort_btn, "tab_sort", self, action_label_fn=lambda: "並べ替えメニューを開く", action_slot=self.tab_sort_btn.showMenu)
+        attach_toolbar_help(self._add_tab_btn, "add_tab", self, action_slot=lambda: self.new_empty_tab(switch=True))
+
+        # クイックヒントバー
+        attach_toolbar_help(self._hint_help_btn, "hint_help", self, action_slot=lambda: self.show_help_center(2))
+        attach_toolbar_help(self._hint_close_btn, "hint_close", self, action_slot=lambda: self.toggle_quick_hint_bar(False))
+
+        # PDF検索バー
+        psb = self.pdf_search_bar
+        attach_toolbar_help(psb.prev_btn, "pdf_search_prev", self, action_slot=psb.prevRequested.emit)
+        attach_toolbar_help(psb.next_btn, "pdf_search_next", self, action_slot=psb.nextRequested.emit)
+        attach_toolbar_help(psb.matches_list_btn, "pdf_search_list", self, action_label_fn=lambda: "一覧を開く", action_slot=psb.matches_list_btn.showMenu)
+        attach_toolbar_help(psb.highlight_all_btn, "pdf_search_highlight_all", self, action_slot=psb.highlightAllRequested.emit)
+        attach_toolbar_help(psb.redact_all_btn, "pdf_search_redact_all", self, action_label_fn=lambda: "一括目隠しメニューを開く", action_slot=psb.redact_all_btn.showMenu)
+        attach_toolbar_help(psb.close_btn, "pdf_search_close", self, action_slot=psb.closeRequested.emit)
+
+        # PDF文字選択フローティングバー
+        psel = self.pdf_sel_bar
+        attach_toolbar_help(psel.copy_btn, "pdf_sel_copy", self, action_slot=psel.copyRequested.emit)
+        attach_toolbar_help(psel.marker_btn, "pdf_sel_marker", self, action_slot=psel.markerRequested.emit)
+        attach_toolbar_help(psel.underline_btn, "pdf_sel_underline", self, action_slot=psel.underlineRequested.emit)
+        attach_toolbar_help(psel.strike_btn, "pdf_sel_strike", self, action_slot=psel.strikeRequested.emit)
+        attach_toolbar_help(psel.redact_btn, "pdf_sel_redact", self, action_label_fn=lambda: "目隠しメニューを開く", action_slot=psel.redact_btn.showMenu)
+        attach_toolbar_help(psel.delete_btn, "pdf_sel_delete", self, action_slot=psel.deleteRequested.emit)
+
+        # 切り抜き確定バー・サムネイル／注釈一覧パネル
+        attach_toolbar_help(self.crop_bar.ok_btn, "crop_confirm", self, action_slot=self.crop_bar.confirmClicked.emit)
+        attach_toolbar_help(self.crop_bar.cancel_btn, "crop_cancel", self, action_slot=self.crop_bar.cancelClicked.emit)
+        attach_toolbar_help(self.thumbnail_panel.close_btn, "thumb_close", self, action_slot=self.thumbnail_panel.closeRequested.emit)
+        attach_toolbar_help(self.annotation_panel.refresh_btn, "anno_refresh", self, action_slot=lambda: self.refresh_annotation_panel(force=True))
+        attach_toolbar_help(self.annotation_panel.close_btn, "anno_close", self, action_slot=self.annotation_panel.closeRequested.emit)
+        attach_toolbar_help(self.annotation_panel.copy_btn, "anno_copy", self, action_slot=self.annotation_panel.copy_as_text)
+        attach_toolbar_help(self.annotation_panel.csv_btn, "anno_csv", self, action_slot=self.annotation_panel.export_as_csv)
+
+        # 無効状態（グレー表示）の子ボタンを右クリックした場合も親コンテナから説明メニューへ転送
+        for container in (
+            self._mb_corner,
+            self._mb_ui_font_box,
+            self._mb_zoom_box,
+            toolbar1,
+            toolbar2,
+            self._tab_corner_widget,
+            self.quick_hint_bar,
+            self.pdf_search_bar,
+            self.pdf_sel_bar,
+            self.crop_bar,
+            width_stepper,
+            size_stepper,
+            self.thumbnail_panel.header_frame,
+            self.annotation_panel.header_frame,
+            self.annotation_panel.footer_frame,
+        ):
+            install_container_help_proxy(container)
+
+    def _bind_statusbar_help_menus(self):
+        """ステータスバーの各ボタン・情報欄および無効ボタン転送に右クリック説明メニューを紐づける"""
+        attach_toolbar_help(
+            self.status_overwrite_btn,
+            "overwrite_protect",
+            self,
+            extra_tip_fn=lambda: f"現在のタブ状態: {'上書き禁止中' if self.status_overwrite_btn.isChecked() else '上書き可'}",
+            action_label_fn=lambda: "上書き禁止を解除" if self.status_overwrite_btn.isChecked() else "上書き禁止にする",
+            action_slot=self.toggle_overwrite_protection,
+        )
+        attach_toolbar_help(self.status_fit_btn, "fit_to_view", self, action_slot=self.fit_to_view)
+        attach_toolbar_help(self.status_save_settings_btn, "save_settings", self, action_slot=lambda: self.save_app_settings(notify=True))
+        attach_toolbar_help(self.status_zoom_label, "status_zoom", self, action_label_fn=lambda: "100%表示に戻す", action_slot=self.zoom_reset)
+        attach_toolbar_help(self.status_canvas_label, "status_canvas", self)
+        attach_toolbar_help(self.status_coords_label, "status_coords", self)
+        install_container_help_proxy(self.statusBar())
     def _build_quick_hint_bar(self, parent):
         """キャンバスの邪魔にならないコンパクトな操作ヒントバーを生成する"""
         bar = QFrame(parent)
@@ -1638,6 +2266,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             ("Ctrl+Z", "戻る"),
             ("Del", "削除"),
         ]
+        self._hint_item_labels = []
         for key_label, desc in hints:
             item_html = (
                 f"<span style='background-color: #FFFFFF; border: 1px solid #C8D0DA; "
@@ -1648,6 +2277,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             lbl.setTextFormat(Qt.TextFormat.RichText)
             lbl.setStyleSheet("background: transparent; border: none;")
             layout.addWidget(lbl)
+            self._hint_item_labels.append((lbl, key_label, desc))
 
         layout.addStretch(1)
 
@@ -1662,6 +2292,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         )
         help_btn.clicked.connect(lambda: self.show_help_center(2))
         layout.addWidget(help_btn)
+        self._hint_help_btn = help_btn
 
         close_btn = QToolButton(bar)
         close_btn.setText("×")
@@ -1674,7 +2305,9 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         )
         close_btn.clicked.connect(lambda: self.toggle_quick_hint_bar(False))
         layout.addWidget(close_btn)
+        self._hint_close_btn = close_btn
 
+        bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         bar.setFixedHeight(20)
         return bar
     def init_statusbar(self):
@@ -1688,6 +2321,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self._status_temp_timer.timeout.connect(self._restore_status_hint)
 
         self.status_hint_label = QLabel(self._status_base_hint)
+        self.status_hint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.status_hint_label.setMinimumWidth(80)
         self.status_hint_label.setStyleSheet("color: #333333; padding: 1px 5px;")
         sb.addWidget(self.status_hint_label, 1)
 
@@ -1731,6 +2366,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.status_save_settings_btn.clicked.connect(lambda: self.save_app_settings(notify=True))
         self._update_save_settings_button_ui()
         sb.addPermanentWidget(self.status_save_settings_btn)
+        self._bind_statusbar_help_menus()
     def _update_cursor_coords(self, scene_pos):
         if self.scene is not None and self.scene.bg_item is not None:
             pair = (round(scene_pos.x()), round(scene_pos.y()))
@@ -1799,18 +2435,62 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self._update_tab_title(self._active_doc_tab)
     def _sync_menubar_corner_width(self):
         """メニューバー右端コーナーの必要幅を再計算してボタン切れや省略(...)を防ぐ"""
+        if getattr(self, "_is_closing", False):
+            return
         mb_corner = getattr(self, "_mb_corner", None)
         if not _is_qt_alive(mb_corner):
             return
         mb_layout = mb_corner.layout()
         if mb_layout is None:
             return
+        for i in range(mb_layout.count()):
+            w = mb_layout.itemAt(i).widget()
+            if _is_qt_alive(w):
+                w.ensurePolished()
+                w.updateGeometry()
+        hint_btn = getattr(self, "toolbar_help_hint_btn", None)
+        hint_sep = getattr(self, "_mb_sep_hint", None)
+        uf_box = getattr(self, "_mb_ui_font_box", None)
+        if _is_qt_alive(hint_btn) and _is_qt_alive(hint_sep):
+            mb = self.menuBar()
+            mb.ensurePolished()
+            left_w = max(240, sum(mb.actionGeometry(a).width() for a in mb.actions()))
+            avail_w = max(0, self.width() - left_w - 28)
+            optional = {hint_btn, hint_sep}
+            if _is_qt_alive(uf_box):
+                optional.add(uf_box)
+            core_widgets = [
+                mb_layout.itemAt(i).widget()
+                for i in range(mb_layout.count())
+                if mb_layout.itemAt(i).widget() is not None
+                and mb_layout.itemAt(i).widget() not in optional
+                and not mb_layout.itemAt(i).widget().isHidden()
+            ]
+            core_w = (
+                sum(cw.sizeHint().width() for cw in core_widgets)
+                + max(0, len(core_widgets) - 1) * mb_layout.spacing()
+                + mb_layout.contentsMargins().left()
+                + mb_layout.contentsMargins().right()
+                + 8
+            )
+            uf_w = (uf_box.sizeHint().width() + mb_layout.spacing() + 4) if _is_qt_alive(uf_box) else 0
+            hint_w = hint_btn.sizeHint().width() + hint_sep.sizeHint().width() + mb_layout.spacing() * 2 + 8
+            # 文字サイズ操作を優先表示し、さらに余裕があれば案内バッジも表示
+            want_uf = (not _is_qt_alive(uf_box)) or ((core_w + uf_w) <= avail_w)
+            want_hint = (core_w + (uf_w if want_uf else 0) + hint_w) <= avail_w
+            if _is_qt_alive(uf_box) and (not uf_box.isHidden()) != want_uf:
+                uf_box.setVisible(want_uf)
+            if (not hint_btn.isHidden()) != want_hint:
+                hint_btn.setVisible(want_hint)
+                hint_sep.setVisible(want_hint)
         mb_layout.invalidate()
         mb_layout.activate()
-        want_w = mb_layout.sizeHint().width()
+        want_w = mb_layout.sizeHint().width() + 6
         if want_w > 0 and (mb_corner.width() != want_w or mb_corner.minimumWidth() != want_w):
             mb_corner.setFixedWidth(want_w)
             self.menuBar().setCornerWidget(mb_corner, Qt.Corner.TopRightCorner)
+        mb_corner.updateGeometry()
+        self.menuBar().updateGeometry()
     def update_ui_state(self):
         """ボタンの有効状態・タイトル・キャンバス情報表示を一括同期する"""
         if self._is_closing or not _is_qt_alive(self.scene):
@@ -1835,7 +2515,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             for it in self.scene.selectedItems()
         )
         has_pdf_text_sel = self.scene.current_tool == "pdf_text_select" and self.scene.has_pdf_text_selection()
-        self.delete_action.setEnabled(has_selection)
+        has_pdf_sel_annos = has_pdf_text_sel and bool(self.scene.find_pdf_text_annotations_in_selection())
+        self.delete_action.setEnabled(has_selection or has_pdf_sel_annos)
         if hasattr(self, "copy_action"):
             self.copy_action.setEnabled(has_selection or has_pdf_text_sel)
         if hasattr(self, "cut_action"):
@@ -1956,10 +2637,19 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.pdf_search_bar.open_and_focus()
         if self.pdf_search_bar.edit.text().strip():
             self._on_pdf_search_query(self.pdf_search_bar.edit.text())
+    @staticmethod
+    def _format_pdf_anno_counts(counts):
+        return "・".join(
+            f"{PDF_TEXT_ANNO_LABELS.get(k, k)} {v} 件"
+            for k, v in counts.items()
+            if v > 0
+        )
+
     def _on_tab_pdf_text_selection_changed(self, tab, has_sel, scene_rect):
         if self._is_closing or tab is not self._active_doc_tab or not hasattr(self, "pdf_sel_bar") or not _is_qt_alive(self.pdf_sel_bar):
             return
         if not has_sel or scene_rect is None or scene_rect.isEmpty() or not _is_qt_alive(tab.view):
+            self.pdf_sel_bar.set_delete_state(0)
             self.pdf_sel_bar.hide()
             if hasattr(self, "copy_action"):
                 self.update_ui_state()
@@ -1967,8 +2657,15 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         vp = tab.view.viewport()
         central = self.centralWidget()
         if vp is None or central is None:
+            self.pdf_sel_bar.set_delete_state(0)
             self.pdf_sel_bar.hide()
             return
+        targets = tab.scene.find_pdf_text_annotations_in_selection()
+        counts = {}
+        for it in targets:
+            k = str(it.data(2))
+            counts[k] = counts.get(k, 0) + 1
+        self.pdf_sel_bar.set_delete_state(len(targets), self._format_pdf_anno_counts(counts))
         pts = [
             central.mapFromGlobal(vp.mapToGlobal(tab.view.mapFromScene(scene_rect.topLeft()))),
             central.mapFromGlobal(vp.mapToGlobal(tab.view.mapFromScene(scene_rect.bottomRight()))),
@@ -1980,6 +2677,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.pdf_sel_bar.show_near_rect(QRect(x0, y0, max(1, x1 - x0), max(1, y1 - y0)))
         if hasattr(self, "copy_action"):
             self.copy_action.setEnabled(True)
+        if hasattr(self, "delete_action"):
+            self.delete_action.setEnabled(bool(targets))
 
     def _apply_search_highlights_to_active_scene(self, update_menu=False):
         tab = self._active_doc_tab
@@ -2094,6 +2793,9 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
     @staticmethod
     def _summarize_scene_item(item):
         """画像・パス等のコピーを行わずに注釈種別と要約文字列だけを高速取得する"""
+        pdf_kind = item.data(2)
+        if pdf_kind in PDF_TEXT_ANNO_KINDS:
+            return f"pdf_{pdf_kind}", ""
         if isinstance(item, ArrowItem):
             return "arrow", ""
         if isinstance(item, CurvedArrowItem):
@@ -2174,9 +2876,11 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
                     if p_idx == tab.current_pdf_page:
                         continue
                     for d in tab.pdf_page_states[p_idx].get("items", []):
+                        pk = d.get("pdf_anno_kind")
+                        itype = f"pdf_{pk}" if pk in PDF_TEXT_ANNO_KINDS else d.get("type", "")
                         entries.append({
                             "page": p_idx,
-                            "type": d.get("type", ""),
+                            "type": itype,
                             "summary": self._summarize_annotation_dict(d),
                             "item_ref": None,
                             "scene_pos": d.get("pos"),

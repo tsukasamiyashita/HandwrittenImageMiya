@@ -238,6 +238,10 @@ def serialize_scene_state_dict(state, pix_cache=None, jpeg_quality=95):
         if gid:
             s_item["group_id"] = str(gid)
 
+        pdf_anno_kind = item.get("pdf_anno_kind")
+        if pdf_anno_kind:
+            s_item["pdf_anno_kind"] = str(pdf_anno_kind)
+
         serialized_items.append(s_item)
 
     # 不透明な背景画像はJPEGでエンコードして保存速度と容量を大幅改善
@@ -525,6 +529,8 @@ def deserialize_scene_state_dict(page_data):
                     entry["origin"] = QPointF(o[0], o[1])
             if item_data.get("group_id"):
                 entry["group_id"] = str(item_data["group_id"])
+            if item_data.get("pdf_anno_kind"):
+                entry["pdf_anno_kind"] = str(item_data["pdf_anno_kind"])
             items_state.append(entry)
 
     saved_next = int(page_data.get("next_stamp_number", 0))

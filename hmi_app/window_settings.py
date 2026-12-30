@@ -9,6 +9,7 @@ from hmi_app.constants import ALLOWED_PDF_NAV_WHEEL_MODES, ALLOWED_PEN_STYLES, A
 from hmi_app.helpers import _is_finite_number, _is_qt_alive, _is_strict_int, _normalize_recent_files, _write_json_atomic, get_settings_file_path
 from hmi_app.icons import get_svg_icon
 from hmi_app.serializer import color_to_hex, hex_to_color
+from hmi_app.theme import UI_FONT_SCALE_MAX, UI_FONT_SCALE_MIN, apply_scaled_stylesheet, get_ui_font_scale_pct
 from hmi_app.v31_stamps import sanitize_saved_stamps
 from hmi_app.v31_styles import DEFAULT_MY_STYLES, sanitize_my_styles
 
@@ -24,11 +25,12 @@ class SettingsMixin:
             "version": APP_VERSION,
             "settings_format_version": SETTINGS_FORMAT_VERSION,
             "show_quick_hint_bar": True,
+            "ui_font_scale_pct": 100,
             "show_grid": False,
             "show_snap_guides": True,
             "autosave_enabled": True,
             "window_geometry": None,
-            "window_maximized": False,
+            "window_maximized": True,
             "pdf_nav_wheel_mode": "continuous",
             "pdf_nav_thumbnails": False,
             "pdf_nav_page_keys": True,
@@ -136,6 +138,10 @@ class SettingsMixin:
         fill_mode = raw_data.get("fill_mode")
         if _is_strict_int(fill_mode) and fill_mode in (0, 1, 2):
             cleaned["fill_mode"] = fill_mode
+
+        ui_scale = raw_data.get("ui_font_scale_pct")
+        if _is_strict_int(ui_scale) and UI_FONT_SCALE_MIN <= ui_scale <= UI_FONT_SCALE_MAX:
+            cleaned["ui_font_scale_pct"] = int(ui_scale)
 
         pen_w = raw_data.get("pen_width")
         if _is_finite_number(pen_w) and 0.1 <= float(pen_w) <= 200.0:
@@ -317,7 +323,7 @@ class SettingsMixin:
                 btn.setIcon(btn_icon)
                 btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 btn.setToolTip(tip)
-                btn.setStyleSheet(style)
+                apply_scaled_stylesheet(btn, style)
 
         act = getattr(self, "save_settings_action", None)
         if _is_qt_alive(act):
@@ -355,6 +361,7 @@ class SettingsMixin:
             "version": APP_VERSION,
             "settings_format_version": SETTINGS_FORMAT_VERSION,
             "show_quick_hint_bar": bool(self.quick_hint_bar.isVisible()),
+            "ui_font_scale_pct": int(get_ui_font_scale_pct()),
             "pdf_nav_wheel_mode": self.pdf_nav_wheel_mode,
             "pdf_nav_thumbnails": bool(self.pdf_nav_thumbnails),
             "pdf_nav_page_keys": bool(self.pdf_nav_page_keys),
@@ -445,6 +452,8 @@ class SettingsMixin:
                 self.snap_guides_action.blockSignals(False)
             if isinstance(data.get("show_quick_hint_bar"), bool):
                 self._apply_quick_hint_bar_ui(data["show_quick_hint_bar"])
+            if _is_strict_int(data.get("ui_font_scale_pct")) and hasattr(self, "apply_ui_font_scale_pct"):
+                self.apply_ui_font_scale_pct(data["ui_font_scale_pct"], mark_dirty=False)
 
             wheel_mode = data.get("pdf_nav_wheel_mode")
             if wheel_mode in ALLOWED_PDF_NAV_WHEEL_MODES:
