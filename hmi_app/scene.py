@@ -4,7 +4,7 @@ import bisect
 import math
 import time
 import uuid
-from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QLineF, QPointF, QRect, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QFont, QFontMetricsF, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
 from PyQt6.QtWidgets import QDialog, QFontDialog, QGraphicsItem, QGraphicsScene, QInputDialog, QLineEdit, QMenu
 from hmi_app.constants import CLOSED_PATH_SHAPES, DEFAULT_FONT_FAMILY, MAX_UNDO_MEMORY_BYTES, MAX_UNDO_STEPS, PATH_SHAPES, STAMP_PRESETS
@@ -1562,6 +1562,27 @@ class AnnotationScene(QGraphicsScene):
         else:
             item.fit_box_to_text()
 
+    def _screen_rect_for_scene_rect(self, scene_rect):
+        """シーン座標矩形を現在のビュー上のグローバル画面座標QRectへ変換する"""
+        if not self.views() or scene_rect is None:
+            return None
+        view = self.views()[0]
+        vp = view.viewport()
+        if vp is None:
+            return None
+        r = QRectF(scene_rect).normalized()
+        pts = [
+            vp.mapToGlobal(view.mapFromScene(r.topLeft())),
+            vp.mapToGlobal(view.mapFromScene(r.topRight())),
+            vp.mapToGlobal(view.mapFromScene(r.bottomLeft())),
+            vp.mapToGlobal(view.mapFromScene(r.bottomRight())),
+        ]
+        min_x = min(p.x() for p in pts)
+        max_x = max(p.x() for p in pts)
+        min_y = min(p.y() for p in pts)
+        max_y = max(p.y() for p in pts)
+        return QRect(min_x, min_y, max(1, max_x - min_x), max(1, max_y - min_y))
+
     def _build_text_item(self, text, want_bg=False, *, font=None, pen_width=None):
         """現在のスタイル設定（または入力画面で調整した書式）からCustomTextItemを生成する共通ヘルパー"""
         use_font = QFont(font) if isinstance(font, QFont) else self._current_default_font()
@@ -1633,6 +1654,7 @@ class AnnotationScene(QGraphicsScene):
                         initial_pen_width=self.pen_width,
                         initial_pen_style=self.current_pen_style,
                         initial_brush=self._current_preview_brush(True),
+                        anchor_rect=self._screen_rect_for_scene_rect(QRectF(click_pos.x() - 40.0, click_pos.y() - 25.0, 80.0, 50.0)),
                     )
                     if dlg.exec() == QDialog.DialogCode.Accepted and dlg.get_text():
                         text = dlg.get_text()
@@ -1664,13 +1686,12 @@ class AnnotationScene(QGraphicsScene):
             return
 
         if self.current_tool == "eyedropper":
-            color = self._sample_eyedropper_color(event.scenePos())
-            if color is not None:
-                shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-                target = "brush" if shift else "pen"
-                main_win = self.parent()
-                if hasattr(main_win, "apply_eyedropper_color"):
-                    main_win.apply_eyedropper_color(color, target)
+            if event.button() == Qt.MouseButton.LeftButton:
+                color = self._sample_eyedropper_color(event.scenePos())
+                if color is not None:
+                    main_win = self.parent()
+                    if hasattr(main_win, "apply_eyedropper_color"):
+                        main_win.apply_eyedropper_color(color)
             event.accept()
             return
 
@@ -1934,14 +1955,18 @@ class AnnotationScene(QGraphicsScene):
 
     def _ensure_eyedropper_snapshot(self, sr):
         """通常解像度ではスポイト中のみ1枚のスナップショットをキャッシュしてO(1)色取得を実現する"""
+        w = max(1, int(round(sr.width())))
+        h = max(1, int(round(sr.height())))
         if (
             self._eyedropper_image is not None
+            and self._eyedropper_image.width() == w
+            and self._eyedropper_image.height() == h
             and abs(self._eyedropper_origin.x() - sr.left()) < 1e-6
             and abs(self._eyedropper_origin.y() - sr.top()) < 1e-6
         ):
             return True
-        w = max(1, int(round(sr.width())))
-        h = max(1, int(round(sr.height())))
+        self._eyedropper_last_px = None
+        self._eyedropper_last_color = None
         # 16Mピクセル（例: 4096x4096）超の超巨大画像はオンデマンド1x1レンダーへフォールバック
         if w * h > 16_777_216:
             return False
@@ -1983,10 +2008,11 @@ class AnnotationScene(QGraphicsScene):
             sr = full_sr
         px = int(min(max(sr.left(), math.floor(scene_pos.x())), max(sr.left(), sr.right() - 1.0)))
         py = int(min(max(sr.top(), math.floor(scene_pos.y())), max(sr.top(), sr.bottom() - 1.0)))
+        snap_ok = self._ensure_eyedropper_snapshot(sr)
         if self._eyedropper_last_px == (px, py) and self._eyedropper_last_color is not None:
             return self._eyedropper_last_color
 
-        if self._ensure_eyedropper_snapshot(sr):
+        if snap_ok:
             ix = max(0, min(self._eyedropper_image.width() - 1, int(px - self._eyedropper_origin.x())))
             iy = max(0, min(self._eyedropper_image.height() - 1, int(py - self._eyedropper_origin.y())))
             color = self._eyedropper_image.pixelColor(ix, iy)
@@ -2058,7 +2084,7 @@ class AnnotationScene(QGraphicsScene):
             if color is not None:
                 self.statusMessageRequested.emit(
                     f"スポイト: {color.name().upper()} (R:{color.red()}, G:{color.green()}, B:{color.blue()})  "
-                    f"[左クリック: 線/枠色 / 右クリック: 背景/塗色]",
+                    f"[左クリック: 色を保存（連続取得可） / 右クリック: 選択に戻る]",
                     0,
                 )
             if not dirty.isEmpty():
@@ -2491,6 +2517,7 @@ class AnnotationScene(QGraphicsScene):
                     initial_brush=finished_item.brush(),
                     initial_box_size=(init_br.width(), init_br.height()),
                     initial_manual_box_size=False,
+                    anchor_rect=self._screen_rect_for_scene_rect(finished_item.sceneBoundingRect()),
                 )
                 dlg.previewChanged.connect(lambda st, it=finished_item: self._apply_callout_state(it, st))
                 if dlg.exec() == QDialog.DialogCode.Accepted:
@@ -3371,6 +3398,7 @@ class AnnotationScene(QGraphicsScene):
                 initial_pen_style=orig_pen.style() if has_border else Qt.PenStyle.NoPen,
                 initial_brush=orig_brush,
                 show_border_width=has_border,
+                anchor_rect=self._screen_rect_for_scene_rect(item.sceneBoundingRect()),
             )
 
             def _preview_text(st):
@@ -3432,6 +3460,7 @@ class AnnotationScene(QGraphicsScene):
                 initial_brush=item.brush(),
                 initial_box_size=(orig_box.width(), orig_box.height()),
                 initial_manual_box_size=orig_manual,
+                anchor_rect=self._screen_rect_for_scene_rect(item.sceneBoundingRect()),
             )
 
             def _preview_callout(st):

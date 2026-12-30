@@ -50,6 +50,7 @@ class SettingsMixin:
             "recent_files": [],
             "recent_colors": [],
             "favorite_colors": [],
+            "eyedropper_colors": [],
             "my_styles": [dict(s) for s in DEFAULT_MY_STYLES],
             "saved_stamps": [],
         }
@@ -127,7 +128,7 @@ class SettingsMixin:
                 if col.isValid():
                     cleaned[color_key] = color_to_hex(col)
 
-        for list_key in ("recent_colors", "favorite_colors"):
+        for list_key in ("recent_colors", "favorite_colors", "eyedropper_colors"):
             if isinstance(raw_data.get(list_key), list):
                 cleaned[list_key] = self._normalize_color_hex_list(raw_data[list_key])
 
@@ -357,6 +358,7 @@ class SettingsMixin:
             "recent_files": _normalize_recent_files(self.recent_files),
             "recent_colors": self._normalize_color_hex_list(getattr(self, "recent_colors", [])),
             "favorite_colors": self._normalize_color_hex_list(getattr(self, "favorite_colors", [])),
+            "eyedropper_colors": self._normalize_color_hex_list(getattr(self, "eyedropper_colors", [])),
             "my_styles": sanitize_my_styles(getattr(self, "my_styles", None)),
             "saved_stamps": sanitize_saved_stamps(getattr(self, "saved_stamps", [])),
             "show_snap_guides": bool(self.scene.show_snap_guides) if self.scene is not None else True,
@@ -419,6 +421,8 @@ class SettingsMixin:
                 self.recent_colors = self._normalize_color_hex_list(data["recent_colors"])
             if "favorite_colors" in data:
                 self.favorite_colors = self._normalize_color_hex_list(data["favorite_colors"])
+            if "eyedropper_colors" in data:
+                self.eyedropper_colors = self._normalize_color_hex_list(data["eyedropper_colors"])
             if "my_styles" in data:
                 self.my_styles = sanitize_my_styles(data["my_styles"])
             if "saved_stamps" in data:

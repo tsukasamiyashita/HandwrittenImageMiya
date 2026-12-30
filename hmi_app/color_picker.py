@@ -26,6 +26,7 @@ from hmi_app.serializer import color_to_hex, hex_to_color
 
 MAX_RECENT_COLORS = 12
 MAX_FAVORITE_COLORS = 12
+MAX_EYEDROPPER_COLORS = 12
 
 # 整理された48色の標準パレット（8列×6行：同じ色を探しやすく、注釈・文字・背景すべてを網羅）
 CURATED_PALETTE_ROWS = [
@@ -422,10 +423,13 @@ class SimpleColorDialog(QDialog):
         recent_colors=None,
         favorite_colors=None,
         on_favorites_changed=None,
+        eyedropper_colors=None,
+        on_eyedropper_changed=None,
     ):
         super().__init__(parent)
         self._syncing = False
         self._on_favorites_changed = on_favorites_changed
+        self._on_eyedropper_changed = on_eyedropper_changed
 
         # 複数ロール（線・枠色 / 文字色 / 背景・塗色）切替モード
         # roles: [{"key": "pen", "label": "線・枠の色", "desc": "...", "color": QColor}, ...]
@@ -460,6 +464,7 @@ class SimpleColorDialog(QDialog):
         self._used_entries = list(used_colors or [])
         self._recent_hex = [h for h in (recent_colors or []) if isinstance(h, str) and hex_to_color(h).isValid()][:MAX_RECENT_COLORS]
         self._favorite_hex = [h for h in (favorite_colors or []) if isinstance(h, str) and hex_to_color(h).isValid()][:MAX_FAVORITE_COLORS]
+        self._eyedropper_hex = [h for h in (eyedropper_colors or []) if isinstance(h, str) and hex_to_color(h).isValid()][:MAX_EYEDROPPER_COLORS]
         self._palette_tiles = []
 
         self.setWindowTitle(title)
@@ -671,6 +676,33 @@ class SimpleColorDialog(QDialog):
         layout.addWidget(self._match_section_lbl)
         layout.addWidget(self._match_row_host)
 
+        # スポイトで取得した色
+        ed_hdr = QHBoxLayout()
+        ed_hdr.setContentsMargins(0, 0, 0, 0)
+        ed_hdr.setSpacing(6)
+        ed_lbl = QLabel("スポイトで取得した色（右クリックで削除）", tab)
+        ed_lbl.setToolTip("スポイトツールで吸い取った色です（「設定保存」で次回起動時も保持されます）")
+        ed_lbl.setStyleSheet("color: #163B65; font-size: 8.1pt; font-weight: bold;")
+        self._ed_clear_btn = QPushButton("クリア", tab)
+        self._ed_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ed_clear_btn.setToolTip("スポイトで保存した色をすべて削除します")
+        self._ed_clear_btn.setStyleSheet(
+            "QPushButton { padding: 1px 8px; min-width: 0px; font-size: 7.7pt; "
+            "background-color: #FFFFFF; border: 1px solid #CFD6DF; border-radius: 3px; color: #4A5568; }"
+            "QPushButton:hover { background-color: #FDECEC; border-color: #E0A0A0; color: #B42318; }"
+        )
+        self._ed_clear_btn.clicked.connect(self._clear_eyedropper)
+        ed_hdr.addWidget(ed_lbl)
+        ed_hdr.addStretch(1)
+        ed_hdr.addWidget(self._ed_clear_btn)
+        layout.addLayout(ed_hdr)
+        self._eyedropper_row_host = QWidget(tab)
+        self._eyedropper_row_layout = QHBoxLayout(self._eyedropper_row_host)
+        self._eyedropper_row_layout.setContentsMargins(0, 0, 0, 0)
+        self._eyedropper_row_layout.setSpacing(3)
+        self._rebuild_eyedropper_row()
+        layout.addWidget(self._eyedropper_row_host)
+
         # 最近使った色
         rec_lbl = QLabel("最近使った色", tab)
         rec_lbl.setStyleSheet("color: #344356; font-size: 8.1pt; font-weight: bold;")
@@ -820,6 +852,43 @@ class SimpleColorDialog(QDialog):
         if self._roles and self._active_role_key in self._role_current:
             self._role_current[self._active_role_key] = QColor(self._color)
             self._update_target_header()
+
+    def _rebuild_eyedropper_row(self):
+        self._clear_hbox(self._eyedropper_row_layout)
+        has_any = bool(self._eyedropper_hex)
+        if hasattr(self, "_ed_clear_btn"):
+            self._ed_clear_btn.setVisible(has_any)
+        if not has_any:
+            empty = QLabel("（スポイト「I」で画像から色を取るとここに保存されます）", self._eyedropper_row_host)
+            empty.setStyleSheet("color: #8592A3; font-size: 8pt;")
+            self._eyedropper_row_layout.addWidget(empty)
+            self._eyedropper_row_layout.addStretch(1)
+            return
+        for h in self._eyedropper_hex:
+            c = hex_to_color(h)
+            if not c.isValid():
+                continue
+            tile = _ColorSwatchTile(c, "スポイトで取得した色（右クリックで削除）", size=(29, 22), parent=self._eyedropper_row_host)
+            tile.clicked.connect(self._pick_swatch)
+            tile.doubleClicked.connect(self._pick_and_accept)
+            tile.rightClicked.connect(lambda _c, hx=h: self._remove_eyedropper(hx))
+            self._eyedropper_row_layout.addWidget(tile)
+        self._eyedropper_row_layout.addStretch(1)
+
+    def _remove_eyedropper(self, hex_str):
+        norm = str(hex_str).upper()
+        self._eyedropper_hex = [x for x in self._eyedropper_hex if x.upper() != norm]
+        self._rebuild_eyedropper_row()
+        if self._on_eyedropper_changed is not None:
+            self._on_eyedropper_changed(list(self._eyedropper_hex))
+
+    def _clear_eyedropper(self):
+        if not self._eyedropper_hex:
+            return
+        self._eyedropper_hex = []
+        self._rebuild_eyedropper_row()
+        if self._on_eyedropper_changed is not None:
+            self._on_eyedropper_changed([])
 
     def _rebuild_recent_row(self):
         self._clear_hbox(self._recent_row_layout)
@@ -1021,6 +1090,7 @@ class ColorPopupMenu(QMenu):
         target_label="色",
         recent_colors=None,
         favorite_colors=None,
+        eyedropper_colors=None,
         other_roles=None,
     ):
         super().__init__(parent)
@@ -1051,6 +1121,27 @@ class ColorPopupMenu(QMenu):
                 tile.clicked.connect(lambda _c, cc=col_copy: self._emit_and_close(cc))
                 grid.addWidget(tile, r_idx, c_idx)
         layout.addLayout(grid)
+
+        ed_items = [h for h in (eyedropper_colors or []) if isinstance(h, str) and hex_to_color(h).isValid()][:MAX_EYEDROPPER_COLORS]
+        if ed_items:
+            el = QLabel("スポイトで取得した色", host)
+            el.setStyleSheet("color: #163B65; font-size: 7.7pt; font-weight: bold;")
+            layout.addWidget(el)
+            ewrap = QHBoxLayout()
+            ewrap.setContentsMargins(0, 0, 0, 0)
+            ewrap.setSpacing(0)
+            egrid = QGridLayout()
+            egrid.setContentsMargins(0, 0, 0, 0)
+            egrid.setHorizontalSpacing(3)
+            egrid.setVerticalSpacing(3)
+            for idx, hx in enumerate(ed_items):
+                cc = hex_to_color(hx)
+                tile = _ColorSwatchTile(cc, "スポイトで取得した色", size=(24, 20), parent=host)
+                tile.clicked.connect(lambda _c, col=cc: self._emit_and_close(col))
+                egrid.addWidget(tile, idx // 8, idx % 8)
+            ewrap.addLayout(egrid)
+            ewrap.addStretch(1)
+            layout.addLayout(ewrap)
 
         rec_items = [h for h in (recent_colors or []) if isinstance(h, str) and hex_to_color(h).isValid()][:8]
         if rec_items:
@@ -1166,6 +1257,8 @@ def pick_color_simple(
     recent_colors=None,
     favorite_colors=None,
     on_favorites_changed=None,
+    eyedropper_colors=None,
+    on_eyedropper_changed=None,
 ):
     """単一対象向けの日本語シンプル色選択ダイアログを開き、確定色（キャンセル時はNone）を返す"""
     dlg = SimpleColorDialog(
@@ -1178,6 +1271,8 @@ def pick_color_simple(
         recent_colors=recent_colors,
         favorite_colors=favorite_colors,
         on_favorites_changed=on_favorites_changed,
+        eyedropper_colors=eyedropper_colors,
+        on_eyedropper_changed=on_eyedropper_changed,
     )
     if dlg.exec() == QDialog.DialogCode.Accepted:
         return dlg.selected_color()

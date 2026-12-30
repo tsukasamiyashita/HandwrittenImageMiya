@@ -129,12 +129,16 @@ def detect_sensitive_items_in_pdf(pdf_doc, custom_keywords=None, max_items=300):
             _push("指定語句", kw)
 
         for category, snippet in candidates:
+            if len(results) >= max_items:
+                return results
             try:
                 rects = page.search_for(snippet)
             except Exception:
                 continue
             for rc in rects:
                 _add(page_idx, category, snippet, _pdf_rect_to_scene(rc, page, zoom))
+                if len(results) >= max_items:
+                    return results
     return results
 
 

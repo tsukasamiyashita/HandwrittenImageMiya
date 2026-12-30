@@ -309,12 +309,15 @@ class QuickTextDialog(QDialog):
         initial_box_size=None,
         initial_manual_box_size=False,
         show_border_width=None,
+        anchor_rect=None,
     ):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setModal(True)
         self._mode = "callout" if mode == "callout" else "text"
         self._syncing_controls = False
+        self._anchor_rect = QRect(anchor_rect) if (isinstance(anchor_rect, QRect) and not anchor_rect.isEmpty()) else None
+        self._initial_positioned = False
 
         base_font = QFont(initial_font) if isinstance(initial_font, QFont) else QFont(DEFAULT_FONT_FAMILY)
         if base_font.pointSizeF() <= 0:
@@ -574,6 +577,70 @@ class QuickTextDialog(QDialog):
         self.preview_widget.update_state(state, mode=self._mode)
         self._update_preview_info_label(state)
         self.previewChanged.emit(state)
+
+    def _apply_smart_position(self):
+        """編集中アイテムやクリック位置を避けて画面の端・四隅の見やすい位置へ配置する"""
+        anchor = self._anchor_rect
+        parent = self.parentWidget()
+        screen = None
+        if anchor is not None:
+            screen = QGuiApplication.screenAt(anchor.center())
+        if screen is None and parent is not None:
+            screen = parent.screen() or QGuiApplication.screenAt(parent.frameGeometry().center())
+        if screen is None:
+            screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+
+        avail = screen.availableGeometry()
+        margin = 16
+        fg = self.frameGeometry()
+        dlg_w = max(fg.width(), self.width(), self.minimumWidth())
+        # 初回show前はタイトルバー高を含まない場合があるため控えめに余裕を見る
+        dlg_h = max(fg.height(), self.height() + 34, self.minimumHeight() + 34)
+
+        left_x = avail.left() + margin
+        right_x = max(left_x, avail.right() - dlg_w - margin + 1)
+        mid_x = max(left_x, min(right_x, avail.center().x() - dlg_w // 2))
+        top_y = avail.top() + margin
+        bot_y = max(top_y, avail.bottom() - dlg_h - margin + 1)
+        mid_y = max(top_y, min(bot_y, avail.center().y() - dlg_h // 2))
+
+        if anchor is None:
+            self.move(right_x, bot_y)
+            return
+
+        padded = anchor.adjusted(-28, -28, 28, 28)
+        candidates = [
+            (right_x, bot_y, 0),
+            (left_x, bot_y, 1),
+            (right_x, top_y, 2),
+            (left_x, top_y, 3),
+            (right_x, mid_y, 4),
+            (left_x, mid_y, 5),
+            (mid_x, bot_y, 6),
+            (mid_x, top_y, 7),
+        ]
+        acx, acy = anchor.center().x(), anchor.center().y()
+        best_pos = (right_x, bot_y)
+        best_score = None
+        for cx, cy, tie in candidates:
+            cand = QRect(cx, cy, dlg_w, dlg_h)
+            inter = cand.intersected(padded)
+            overlap = 0 if inter.isEmpty() else inter.width() * inter.height()
+            ccx, ccy = cand.center().x(), cand.center().y()
+            dist_sq = (ccx - acx) ** 2 + (ccy - acy) ** 2
+            score = (overlap, -dist_sq, tie)
+            if best_score is None or score < best_score:
+                best_score = score
+                best_pos = (cx, cy)
+        self.move(best_pos[0], best_pos[1])
+
+    def showEvent(self, event):
+        if not self._initial_positioned:
+            self._initial_positioned = True
+            self._apply_smart_position()
+        super().showEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1220,8 +1287,8 @@ class HelpCenterDialog(QDialog):
             [
                 ("💬 吹き出し", "B", "指したい場所からコメントを置きたい場所へドラッグ→文字入力で、矢印しっぽ付き吹き出しを1発作成。オレンジ丸ハンドルで先端だけ動かせます。"),
                 ("🔤 文字入力", "T", "定型文ボタン・入力履歴・Ctrl+Enter即確定に対応。「見やすい背景・枠を付ける」にチェックすれば背景写真の上でもくっきり読めます。"),
-                ("🎨 色選択（線・枠 / 文字 / 背景・塗色）", "クリック", "ツールバー2段目に「線・枠の色」「文字の色」「背景・塗色」「塗り」「太さ」「サイズ」を単純な色見本と文字付きで常に表示しています。各色ボタンを押すと16色のミニパレット（＋最近使った色・お気に入り・「同じ色にする」）が開き、「🎨 もっと細かく選ぶ...」から48色パレットや色コード・不透明度・自由作成タブも使えます。"),
-                ("💉 スポイト", "I", "画像上の任意の色を吸い取ります。左クリックで線/枠色、Shift+左クリックで背景/塗色へセットします（右クリックで選択ツールに戻ります）。"),
+                ("🎨 色選択（線・枠 / 文字 / 背景・塗色）", "クリック", "ツールバー2段目に「線・枠の色」「文字の色」「背景・塗色」「塗り」「太さ」「サイズ」を単純な色見本と文字付きで常に表示しています。各色ボタンを押すと16色のミニパレット（＋スポイトで取得した色・最近使った色・お気に入り・「同じ色にする」）が開き、「🎨 もっと細かく選ぶ...」から48色パレットや色コード・不透明度・自由作成タブも使えます。"),
+                ("💉 スポイト", "I", "画像上の任意の色を吸い取って最大12色まで候補として保存します（線色や塗色などへすぐには反映されません）。連続で色を取得でき、右クリックまたはEscキーで選択ツールに戻ったあと、各色ボタンの色選択画面や詳細画面から使いたい色を選べます。「設定保存」で次回起動時も保持されます。"),
                 ("✂️ 切り抜き", "C", "必要な部分だけをドラッグ選択し、Enterキー・ダブルクリック・下部ボタンでトリミングします。既存注釈も自動で位置補正されます。"),
                 ("⏹️ 余白調整", "ドラッグ", "周囲の青いバーを外へドラッグすると余白が広がり、広げた余白は内へドラッグして削れます（元画像自体は保護されます）。"),
             ],
@@ -1321,8 +1388,8 @@ class HelpCenterDialog(QDialog):
         ),
         (
             "🪄 レシピ2：修正液テクニック（画像上の不要文字を自然に消す）",
-            "1. 「I」キーでスポイトを選び、消したい文字の周りの背景色を「Shift+左クリック」で吸い取ります（背景/塗色が自動設定されます）。\n"
-            "2. 「R」キーで四角ツールを選び、線/枠色も背景色に合わせるか細くして、消したい部分を四角く囲めば綺麗に隠せます。",
+            "1. 「I」キーでスポイトを選び、消したい文字の周りの背景色を左クリックして保存します（複数色ある場合は続けて取得できます）。\n"
+            "2. 右クリック（またはEscキー）で選択ツールに戻り、「R」キーで四角ツールを選びます。背景・塗色や線・枠色のボタンから「スポイトで取得した色」を選ぶと、背景と同じ色で自然に隠せます。",
         ),
         (
             "🔦 レシピ3：複雑な画面で「ここを見て！」を一瞬で伝える",
@@ -1507,7 +1574,7 @@ class HelpCenterDialog(QDialog):
             </tr>
             <tr>
               <td style="border-bottom: 1px solid #E1E5EB;"><b>💉 スポイト (I)</b></td>
-              <td style="border-bottom: 1px solid #E1E5EB;">左クリックで線色、Shift+左クリックで背景/塗色に取得。右クリックで選択に戻り、「☰ 操作メニュー」ボタンから右クリックメニューも開けます。</td>
+              <td style="border-bottom: 1px solid #E1E5EB;">左クリックで色を候補として保存（最大12色・連続取得可）。線色等へすぐ反映せず、各色の選択画面から選べます。右クリックで選択に戻り、「☰ 操作メニュー」ボタンから右クリックメニューも開けます。</td>
             </tr>
           </table>
         </div>

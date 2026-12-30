@@ -49,7 +49,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         "eraser": "左ドラッグで触れた注釈アイテムをまとめて消去（太さ変更で消しゴムサイズ調整 / 右クリックまたはEscで選択に戻る）",
         "crop": "残したい範囲をドラッグして選択 → Enterキーまたは下のボタンで切り抜き確定（右クリックまたはEscで選択に戻る）",
         "margin": "周囲の青いバーを外へドラッグで余白拡張・内へドラッグで余白削減（色は背景/塗色 / 右クリックで選択に戻る）",
-        "eyedropper": "左クリックで線/枠色に取得 / Shift+左クリックで背景/塗色に取得 / 右クリックで選択に戻る",
+        "eyedropper": "左クリックで色を保存（連続取得可・各色の選択から選べます） / 右クリックまたはEscで選択に戻る",
     }
 
     def __init__(self):
@@ -70,6 +70,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.recent_files = _normalize_recent_files(self._app_settings.get("recent_files", []))
         self.recent_colors = self._normalize_color_hex_list(self._app_settings.get("recent_colors", []))
         self.favorite_colors = self._normalize_color_hex_list(self._app_settings.get("favorite_colors", []))
+        self.eyedropper_colors = self._normalize_color_hex_list(self._app_settings.get("eyedropper_colors", []))
         self.my_styles = sanitize_my_styles(self._app_settings.get("my_styles"))
         self.saved_stamps = sanitize_saved_stamps(self._app_settings.get("saved_stamps", []))
         self.autosave_enabled = bool(self._app_settings.get("autosave_enabled", True))
@@ -1468,7 +1469,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
 
         act_eyedropper = QAction("💉スポイト", self)
         act_eyedropper.setCheckable(True)
-        act_eyedropper.setToolTip("画像上の色を取得 (I) [左クリック: 線/枠色 / Shift+左クリック: 背景/塗色 / 右クリック: 選択に戻る]")
+        act_eyedropper.setToolTip("画像上の色を保存して各色選択で使えるようにします (I) [左クリック: 保存（連続取得可） / 右クリック: 選択に戻る]")
         act_eyedropper.triggered.connect(lambda checked: self.set_tool("eyedropper"))
         toolbar2.addAction(act_eyedropper)
         self.tool_actions["eyedropper"] = act_eyedropper
@@ -1945,6 +1946,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
     def refresh_annotation_panel(self, force=False):
         """アクティブタブ全ページの注釈を軽量収集し、変化があるときのみ一覧パネルを再描画する"""
         if not hasattr(self, "annotation_panel") or not _is_qt_alive(self.annotation_panel):
+            return
+        if not force and not self.annotation_panel.isVisible():
             return
         tab = self._active_doc_tab
         if tab is None or not _is_qt_alive(tab.scene):

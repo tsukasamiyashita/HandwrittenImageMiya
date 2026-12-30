@@ -245,7 +245,7 @@ def apply_light_theme(app):
         background-color: {dialog_bg};
         border-radius: 3px;
     }}
-    QLineEdit, QSpinBox, QTextEdit, QTextBrowser {{
+    QLineEdit, QTextEdit, QTextBrowser {{
         background-color: {combo_bg};
         color: {text_main};
         border: 1px solid {border_toolbar};
@@ -254,10 +254,10 @@ def apply_light_theme(app):
         selection-background-color: {selection_bg};
         selection-color: {selection_text};
     }}
-    QLineEdit:hover, QSpinBox:hover, QTextEdit:hover {{
+    QLineEdit:hover, QTextEdit:hover {{
         border: 1px solid #9EBAD9;
     }}
-    QLineEdit:focus, QSpinBox:focus, QTextEdit:focus {{
+    QLineEdit:focus, QTextEdit:focus {{
         border: 1px solid {selection_bg};
     }}
     QPushButton {{

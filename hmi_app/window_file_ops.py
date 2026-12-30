@@ -1647,6 +1647,8 @@ class FileOpsMixin:
             self._pdf_search_timer.stop()
         if hasattr(self, "_status_temp_timer") and _is_qt_alive(self._status_temp_timer):
             self._status_temp_timer.stop()
+        if hasattr(self, "_pen_width_save_timer") and _is_qt_alive(self._pen_width_save_timer):
+            self._pen_width_save_timer.stop()
         from hmi_app.v31_backup import clear_autosave_snapshot
         clear_autosave_snapshot()
         self._is_closing = True

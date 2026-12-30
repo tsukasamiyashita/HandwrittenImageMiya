@@ -1136,26 +1136,46 @@ class PdfAndTabMixin:
         if was_continuous:
             self._exit_continuous_mode(tab)
 
-        from PyQt6.QtWidgets import QFileDialog
+        from PyQt6.QtWidgets import QFileDialog, QInputDialog, QLineEdit
         from hmi_app.constants import FILE_DIALOG_IMAGE_PDF_FILTER
-        from hmi_app.helpers import _get_pymupdf, qimage_to_bytes
+        from hmi_app.helpers import _get_pymupdf, qimage_to_bytes, render_pdf_page_to_pixmap
         from hmi_app.image_io import load_qimage_any
 
         fitz = _get_pymupdf()
         doc = tab.current_pdf_doc
 
-        def _remap_states_insert(at_idx, new_state=None):
+        def _remap_states_insert(at_idx, new_state=None, count=1):
+            if count <= 0:
+                return
             new_states = {}
             new_mod = set()
             for k, v in tab.pdf_page_states.items():
-                new_states[k + 1 if k >= at_idx else k] = v
+                new_states[k + count if k >= at_idx else k] = v
             for k in tab.pdf_modified_pages:
-                new_mod.add(k + 1 if k >= at_idx else k)
-            if new_state is not None:
+                new_mod.add(k + count if k >= at_idx else k)
+            if isinstance(new_state, list):
+                for offset, st in enumerate(new_state):
+                    if st is not None:
+                        new_states[at_idx + offset] = st
+            elif new_state is not None:
                 new_states[at_idx] = new_state
-            new_mod.add(at_idx)
+            for offset in range(count):
+                new_mod.add(at_idx + offset)
             tab.pdf_page_states = new_states
             tab.pdf_modified_pages = new_mod
+
+        def _auth_inserted_pdf(ins_doc):
+            if not ins_doc.needs_pass:
+                return True
+            pw, ok = QInputDialog.getText(
+                self, "パスワード保護されたPDF", "挿入するPDFのパスワードを入力してください:",
+                QLineEdit.EchoMode.Password,
+            )
+            if not ok or not ins_doc.authenticate(pw):
+                if ok:
+                    QMessageBox.warning(self, "エラー", "パスワードが正しくありません。")
+                return False
+            return True
 
         def _remap_states_delete(del_idx):
             new_states = {}
@@ -1192,6 +1212,7 @@ class PdfAndTabMixin:
             return out
 
         target_page = page_idx
+        action_completed = False
         try:
             if action in ("rot90", "rot_90", "rot180"):
                 angle = 90 if action == "rot90" else (-90 if action == "rot_90" else 180)
@@ -1246,20 +1267,19 @@ class PdfAndTabMixin:
                     self, "挿入するPDFまたは画像を選択", self.current_dir or os.path.expanduser("~"), FILE_DIALOG_IMAGE_PDF_FILTER
                 )
                 if not path:
-                    if was_continuous and self.pdf_nav_wheel_mode == "continuous" and tab.total_page_count() > 1:
-                        self._enter_continuous_mode(tab)
                     return
                 ext = os.path.splitext(path)[1].lower()
                 if doc is not None:
                     if ext == ".pdf":
                         ins_doc = fitz.open(path)
                         try:
+                            if not _auth_inserted_pdf(ins_doc):
+                                return
                             n = len(ins_doc)
                             if n <= 0:
                                 return
                             doc.insert_pdf(ins_doc, start_at=page_idx + 1)
-                            for offset in range(n):
-                                _remap_states_insert(page_idx + 1 + offset, None)
+                            _remap_states_insert(page_idx + 1, None, count=n)
                         finally:
                             ins_doc.close()
                     else:
@@ -1271,6 +1291,26 @@ class PdfAndTabMixin:
                         pg = doc.new_page(pno=page_idx + 1, width=float(qimg.width()) * 0.75, height=float(qimg.height()) * 0.75)
                         pg.insert_image(pg.rect, stream=img_bytes)
                         _remap_states_insert(page_idx + 1, None)
+                elif ext == ".pdf":
+                    ins_doc = fitz.open(path)
+                    try:
+                        if not _auth_inserted_pdf(ins_doc):
+                            return
+                        n = len(ins_doc)
+                        if n <= 0:
+                            return
+                        inserted_states = []
+                        for p_i in range(n):
+                            pm = render_pdf_page_to_pixmap(ins_doc.load_page(p_i))
+                            inserted_states.append({
+                                "items": [], "bg_pixmap": pm,
+                                "bg_rect": QRectF(pm.rect()), "original_image_rect": QRectF(pm.rect()),
+                                "next_stamp_number": 1,
+                            })
+                        tab.virtual_page_count += n
+                        _remap_states_insert(page_idx + 1, inserted_states, count=n)
+                    finally:
+                        ins_doc.close()
                 else:
                     qimg = load_qimage_any(path, page_index=0)
                     if qimg.isNull():
@@ -1302,6 +1342,7 @@ class PdfAndTabMixin:
             else:
                 return
 
+            action_completed = True
             tab.current_pdf_page = max(0, min(max(0, tab.total_page_count() - 1), target_page))
             self.load_pdf_page()
             if was_continuous and self.pdf_nav_wheel_mode == "continuous" and tab.total_page_count() > 1:
@@ -1312,5 +1353,11 @@ class PdfAndTabMixin:
             self.update_ui_state()
         except Exception as e:
             QMessageBox.warning(self, "ページ操作エラー", f"ページ操作中にエラーが発生しました。\n{e}")
-            if was_continuous and self.pdf_nav_wheel_mode == "continuous" and tab.total_page_count() > 1:
+        finally:
+            if (
+                not action_completed
+                and was_continuous
+                and self.pdf_nav_wheel_mode == "continuous"
+                and tab.total_page_count() > 1
+            ):
                 self._enter_continuous_mode(tab)

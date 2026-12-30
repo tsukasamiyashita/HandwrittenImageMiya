@@ -1,6 +1,7 @@
 """作業中データの自動バックアップ（一時退避・起動時復元・正常終了時削除）"""
 
 import json
+import math
 import os
 import tempfile
 import time
@@ -59,6 +60,11 @@ def load_autosave_snapshot():
             data = json.load(f)
         restored, cur_tab = deserialize_workspace_tabs(data)
         ts = data.get("autosave_timestamp", 0.0)
-        return restored, cur_tab, float(ts) if isinstance(ts, (int, float)) else 0.0
+        safe_ts = (
+            float(ts)
+            if (not isinstance(ts, bool) and isinstance(ts, (int, float)) and math.isfinite(ts) and 0.0 < float(ts) < 4102444800.0)
+            else 0.0
+        )
+        return restored, cur_tab, safe_ts
     except Exception:
         return None

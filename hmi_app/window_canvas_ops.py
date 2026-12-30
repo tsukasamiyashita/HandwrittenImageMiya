@@ -4,8 +4,9 @@ import math
 import os
 from PyQt6.QtCore import QLineF, QPoint, QPointF, QRect, QRectF, QTimer, Qt
 from PyQt6.QtGui import QBrush, QColor, QCursor, QFont, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
-from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QFontDialog, QGraphicsScene, QInputDialog, QLineEdit, QMessageBox, QSpinBox, QTextEdit
+from PyQt6.QtWidgets import QAbstractSpinBox, QApplication, QDialog, QFileDialog, QFontDialog, QGraphicsScene, QInputDialog, QLineEdit, QMessageBox, QTextEdit
 from hmi_app.color_picker import (
+    MAX_EYEDROPPER_COLORS,
     MAX_RECENT_COLORS,
     ColorPopupMenu,
     SimpleColorDialog,
@@ -299,6 +300,7 @@ class CanvasOpsMixin:
             target_label=target_label,
             recent_colors=getattr(self, "recent_colors", []),
             favorite_colors=getattr(self, "favorite_colors", []),
+            eyedropper_colors=getattr(self, "eyedropper_colors", []),
             other_roles=other_roles,
         )
 
@@ -349,7 +351,7 @@ class CanvasOpsMixin:
                         btn.setToolTip(f"{base_tip}（現在: {hx}{alpha_note}）")
     def _is_text_input_focused(self):
         w = QApplication.focusWidget()
-        return isinstance(w, (QLineEdit, QTextEdit, QSpinBox))
+        return isinstance(w, (QLineEdit, QTextEdit, QAbstractSpinBox))
     def _safe_delete_selected(self):
         if not self._is_text_input_focused():
             self._commit_pending_property_state()
@@ -461,6 +463,11 @@ class CanvasOpsMixin:
             self.show_toast("白紙キャンバス (1280 × 720 px) を自動作成しました", 2000)
 
         if tool_id == "text":
+            vp_pos = self.view.viewport().mapFromGlobal(QCursor.pos())
+            if self.view.viewport().rect().contains(vp_pos):
+                init_pos = self.view.mapToScene(vp_pos)
+            else:
+                init_pos = self.view.mapToScene(self.view.viewport().rect().center())
             dlg = QuickTextDialog(
                 self,
                 title="テキスト入力",
@@ -475,6 +482,7 @@ class CanvasOpsMixin:
                 initial_pen_width=self.scene.pen_width,
                 initial_pen_style=self.scene.current_pen_style,
                 initial_brush=self.scene._current_preview_brush(True),
+                anchor_rect=self.scene._screen_rect_for_scene_rect(QRectF(init_pos.x() - 40.0, init_pos.y() - 25.0, 80.0, 50.0)),
             )
             if dlg.exec() == QDialog.DialogCode.Accepted and dlg.get_text():
                 text = dlg.get_text()
@@ -484,13 +492,6 @@ class CanvasOpsMixin:
                 self.scene.remember_recent_text(text)
                 self.scene._apply_dialog_font_defaults(chosen_font, pen_width=chosen_pw)
                 text_item = self.scene._build_text_item(text, want_bg=want_bg, font=chosen_font, pen_width=chosen_pw)
-
-                # 最初から現在のカーソル位置付近に表示して違和感をなくす
-                vp_pos = self.view.viewport().mapFromGlobal(QCursor.pos())
-                if self.view.viewport().rect().contains(vp_pos):
-                    init_pos = self.view.mapToScene(vp_pos)
-                else:
-                    init_pos = self.view.mapToScene(self.view.viewport().rect().center())
                 text_item.setPos(init_pos)
 
                 self.scene.addItem(text_item)
@@ -754,14 +755,26 @@ class CanvasOpsMixin:
     def _apply_quick_color_right(self, color):
         self._apply_brush_color_value(color, enable_fill_if_needed=True)
         self.show_toast(f"背景/塗色を {color.name().upper()} に変更しました", 1200)
-    def apply_eyedropper_color(self, color, target="pen"):
-        if target == "brush":
-            self._apply_brush_color_value(color, enable_fill_if_needed=True)
-            self.show_toast(f"スポイト: 背景/塗色に {color.name().upper()} を取得しました", 2000)
-        else:
-            self._apply_pen_color_value(color)
-            self.show_toast(f"スポイト: 線/枠色に {color.name().upper()} を取得しました", 2000)
-        self.set_tool(self._prev_tool_before_eyedropper or "select")
+    def apply_eyedropper_color(self, color, target=None):
+        """スポイトで取得した色を各色へ即座に反映せず、色候補リストへ保存する（連続取得可）"""
+        _ = target
+        qc = QColor(color)
+        if not qc.isValid():
+            return
+        hx = color_to_hex(qc)
+        norm = hx.upper()
+        cur = list(getattr(self, "eyedropper_colors", []))
+        updated = [hx, *[x for x in cur if x.upper() != norm]][:MAX_EYEDROPPER_COLORS]
+        if updated != cur:
+            self.eyedropper_colors = updated
+            self._update_app_settings({"eyedropper_colors": list(updated)})
+        disp_hex = qc.name().upper()
+        if qc.alpha() < 255:
+            disp_hex = f"{disp_hex} ({round(qc.alpha() * 100 / 255)}%)"
+        self.show_toast(
+            f"スポイト: {disp_hex} を保存（{len(updated)}/{MAX_EYEDROPPER_COLORS}色・各色選択から選べます）",
+            2200,
+        )
     def _apply_pen_color_value(self, color):
         qc = QColor(color)
         if not qc.isValid():
@@ -867,6 +880,10 @@ class CanvasOpsMixin:
         self.favorite_colors = self._normalize_color_hex_list(fav_list)
         self._update_app_settings({"favorite_colors": list(self.favorite_colors)})
 
+    def _set_eyedropper_colors(self, color_list):
+        self.eyedropper_colors = self._normalize_color_hex_list(color_list, max_count=MAX_EYEDROPPER_COLORS)
+        self._update_app_settings({"eyedropper_colors": list(self.eyedropper_colors)})
+
     def _record_recent_color(self, color):
         qc = QColor(color)
         if not qc.isValid():
@@ -897,6 +914,8 @@ class CanvasOpsMixin:
             recent_colors=getattr(self, "recent_colors", []),
             favorite_colors=getattr(self, "favorite_colors", []),
             on_favorites_changed=self._set_favorite_colors,
+            eyedropper_colors=getattr(self, "eyedropper_colors", []),
+            on_eyedropper_changed=self._set_eyedropper_colors,
         )
         if color is not None and color.isValid():
             self._record_recent_color(color)
@@ -933,6 +952,8 @@ class CanvasOpsMixin:
             recent_colors=getattr(self, "recent_colors", []),
             favorite_colors=getattr(self, "favorite_colors", []),
             on_favorites_changed=self._set_favorite_colors,
+            eyedropper_colors=getattr(self, "eyedropper_colors", []),
+            on_eyedropper_changed=self._set_eyedropper_colors,
         )
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return

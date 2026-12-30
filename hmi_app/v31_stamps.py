@@ -358,7 +358,11 @@ class DateStampDialog(QDialog):
         self._update_preview()
 
     def _pick_color(self):
-        c = pick_color_simple(self, self._color, title="日付印の色を選択", target_label="日付印の色")
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "_pick_app_color"):
+            c = parent._pick_app_color(self._color, "日付印の色を選択", target_label="日付印の色")
+        else:
+            c = pick_color_simple(self, self._color, title="日付印の色を選択", target_label="日付印の色")
         if c is not None and c.isValid():
             self._color = c
             self.color_btn.setIcon(create_role_color_icon(self._color, "brush", 14))
@@ -448,7 +452,11 @@ class WatermarkDialog(QDialog):
         layout.addWidget(buttons)
 
     def _pick_color(self):
-        c = pick_color_simple(self, self._color, title="透かしの色を選択", target_label="透かしの色")
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "_pick_app_color"):
+            c = parent._pick_app_color(self._color, "透かしの色を選択", target_label="透かしの色")
+        else:
+            c = pick_color_simple(self, self._color, title="透かしの色を選択", target_label="透かしの色")
         if c is not None and c.isValid():
             self._color = c
             self.color_btn.setIcon(create_role_color_icon(self._color, "brush", 14))
