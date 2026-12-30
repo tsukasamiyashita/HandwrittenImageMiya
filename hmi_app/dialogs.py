@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDo
 from hmi_app.color_picker import pick_color_simple
 from hmi_app.constants import APP_NAME, APP_VERSION, DEFAULT_FONT_FAMILY, FILE_DIALOG_IMAGE_PDF_FILTER, PROJECT_FORMAT_VERSION, QUICK_TEXT_TEMPLATES
 from hmi_app.helpers import _is_qt_alive, create_color_icon, find_readme_path, render_pdf_page_to_pixmap, resource_path
+from hmi_app.theme import localize_button_box
 
 
 class NewCanvasDialog(QDialog):
@@ -62,6 +63,7 @@ class NewCanvasDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
         )
+        localize_button_box(buttons, ok_text="作成", cancel_text="キャンセル")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -863,6 +865,7 @@ class StitchImageDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
         )
+        localize_button_box(buttons, ok_text="連結を実行", cancel_text="キャンセル")
         buttons.accepted.connect(self._on_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -929,6 +932,7 @@ class CanvasFrameDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
         )
+        localize_button_box(buttons, ok_text="適用", cancel_text="キャンセル")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -1336,7 +1340,7 @@ class HelpCenterDialog(QDialog):
             "1キーで瞬時にツール切替（文字入力欄以外）",
             [
                 ("V / Esc", "選択・移動ツールへ戻る（配置待ち・切り抜きキャンセルも可）"),
-                ("X", "PDF文字選択ツール（ドラッグ選択 / ダブルクリックで単語 / Ctrl+Aで全選択 → Ctrl+Cでコピー）"),
+                ("X", "PDF文字選択ツール（ドラッグ / ダブルクリックで単語 / トリプルクリックで1行 / Ctrl+Aで全選択 → コピー・マーカー・下線・取消線・目隠し）"),
                 ("E", "消しゴムツール（ドラッグで触れた注釈を消去）"),
                 ("L / A / K / J", "直線 / 矢印 / カーブ矢印 / 折れ線(L字)矢印"),
                 ("P / H", "曲線（フリーハンド） / マーカー（蛍光ペン）"),

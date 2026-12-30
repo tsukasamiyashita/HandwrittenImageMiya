@@ -35,6 +35,20 @@ def _is_qt_alive(obj):
     except Exception:
         return False
 
+
+def create_progress_dialog(parent, title, label, maximum):
+    """大きなPDF処理等で使用する日本語キャンセル対応の軽量進捗ダイアログを作成する"""
+    from PyQt6.QtWidgets import QProgressDialog
+
+    dlg = QProgressDialog(label, "キャンセル", 0, max(1, int(maximum)), parent)
+    dlg.setWindowTitle(title)
+    dlg.setWindowModality(Qt.WindowModality.WindowModal)
+    dlg.setMinimumDuration(350)
+    dlg.setAutoClose(True)
+    dlg.setAutoReset(True)
+    dlg.setMinimumWidth(360)
+    return dlg
+
 def _get_single_instance_inbox_dir():
     """複数プロセス起動時のファイル受け渡し用ローカルinboxディレクトリを返す"""
     base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()

@@ -121,6 +121,7 @@ class PdfAndTabMixin:
         new_scene.mouseSceneMoved.connect(lambda p, t=tab: self._on_tab_mouse_moved(t, p))
         new_scene.statusMessageRequested.connect(lambda msg, ms, t=tab: self._on_tab_status_message(t, msg, ms))
         new_scene.cropSelectionChanged.connect(lambda has_v, t=tab: self._on_tab_crop_selection_changed(t, has_v))
+        new_scene.pdfTextSelectionChanged.connect(lambda has_s, rect, t=tab: self._on_tab_pdf_text_selection_changed(t, has_s, rect))
         new_view.zoomChanged.connect(lambda z, t=tab: self._on_tab_zoom_changed(t, z))
         new_view.filesDropped.connect(self._on_files_dropped)
         new_view.pageWheelRequested.connect(lambda d, t=tab: self._on_tab_page_wheel(t, d))
@@ -149,6 +150,7 @@ class PdfAndTabMixin:
                 sc.mouseSceneMoved,
                 sc.statusMessageRequested,
                 sc.cropSelectionChanged,
+                sc.pdfTextSelectionChanged,
             ):
                 self._safe_disconnect_signal(sig)
         vw = tab.view
@@ -185,6 +187,8 @@ class PdfAndTabMixin:
         if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.view):
             return
         self._on_zoom_changed(zoom_factor)
+        if hasattr(self, "pdf_sel_bar") and _is_qt_alive(self.pdf_sel_bar) and self.pdf_sel_bar.isVisible():
+            tab.scene._emit_pdf_selection_state()
     def _on_tab_page_wheel(self, tab, delta):
         if self._is_closing or tab is not self._active_doc_tab or not _is_qt_alive(tab.scene):
             return
@@ -195,7 +199,11 @@ class PdfAndTabMixin:
             return
         self._ensure_continuous_visible_pages(tab)
     def _on_tab_vertical_scroll(self, tab):
-        if self._is_closing or tab is not self._active_doc_tab or not tab.is_continuous_active:
+        if self._is_closing or tab is not self._active_doc_tab:
+            return
+        if hasattr(self, "pdf_sel_bar") and _is_qt_alive(self.pdf_sel_bar) and self.pdf_sel_bar.isVisible() and _is_qt_alive(tab.scene):
+            tab.scene._emit_pdf_selection_state()
+        if not tab.is_continuous_active:
             return
         if not _is_qt_alive(tab.view) or not _is_qt_alive(tab.scene):
             return
@@ -312,6 +320,8 @@ class PdfAndTabMixin:
             prev_tab.scene.clear_snap_guides()
             prev_tab.scene.set_search_highlights([])
             prev_tab.scene.clear_pdf_text_selection()
+            if hasattr(self, "pdf_sel_bar") and _is_qt_alive(self.pdf_sel_bar):
+                self.pdf_sel_bar.hide()
             if prev_tab.scene.pending_text_item is not None:
                 prev_tab.scene.removeItem(prev_tab.scene.pending_text_item)
                 prev_tab.scene.pending_text_item = None
@@ -642,7 +652,7 @@ class PdfAndTabMixin:
                 pieces.append(f"zf={d['zoom_factor']:.2f},{d.get('is_circle', True)},{so.x():.1f},{so.y():.1f}")
             parts.append("|".join(pieces))
         return "\n".join(parts)
-    def _enter_continuous_mode(self, tab):
+    def _enter_continuous_mode(self, tab, *, stash_current=True):
         """複数ページPDF / .hwi タブの全ページを縦に並べた連続スクロールモードへ切り替える"""
         if tab is None or tab.is_continuous_active:
             return
@@ -650,7 +660,8 @@ class PdfAndTabMixin:
         if total <= 1:
             return
 
-        self._stash_tab_pdf_page_state(tab)
+        if stash_current:
+            self._stash_tab_pdf_page_state(tab)
 
         dims = []
         for i in range(total):
@@ -1348,9 +1359,11 @@ class PdfAndTabMixin:
 
             action_completed = True
             tab.current_pdf_page = max(0, min(max(0, tab.total_page_count() - 1), target_page))
-            self.load_pdf_page()
             if was_continuous and self.pdf_nav_wheel_mode == "continuous" and tab.total_page_count() > 1:
-                self._enter_continuous_mode(tab)
+                self._enter_continuous_mode(tab, stash_current=False)
+                self._scroll_to_continuous_page(tab, tab.current_pdf_page)
+            else:
+                self.load_pdf_page()
             tab.scene.has_unsaved_changes = True
             if hasattr(self, "pdf_search_bar") and _is_qt_alive(self.pdf_search_bar) and self.pdf_search_bar.isVisible():
                 self._on_pdf_search_query(self.pdf_search_bar.edit.text())
@@ -1364,4 +1377,4 @@ class PdfAndTabMixin:
                 and self.pdf_nav_wheel_mode == "continuous"
                 and tab.total_page_count() > 1
             ):
-                self._enter_continuous_mode(tab)
+                self._enter_continuous_mode(tab, stash_current=False)

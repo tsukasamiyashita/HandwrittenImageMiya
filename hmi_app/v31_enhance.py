@@ -15,7 +15,9 @@ from PyQt6.QtWidgets import (
     QSlider,
     QVBoxLayout,
 )
+from hmi_app.icons import get_svg_icon
 from hmi_app.image_io import pil_image_to_qimage, qimage_to_pil_image
+from hmi_app.theme import localize_button_box
 
 
 def _remove_uneven_lighting_pil(pil):
@@ -62,7 +64,7 @@ def estimate_document_skew_deg(qimage, max_angle=12.0):
     w, h = gray.size
     if min(w, h) < 40:
         return 0.0
-    scale = min(1.0, 480.0 / float(max(w, h)))
+    scale = min(1.0, 320.0 / float(max(w, h)))
     gray = gray.resize((max(24, int(round(w * scale))), max(24, int(round(h * scale)))), Image.Resampling.BILINEAR)
     arr = np.asarray(gray, dtype=np.float32)
     lo = float(np.percentile(arr, 1))
@@ -90,10 +92,10 @@ def estimate_document_skew_deg(qimage, max_angle=12.0):
         if sc > best_score:
             best_score = sc
             best_deg = coarse
-        coarse += 0.5
+        coarse += 0.8
 
-    fine_start = max(-float(max_angle), best_deg - 0.6)
-    fine_end = min(float(max_angle), best_deg + 0.6)
+    fine_start = max(-float(max_angle), best_deg - 0.8)
+    fine_end = min(float(max_angle), best_deg + 0.8)
     fine = fine_start
     while fine <= fine_end + 1e-6:
         sc = _score(fine)
@@ -215,17 +217,21 @@ def enhance_document_qimage(
 class DocumentEnhanceDialog(QDialog):
     """書類・写真の明るさ/コントラスト/シャープ/傾きをプレビューしながら補正するダイアログ"""
 
-    def __init__(self, parent, source_pixmap):
+    def __init__(self, parent, source_pixmap, *, total_pages=1):
         super().__init__(parent)
         self.setWindowTitle("書類を見やすく補正（明るさ・コントラスト・傾き）")
         self.setModal(True)
-        self.resize(680, 470)
+        self.resize(700, 500)
         self._source_pixmap = source_pixmap
         self._src_image = source_pixmap.toImage()
+        self._total_pages = max(1, int(total_pages))
+        self._comparing_orig = False
         # プレビュー用は高速化のため長辺560pxに縮小して即時反映
         self._preview_src = self._src_image.scaled(
             560, 420, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
         )
+        self._preview_src_pixmap = QPixmap.fromImage(self._preview_src)
+        self._last_preview_pixmap = self._preview_src_pixmap
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(55)
@@ -234,11 +240,25 @@ class DocumentEnhanceDialog(QDialog):
         layout = QVBoxLayout(self)
         body = QHBoxLayout()
 
+        left_col = QVBoxLayout()
+        left_col.setSpacing(6)
         self.preview_lbl = QLabel(self)
         self.preview_lbl.setMinimumSize(360, 320)
         self.preview_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_lbl.setStyleSheet("background-color: #E2E7EE; border: 1px solid #C8D2DE; border-radius: 6px;")
-        body.addWidget(self.preview_lbl, 1)
+        left_col.addWidget(self.preview_lbl, 1)
+
+        cmp_row = QHBoxLayout()
+        self.compare_btn = QPushButton("元画像と比較（長押し）", self)
+        self.compare_btn.setIcon(get_svg_icon("compare", color="#163B65", size=14))
+        self.compare_btn.setToolTip("ボタンを押している間だけ補正前の元画像を表示して違いを確認できます")
+        self.compare_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.compare_btn.pressed.connect(self._show_original_preview)
+        self.compare_btn.released.connect(self._restore_enhanced_preview)
+        cmp_row.addWidget(self.compare_btn)
+        cmp_row.addStretch(1)
+        left_col.addLayout(cmp_row)
+        body.addLayout(left_col, 1)
 
         ctrl = QVBoxLayout()
         preset_row = QHBoxLayout()
@@ -286,15 +306,22 @@ class DocumentEnhanceDialog(QDialog):
         self.gray_cb = QCheckBox("白黒（グレースケール）にする", self)
         self.gray_cb.toggled.connect(lambda _c: self._update_preview())
         form.addRow("", self.gray_cb)
+
+        self.auto_crop_cb = QCheckBox("周囲の余白を自動カット", self)
+        self.auto_crop_cb.toggled.connect(lambda _c: self._update_preview())
+        form.addRow("", self.auto_crop_cb)
+
+        self.apply_all_pages_cb = QCheckBox(f"PDFの全 {self._total_pages} ページに一括適用", self)
+        self.apply_all_pages_cb.setVisible(self._total_pages > 1)
+        form.addRow("", self.apply_all_pages_cb)
+
         ctrl.addLayout(form)
         ctrl.addStretch(1)
         body.addLayout(ctrl)
         layout.addLayout(body, 1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
-        ok_b = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        if ok_b is not None:
-            ok_b.setText("この補正を適用")
+        localize_button_box(buttons, ok_text="この補正を適用", cancel_text="キャンセル")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -341,6 +368,31 @@ class DocumentEnhanceDialog(QDialog):
         self.shadow_cb.setChecked(False)
         self.auto_cb.setChecked(False)
         self.gray_cb.setChecked(False)
+        self.auto_crop_cb.setChecked(False)
+
+    def _show_original_preview(self):
+        self._comparing_orig = True
+        self._set_preview_pixmap(self._preview_src_pixmap)
+
+    def _restore_enhanced_preview(self):
+        self._comparing_orig = False
+        self._set_preview_pixmap(self._last_preview_pixmap)
+
+    def _set_preview_pixmap(self, pm):
+        if pm is None or pm.isNull():
+            return
+        self.preview_lbl.setPixmap(
+            pm.scaled(self.preview_lbl.size() * 0.96, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        )
+
+    def get_params(self):
+        return self._params()
+
+    def want_auto_crop(self):
+        return bool(self.auto_crop_cb.isChecked())
+
+    def want_apply_all_pages(self):
+        return bool(self._total_pages > 1 and self.apply_all_pages_cb.isChecked())
 
     def _params(self):
         return {
@@ -360,10 +412,13 @@ class DocumentEnhanceDialog(QDialog):
         if self._preview_timer.isActive():
             self._preview_timer.stop()
         out = enhance_document_qimage(self._preview_src, **self._params())
-        pm = QPixmap.fromImage(out)
-        self.preview_lbl.setPixmap(
-            pm.scaled(self.preview_lbl.size() * 0.96, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-        )
+        if self.auto_crop_cb.isChecked():
+            cr = auto_crop_document_margins_rect(out, tol=22, pad=4)
+            if cr is not None:
+                out = out.copy(cr.toAlignedRect())
+        self._last_preview_pixmap = QPixmap.fromImage(out)
+        if not self._comparing_orig:
+            self._set_preview_pixmap(self._last_preview_pixmap)
 
     def _is_noop(self, params):
         return (
@@ -374,13 +429,29 @@ class DocumentEnhanceDialog(QDialog):
             and not params["grayscale"]
             and not params["remove_shadow"]
             and abs(params["deskew_deg"]) <= 0.05
+            and not self.auto_crop_cb.isChecked()
         )
 
     def render_full_pixmap(self):
         params = self._params()
         if self._is_noop(params):
             return self._source_pixmap
-        return QPixmap.fromImage(enhance_document_qimage(self._src_image, **params))
+        img = enhance_document_qimage(self._src_image, **params)
+        return QPixmap.fromImage(img)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._set_preview_pixmap(self._preview_src_pixmap if self._comparing_orig else self._last_preview_pixmap)
+
+    def closeEvent(self, event):
+        if self._preview_timer.isActive():
+            self._preview_timer.stop()
+        super().closeEvent(event)
+
+    def reject(self):
+        if self._preview_timer.isActive():
+            self._preview_timer.stop()
+        super().reject()
 
 
 class DimensionScaleDialog(QDialog):
@@ -425,6 +496,7 @@ class DimensionScaleDialog(QDialog):
         layout.addWidget(reset_btn)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
+        localize_button_box(buttons, ok_text="設定を適用", cancel_text="キャンセル")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

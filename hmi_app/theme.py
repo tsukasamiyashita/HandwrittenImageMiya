@@ -1,15 +1,98 @@
 """ライトモード固定テーマ定義"""
 
+import atexit
 import contextlib
-from PyQt6.QtCore import Qt
+import weakref
+from PyQt6.QtCore import QEvent, QLibraryInfo, QObject, QTranslator, Qt
 from PyQt6.QtGui import QColor, QFont, QPalette
+from PyQt6.QtWidgets import QDialogButtonBox, QMessageBox
 from hmi_app.constants import DEFAULT_FONT_FAMILY
+
+_STD_BTN_JA = {
+    "cancel": "キャンセル",
+    "close": "閉じる",
+    "yes": "はい",
+    "no": "いいえ",
+    "yes to all": "すべてはい",
+    "no to all": "すべていいえ",
+    "apply": "適用",
+    "reset": "リセット",
+    "discard": "破棄",
+    "save": "保存",
+    "open": "開く",
+    "help": "ヘルプ",
+    "retry": "再試行",
+    "ignore": "無視",
+    "abort": "中止",
+}
+
+
+class _JapaneseButtonFilter(QObject):
+    """Qt標準の英語ボタン表記（Cancel/Yes/No/Close等）を表示時に自動日本語化するイベントフィルタ"""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Show and isinstance(obj, (QDialogButtonBox, QMessageBox)):
+            for btn in obj.buttons():
+                raw = (btn.text() or "").replace("&", "").strip().lower()
+                ja = _STD_BTN_JA.get(raw)
+                if ja:
+                    btn.setText(ja)
+        return False
+
+
+def localize_button_box(button_box, *, ok_text=None, cancel_text="キャンセル", close_text="閉じる"):
+    """QDialogButtonBoxの標準ボタンを明示的に日本語表記へ揃える"""
+    if button_box is None:
+        return
+    if ok_text is not None:
+        b = button_box.button(QDialogButtonBox.StandardButton.Ok)
+        if b is not None:
+            b.setText(ok_text)
+    if cancel_text is not None:
+        b = button_box.button(QDialogButtonBox.StandardButton.Cancel)
+        if b is not None:
+            b.setText(cancel_text)
+    if close_text is not None:
+        b = button_box.button(QDialogButtonBox.StandardButton.Close)
+        if b is not None:
+            b.setText(close_text)
 
 
 def apply_light_theme(app):
     """OSがダークモードであってもアプリ全体を常に完全なライトモードに固定する"""
     app.setStyle("Fusion")
     app.setFont(QFont(DEFAULT_FONT_FAMILY, 9))
+
+    # Qt標準ダイアログ・メッセージボックスのボタンを日本語へ統一（PyInstaller環境でも確実動作）
+    if not hasattr(app, "_hmi_jp_translator"):
+        tr = QTranslator(app)
+        tdir = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+        if tdir and tr.load("qtbase_ja", tdir):
+            app.installTranslator(tr)
+        app._hmi_jp_translator = tr
+    if not hasattr(app, "_hmi_jp_btn_filter"):
+        flt = _JapaneseButtonFilter(app)
+        app.installEventFilter(flt)
+        app._hmi_jp_btn_filter = flt
+        app_ref = weakref.ref(app)
+        flt_ref = weakref.ref(flt)
+
+        def _cleanup_jp_filter():
+            with contextlib.suppress(Exception):
+                from hmi_app.helpers import _is_qt_alive
+                a = app_ref()
+                f = flt_ref()
+                if a is not None and f is not None and _is_qt_alive(a) and _is_qt_alive(f):
+                    a.removeEventFilter(f)
+            with contextlib.suppress(Exception):
+                from hmi_app.icons import clear_icon_cache
+                clear_icon_cache()
+            with contextlib.suppress(Exception):
+                from hmi_app.v31_stamps import StampImportPreviewDialog
+                StampImportPreviewDialog._CHECKER_TILE = None
+
+        app.aboutToQuit.connect(_cleanup_jp_filter)
+        atexit.register(_cleanup_jp_filter)
 
     # Qt 6.8以降ではカラースキームも明示的にLightへ固定
     hints = app.styleHints()

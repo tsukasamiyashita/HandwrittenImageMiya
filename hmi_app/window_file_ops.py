@@ -20,6 +20,7 @@ from hmi_app.helpers import (
     _natural_sort_key,
     _normalize_recent_files,
     _write_json_atomic,
+    create_progress_dialog,
     qimage_to_bytes,
     render_pdf_page_to_pixmap,
 )
@@ -1174,14 +1175,26 @@ class FileOpsMixin:
             pdf_mod = _get_pymupdf()
             out_doc = pdf_mod.open()
             total_pages_written = 0
+            est_total_pages = sum(max(1, t.total_page_count()) for t in tabs)
+            prog = create_progress_dialog(self, "まとめPDF保存中", "複数タブをPDFへ書き出しています...", est_total_pages) if est_total_pages >= 8 else None
+            cancelled = False
             try:
                 for tab in tabs:
+                    if cancelled:
+                        break
                     if tab.scene.pending_text_item is not None:
                         tab.scene.removeItem(tab.scene.pending_text_item)
                         tab.scene.pending_text_item = None
                     if tab.current_pdf_doc is not None and len(tab.current_pdf_doc) > 0:
                         self._stash_tab_pdf_page_state(tab)
                         for i in range(len(tab.current_pdf_doc)):
+                            if prog is not None:
+                                prog.setLabelText(f"PDFへ書き出し中... ({total_pages_written + 1} / {est_total_pages} ページ)")
+                                prog.setValue(total_pages_written)
+                                QApplication.processEvents()
+                                if prog.wasCanceled():
+                                    cancelled = True
+                                    break
                             orig_rect = tab.current_pdf_doc.load_page(i).rect
                             if i in tab.pdf_modified_pages:
                                 if (not tab.is_continuous_active) and i == tab.current_pdf_page:
@@ -1209,6 +1222,13 @@ class FileOpsMixin:
                     elif tab.virtual_page_count > 1:
                         self._stash_tab_pdf_page_state(tab)
                         for i in range(tab.virtual_page_count):
+                            if prog is not None:
+                                prog.setLabelText(f"PDFへ書き出し中... ({total_pages_written + 1} / {est_total_pages} ページ)")
+                                prog.setValue(total_pages_written)
+                                QApplication.processEvents()
+                                if prog.wasCanceled():
+                                    cancelled = True
+                                    break
                             if (not tab.is_continuous_active) and i == tab.current_pdf_page:
                                 img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
                             else:
@@ -1218,11 +1238,22 @@ class FileOpsMixin:
                             new_page.insert_image(new_page.rect, stream=img_bytes)
                             total_pages_written += 1
                     else:
+                        if prog is not None:
+                            prog.setLabelText(f"PDFへ書き出し中... ({total_pages_written + 1} / {est_total_pages} ページ)")
+                            prog.setValue(total_pages_written)
+                            QApplication.processEvents()
+                            if prog.wasCanceled():
+                                cancelled = True
+                                break
                         img = self._render_scene_to_image(tab.scene, Qt.GlobalColor.white)
                         img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=None)
                         new_page = out_doc.new_page(width=float(processed.width()), height=float(processed.height()))
                         new_page.insert_image(new_page.rect, stream=img_bytes)
                         total_pages_written += 1
+
+                if cancelled:
+                    self.show_toast("まとめPDFの保存をキャンセルしました", 2000)
+                    return False
 
                 norm_target = os.path.normcase(os.path.abspath(file_path))
                 conflicting_tabs = [
@@ -1267,6 +1298,8 @@ class FileOpsMixin:
                     self._save_pdf_doc_atomic(out_doc, file_path)
                     out_doc = None
             finally:
+                if prog is not None:
+                    prog.close()
                 if out_doc is not None and not getattr(out_doc, "is_closed", False):
                     out_doc.close()
 
@@ -1292,43 +1325,66 @@ class FileOpsMixin:
             if self.current_pdf_doc is not None and len(self.current_pdf_doc) > 0:
                 self._stash_current_pdf_page_state()
                 total_pages = len(self.current_pdf_doc)
+                prog = create_progress_dialog(self, "PDF保存中", "PDFページを書き出しています...", total_pages) if total_pages >= 8 else None
+                try:
+                    for i in range(total_pages):
+                        if prog is not None:
+                            prog.setLabelText(f"PDF保存中... ({i + 1} / {total_pages} ページ)")
+                            prog.setValue(i)
+                            QApplication.processEvents()
+                            if prog.wasCanceled():
+                                self.show_toast("PDFの保存をキャンセルしました", 2000)
+                                return False
+                        orig_page = self.current_pdf_doc.load_page(i)
+                        orig_rect = orig_page.rect
+                        if i in self.pdf_modified_pages:
+                            if (not was_continuous) and i == self.current_pdf_page:
+                                img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
+                            elif i in self.pdf_page_states:
+                                img = self._render_state_to_image(self.pdf_page_states[i], Qt.GlobalColor.white)
+                            else:
+                                out_doc.insert_pdf(self.current_pdf_doc, from_page=i, to_page=i)
+                                continue
+                            img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=orig_rect)
 
-                for i in range(total_pages):
-                    orig_page = self.current_pdf_doc.load_page(i)
-                    orig_rect = orig_page.rect
-                    if i in self.pdf_modified_pages:
-                        if (not was_continuous) and i == self.current_pdf_page:
-                            img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
-                        elif i in self.pdf_page_states:
-                            img = self._render_state_to_image(self.pdf_page_states[i], Qt.GlobalColor.white)
+                            # 余白変更による縦横比変化があれば反映
+                            scale_pt = orig_rect.width / max(1.0, float(processed.width()))
+                            page_w = orig_rect.width
+                            page_h = float(processed.height()) * scale_pt
+                            new_page = out_doc.new_page(width=page_w, height=page_h)
+                            new_page.insert_image(new_page.rect, stream=img_bytes)
+                        elif opts["pdf_recompress_all"]:
+                            img = self._render_pdf_page_qimage(orig_page, opts["pdf_dpi"])
+                            img_bytes, _ = self._encode_pdf_image_bytes(img, opts, orig_rect=orig_rect)
+                            new_page = out_doc.new_page(width=orig_rect.width, height=orig_rect.height)
+                            new_page.insert_image(new_page.rect, stream=img_bytes)
                         else:
                             out_doc.insert_pdf(self.current_pdf_doc, from_page=i, to_page=i)
-                            continue
-                        img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=orig_rect)
-
-                        # 余白変更による縦横比変化があれば反映
-                        scale_pt = orig_rect.width / max(1.0, float(processed.width()))
-                        page_w = orig_rect.width
-                        page_h = float(processed.height()) * scale_pt
-                        new_page = out_doc.new_page(width=page_w, height=page_h)
-                        new_page.insert_image(new_page.rect, stream=img_bytes)
-                    elif opts["pdf_recompress_all"]:
-                        img = self._render_pdf_page_qimage(orig_page, opts["pdf_dpi"])
-                        img_bytes, _ = self._encode_pdf_image_bytes(img, opts, orig_rect=orig_rect)
-                        new_page = out_doc.new_page(width=orig_rect.width, height=orig_rect.height)
-                        new_page.insert_image(new_page.rect, stream=img_bytes)
-                    else:
-                        out_doc.insert_pdf(self.current_pdf_doc, from_page=i, to_page=i)
+                finally:
+                    if prog is not None:
+                        prog.close()
             elif self.virtual_page_count > 1:
                 self._stash_current_pdf_page_state()
-                for i in range(self.virtual_page_count):
-                    if (not was_continuous) and i == self.current_pdf_page:
-                        img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
-                    else:
-                        img = self._render_state_to_image(self.pdf_page_states[i], Qt.GlobalColor.white)
-                    img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=None)
-                    new_page = out_doc.new_page(width=float(processed.width()), height=float(processed.height()))
-                    new_page.insert_image(new_page.rect, stream=img_bytes)
+                prog = create_progress_dialog(self, "PDF保存中", "PDFページを書き出しています...", self.virtual_page_count) if self.virtual_page_count >= 8 else None
+                try:
+                    for i in range(self.virtual_page_count):
+                        if prog is not None:
+                            prog.setLabelText(f"PDF保存中... ({i + 1} / {self.virtual_page_count} ページ)")
+                            prog.setValue(i)
+                            QApplication.processEvents()
+                            if prog.wasCanceled():
+                                self.show_toast("PDFの保存をキャンセルしました", 2000)
+                                return False
+                        if (not was_continuous) and i == self.current_pdf_page:
+                            img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
+                        else:
+                            img = self._render_state_to_image(self.pdf_page_states[i], Qt.GlobalColor.white)
+                        img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=None)
+                        new_page = out_doc.new_page(width=float(processed.width()), height=float(processed.height()))
+                        new_page.insert_image(new_page.rect, stream=img_bytes)
+                finally:
+                    if prog is not None:
+                        prog.close()
             else:
                 img = self._render_scene_to_image(self.scene, Qt.GlobalColor.white)
                 img_bytes, processed = self._encode_pdf_image_bytes(img, opts, orig_rect=None)
@@ -1444,6 +1500,7 @@ class FileOpsMixin:
         self.update_ui_state()
         size_txt = self._safe_file_size_suffix(file_path)
         self.show_toast(f"PDFとして保存しました{size_txt}")
+        return True
     def perform_actual_save(self, file_path, save_opts=None):
         """指定されたパスに実際に保存処理を行い、成功時はTrueを返す"""
         opts = normalize_save_options(save_opts)
@@ -1509,8 +1566,7 @@ class FileOpsMixin:
                 return True
 
             if save_ext == ".pdf":
-                self._save_pdf_file(file_path, save_opts=opts)
-                return True
+                return bool(self._save_pdf_file(file_path, save_opts=opts))
 
             # 画像保存（JPEGは白背景で透過黒化を防止、PNGは透過維持）
             image = self._render_current_export_image(save_ext)
@@ -1656,6 +1712,8 @@ class FileOpsMixin:
             self._status_temp_timer.stop()
         if hasattr(self, "_pen_width_save_timer") and _is_qt_alive(self._pen_width_save_timer):
             self._pen_width_save_timer.stop()
+        if hasattr(self, "toast") and _is_qt_alive(self.toast) and _is_qt_alive(self.toast._timer):
+            self.toast._timer.stop()
         from hmi_app.v31_backup import clear_autosave_snapshot
         clear_autosave_snapshot()
         self._is_closing = True

@@ -4,9 +4,9 @@ import os
 import time
 from PyQt6.QtCore import QRect, QSize, QTimer, Qt
 from PyQt6.QtGui import QAction, QActionGroup, QDoubleValidator, QGuiApplication, QIcon, QKeySequence
-from PyQt6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QStatusBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox, QStatusBar, QTabWidget, QToolBar, QToolButton, QVBoxLayout, QWidget
 from hmi_app.constants import ALLOWED_PDF_NAV_WHEEL_MODES, APP_NAME, LINE_OPTIONS, SETTINGS_FILENAME, SHAPE_OPTIONS, STAMP_PRESETS
-from hmi_app.helpers import _is_qt_alive, _normalize_recent_files, resource_path
+from hmi_app.helpers import _is_qt_alive, _normalize_recent_files, create_progress_dialog, resource_path
 from hmi_app.icons import get_svg_icon
 from hmi_app.items import (
     ArrowItem,
@@ -29,7 +29,7 @@ from hmi_app.items import (
 from hmi_app.dialogs import AboutDialog, CropActionBar, HelpCenterDialog, PageThumbnailPanel, ToastBanner
 from hmi_app.v31_backup import clear_autosave_snapshot, has_autosave_snapshot, load_autosave_snapshot, save_autosave_snapshot
 from hmi_app.v31_panels import AnnotationListPanel
-from hmi_app.v31_pdf_extras import PdfSearchBar, search_pdf_matches
+from hmi_app.v31_pdf_extras import PdfSearchBar, PdfTextSelectionBar, search_pdf_matches
 from hmi_app.v31_stamps import sanitize_saved_stamps
 from hmi_app.v31_styles import sanitize_my_styles
 
@@ -136,6 +136,9 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.pdf_search_bar.nextRequested.connect(lambda: self._jump_pdf_search(1))
         self.pdf_search_bar.prevRequested.connect(lambda: self._jump_pdf_search(-1))
         self.pdf_search_bar.closeRequested.connect(self._close_pdf_search)
+        self.pdf_search_bar.matchIndexSelected.connect(self._focus_pdf_search_match)
+        self.pdf_search_bar.highlightAllRequested.connect(lambda: self.annotate_pdf_search_matches("marker"))
+        self.pdf_search_bar.redactAllRequested.connect(lambda m: self.annotate_pdf_search_matches("redact", mode=m))
         central_layout.addWidget(self.pdf_search_bar)
 
         workspace_row = QWidget(central_container)
@@ -242,6 +245,13 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.crop_bar = CropActionBar(central_container)
         self.crop_bar.confirmClicked.connect(self.confirm_crop)
         self.crop_bar.cancelClicked.connect(self.cancel_crop)
+
+        self.pdf_sel_bar = PdfTextSelectionBar(central_container)
+        self.pdf_sel_bar.copyRequested.connect(self._shortcut_copy)
+        self.pdf_sel_bar.markerRequested.connect(lambda: self.annotate_pdf_text_selection("marker"))
+        self.pdf_sel_bar.underlineRequested.connect(lambda: self.annotate_pdf_text_selection("underline"))
+        self.pdf_sel_bar.strikeRequested.connect(lambda: self.annotate_pdf_text_selection("strike"))
+        self.pdf_sel_bar.redactRequested.connect(lambda m: self.annotate_pdf_text_selection("redact", mode=m))
 
         self.doc_tabs.currentChanged.connect(self._on_tab_changed)
         self.doc_tabs.tabCloseRequested.connect(self.close_tab)
@@ -386,6 +396,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             self.toast._reposition()
         if self.crop_bar.isVisible():
             self.crop_bar.reposition()
+        if hasattr(self, "pdf_sel_bar") and _is_qt_alive(self.pdf_sel_bar) and self.pdf_sel_bar.isVisible() and _is_qt_alive(self.scene):
+            self.scene._emit_pdf_selection_state()
     def keyPressEvent(self, event):
         """テキスト入力中でなければ1キーでツールや太さを瞬時に切り替える"""
         if not self._is_text_input_focused():
@@ -546,11 +558,13 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.print_preview_action.setToolTip("ライブ印刷プレビュー画面でプリンター・部数・用紙を選んで印刷 (Ctrl+Alt+P)")
         self.print_preview_action.triggered.connect(self.open_print_preview)
 
-        self.print_direct_action = QAction("🖨️ OSの印刷画面（詳細設定）...", self)
+        self.print_direct_action = QAction("OSの印刷画面（詳細設定）...", self)
+        self.print_direct_action.setIcon(get_svg_icon("printer", size=14))
         self.print_direct_action.setToolTip("Windows標準の印刷画面を開きます（OS仕様により画面内にプレビューは表示されません）")
         self.print_direct_action.triggered.connect(self.print_document)
 
-        self.save_settings_action = QAction("⚙️ 設定を保存", self)
+        self.save_settings_action = QAction("設定を保存", self)
+        self.save_settings_action.setIcon(get_svg_icon("settings", size=14))
         self.save_settings_action.setToolTip(
             f"現在の表示・移動方法・上書き保護・描画初期設定をアプリと同じ場所に保存します ({SETTINGS_FILENAME})"
         )
@@ -568,33 +582,34 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.brush_color_action.setToolTip("図形・吹き出し・文字背景・余白の塗りつぶし色を選択")
         self.brush_color_action.triggered.connect(self.choose_brush_color)
 
-        self.overwrite_protect_action = QAction("🔒 このタブを上書き禁止にする", self)
+        self.overwrite_protect_action = QAction("このタブを上書き禁止にする", self)
+        self.overwrite_protect_action.setIcon(get_svg_icon("lock", size=14))
         self.overwrite_protect_action.setCheckable(True)
         self.overwrite_protect_action.setChecked(False)
         self.overwrite_protect_action.setToolTip("現在のタブへの上書き保存を禁止します")
         self.overwrite_protect_action.triggered.connect(self.toggle_overwrite_protection)
 
-        self.pdf_overwrite_default_action = QAction("PDFを開いたときの初期設定: 🔒 上書き禁止にする", self)
+        self.pdf_overwrite_default_action = QAction("PDFを開いたときの初期設定: 上書き禁止にする", self)
         self.pdf_overwrite_default_action.setCheckable(True)
         self.pdf_overwrite_default_action.setChecked(self.pdf_overwrite_protected)
         self.pdf_overwrite_default_action.setToolTip(
-            "オンにすると、PDFファイルを開いたときに自動で「🔒 上書き禁止中」が有効になります（「⚙️ 設定保存」で次回起動時も維持）"
+            "オンにすると、PDFファイルを開いたときに自動で「上書き禁止中」が有効になります（「設定保存」で次回起動時も維持）"
         )
         self.pdf_overwrite_default_action.triggered.connect(self.set_pdf_overwrite_default)
 
-        self.image_overwrite_default_action = QAction("画像を開いたときの初期設定: 🔒 上書き禁止にする", self)
+        self.image_overwrite_default_action = QAction("画像を開いたときの初期設定: 上書き禁止にする", self)
         self.image_overwrite_default_action.setCheckable(True)
         self.image_overwrite_default_action.setChecked(self.image_overwrite_protected)
         self.image_overwrite_default_action.setToolTip(
-            "オンにすると、PNG/JPG等の画像を開いたときも自動で「🔒 上書き禁止中」が有効になります（「⚙️ 設定保存」で次回起動時も維持）"
+            "オンにすると、PNG/JPG等の画像を開いたときも自動で「上書き禁止中」が有効になります（「設定保存」で次回起動時も維持）"
         )
         self.image_overwrite_default_action.triggered.connect(self.set_image_overwrite_default)
 
-        self.hwi_overwrite_default_action = QAction("プロジェクト(.hwi)を開いたときの初期設定: 🔒 上書き禁止にする", self)
+        self.hwi_overwrite_default_action = QAction("プロジェクト(.hwi)を開いたときの初期設定: 上書き禁止にする", self)
         self.hwi_overwrite_default_action.setCheckable(True)
         self.hwi_overwrite_default_action.setChecked(self.hwi_overwrite_protected)
         self.hwi_overwrite_default_action.setToolTip(
-            "オンにすると、プロジェクトファイル(.hwi)を開いたときも自動で「🔒 上書き禁止中」が有効になり上書きを防ぎます（「⚙️ 設定保存」で次回起動時も維持）"
+            "オンにすると、プロジェクトファイル(.hwi)を開いたときも自動で「上書き禁止中」が有効になり上書きを防ぎます（「設定保存」で次回起動時も維持）"
         )
         self.hwi_overwrite_default_action.triggered.connect(self.set_hwi_overwrite_default)
 
@@ -647,16 +662,19 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         file_menu = menubar.addMenu("ファイル")
 
         new_canvas_act = QAction("新規キャンバス作成...", self)
+        new_canvas_act.setIcon(get_svg_icon("file_plus", size=14))
         new_canvas_act.setShortcut(QKeySequence("Ctrl+N"))
         new_canvas_act.triggered.connect(self.create_new_canvas)
         file_menu.addAction(new_canvas_act)
 
         new_tab_act = QAction("新しいタブを開く", self)
+        new_tab_act.setIcon(get_svg_icon("tab_plus", size=14))
         new_tab_act.setShortcut(QKeySequence("Ctrl+T"))
         new_tab_act.triggered.connect(lambda: self.new_empty_tab(switch=True))
         file_menu.addAction(new_tab_act)
 
         close_tab_act = QAction("現在のタブを閉じる", self)
+        close_tab_act.setIcon(get_svg_icon("tab_close", size=14))
         close_tab_act.setShortcut(QKeySequence("Ctrl+W"))
         close_tab_act.triggered.connect(lambda _checked=False: self.close_tab())
         file_menu.addAction(close_tab_act)
@@ -664,20 +682,24 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         file_menu.addAction(self.open_action)
 
         open_clip_act = QAction("クリップボードから新規作成", self)
+        open_clip_act.setIcon(get_svg_icon("clipboard_in", size=14))
         open_clip_act.setShortcut(QKeySequence("Ctrl+Shift+V"))
         open_clip_act.triggered.connect(self.open_from_clipboard)
         file_menu.addAction(open_clip_act)
 
         capture_act = QAction("画面を撮影して開く (範囲選択)", self)
+        capture_act.setIcon(get_svg_icon("camera", size=14))
         capture_act.setShortcut(QKeySequence("Ctrl+Shift+A"))
         capture_act.triggered.connect(lambda: self.start_screen_capture(insert_as_annotation=False))
         file_menu.addAction(capture_act)
 
         capture_ins_act = QAction("画面を撮影して注釈画像として挿入", self)
+        capture_ins_act.setIcon(get_svg_icon("image_plus", size=14))
         capture_ins_act.triggered.connect(lambda: self.start_screen_capture(insert_as_annotation=True))
         file_menu.addAction(capture_ins_act)
 
         recapture_act = QAction("直前と同じ範囲を再撮影", self)
+        recapture_act.setIcon(get_svg_icon("camera", size=14))
         recapture_act.setShortcut(QKeySequence("Ctrl+Shift+R"))
         recapture_act.triggered.connect(self.recapture_last_region)
         file_menu.addAction(recapture_act)
@@ -694,6 +716,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         file_menu.addAction(self.save_project_action)
 
         save_proj_as_act = QAction("名前を付けてプロジェクト保存...", self)
+        save_proj_as_act.setIcon(get_svg_icon("package", size=14))
         save_proj_as_act.triggered.connect(self.save_project_as)
         file_menu.addAction(save_proj_as_act)
 
@@ -702,12 +725,14 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         file_menu.addAction(self.file_tools_action)
 
         sensitive_act = QAction("PDFの個人情報・機密候補チェック...", self)
+        sensitive_act.setIcon(get_svg_icon("shield", size=14))
         sensitive_act.triggered.connect(self.open_sensitive_info_dialog)
         file_menu.addAction(sensitive_act)
 
         file_menu.addSeparator()
 
         self.copy_canvas_action = QAction("完成画像をクリップボードにコピー", self)
+        self.copy_canvas_action.setIcon(get_svg_icon("clipboard_copy", size=14))
         self.copy_canvas_action.setShortcut(QKeySequence("Ctrl+Shift+C"))
         self.copy_canvas_action.triggered.connect(self.copy_canvas_to_clipboard)
         file_menu.addAction(self.copy_canvas_action)
@@ -719,7 +744,8 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
 
         file_menu.addSeparator()
 
-        overwrite_default_menu = file_menu.addMenu("🔒 上書き保護の初期設定")
+        overwrite_default_menu = file_menu.addMenu("上書き保護の初期設定")
+        overwrite_default_menu.setIcon(get_svg_icon("lock", size=14))
         overwrite_default_menu.addAction(self.pdf_overwrite_default_action)
         overwrite_default_menu.addAction(self.image_overwrite_default_action)
         overwrite_default_menu.addAction(self.hwi_overwrite_default_action)
@@ -737,6 +763,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         file_menu.addSeparator()
 
         exit_act = QAction("終了", self)
+        exit_act.setIcon(get_svg_icon("log_out", size=14))
         exit_act.setShortcut(QKeySequence("Alt+F4"))
         exit_act.triggered.connect(self.close)
         file_menu.addAction(exit_act)
@@ -753,12 +780,14 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         edit_menu.addAction(self.cut_action)
         edit_menu.addAction(self.paste_action)
 
-        dup_act = QAction("📄 複製", self)
+        dup_act = QAction("複製", self)
+        dup_act.setIcon(get_svg_icon("copy_plus", size=14))
         dup_act.setShortcut(QKeySequence("Ctrl+D"))
         dup_act.triggered.connect(self._shortcut_duplicate)
         edit_menu.addAction(dup_act)
 
-        sel_all_act = QAction("☑️ すべて選択", self)
+        sel_all_act = QAction("すべて選択", self)
+        sel_all_act.setIcon(get_svg_icon("check_square", size=14))
         sel_all_act.setShortcut(QKeySequence("Ctrl+A"))
         sel_all_act.triggered.connect(self._shortcut_select_all)
         edit_menu.addAction(sel_all_act)
@@ -767,27 +796,32 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
 
         edit_menu.addSeparator()
 
-        group_act = QAction("🔗 選択した注釈をグループ化", self)
+        group_act = QAction("選択した注釈をグループ化", self)
+        group_act.setIcon(get_svg_icon("group", size=14))
         group_act.setShortcut(QKeySequence("Ctrl+Shift+G"))
         group_act.triggered.connect(self.group_selected_items)
         edit_menu.addAction(group_act)
 
-        ungroup_act = QAction("🔓 グループ解除", self)
+        ungroup_act = QAction("グループ解除", self)
+        ungroup_act.setIcon(get_svg_icon("ungroup", size=14))
         ungroup_act.setShortcut(QKeySequence("Ctrl+Alt+G"))
         ungroup_act.triggered.connect(self.ungroup_selected_items)
         edit_menu.addAction(ungroup_act)
 
-        copy_style_act = QAction("🎨 書式をコピー", self)
+        copy_style_act = QAction("書式をコピー", self)
+        copy_style_act.setIcon(get_svg_icon("palette", size=14))
         copy_style_act.setShortcut(QKeySequence("Ctrl+Alt+C"))
         copy_style_act.triggered.connect(self.copy_selected_style)
         edit_menu.addAction(copy_style_act)
 
-        paste_style_act = QAction("🖌️ 書式を貼り付け", self)
+        paste_style_act = QAction("書式を貼り付け", self)
+        paste_style_act.setIcon(get_svg_icon("brush_style", size=14))
         paste_style_act.setShortcut(QKeySequence("Ctrl+Alt+V"))
         paste_style_act.triggered.connect(self.paste_style_to_selected)
         edit_menu.addAction(paste_style_act)
 
-        align_menu = edit_menu.addMenu("📐 選択アイテムの整列・配置")
+        align_menu = edit_menu.addMenu("選択アイテムの整列・配置")
+        align_menu.setIcon(get_svg_icon("align", size=14))
         for label, mode in (
             ("左揃え", "left"),
             ("左右中央揃え", "hcenter"),
@@ -818,38 +852,47 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         pdf_text_sel_act.triggered.connect(lambda: self.set_tool("pdf_text_select"))
         edit_menu.addAction(pdf_text_sel_act)
 
-        stitch_act = QAction("🖼️ 画像を並べて連結 (Before / After 比較)...", self)
+        stitch_act = QAction("画像を並べて連結 (Before / After 比較)...", self)
+        stitch_act.setIcon(get_svg_icon("columns", size=14))
         stitch_act.triggered.connect(self.stitch_canvas_image)
         edit_menu.addAction(stitch_act)
 
-        frame_shadow_act = QAction("🖼️ 外周に枠線・ドロップシャドウを追加...", self)
+        frame_shadow_act = QAction("外周に枠線・ドロップシャドウを追加...", self)
+        frame_shadow_act.setIcon(get_svg_icon("frame", size=14))
         frame_shadow_act.triggered.connect(self.add_canvas_frame_and_shadow)
         edit_menu.addAction(frame_shadow_act)
 
-        enhance_act = QAction("✨ 書類を見やすく補正（明るさ・コントラスト・傾き）...", self)
+        enhance_act = QAction("書類を見やすく補正（明るさ・コントラスト・傾き）...", self)
+        enhance_act.setIcon(get_svg_icon("sparkles", size=14))
         enhance_act.triggered.connect(self.open_document_enhance_dialog)
         edit_menu.addAction(enhance_act)
 
-        rotate_menu = edit_menu.addMenu("↻ キャンバスを回転")
+        rotate_menu = edit_menu.addMenu("キャンバスを回転")
+        rotate_menu.setIcon(get_svg_icon("rotate_cw", size=14))
         rot_cw = QAction("右に90°回転", self)
+        rot_cw.setIcon(get_svg_icon("rotate_cw", size=14))
         rot_cw.triggered.connect(lambda: self.rotate_canvas(90))
         rotate_menu.addAction(rot_cw)
 
         rot_ccw = QAction("左に90°回転", self)
+        rot_ccw.setIcon(get_svg_icon("rotate_ccw", size=14))
         rot_ccw.triggered.connect(lambda: self.rotate_canvas(-90))
         rotate_menu.addAction(rot_ccw)
 
         rot_180 = QAction("180°回転", self)
+        rot_180.setIcon(get_svg_icon("rotate_cw", size=14))
         rot_180.triggered.connect(lambda: self.rotate_canvas(180))
         rotate_menu.addAction(rot_180)
 
         edit_menu.addSeparator()
 
-        stamp_num_act = QAction("🔢 連番スタンプの次番号を設定...", self)
+        stamp_num_act = QAction("連番スタンプの次番号を設定...", self)
+        stamp_num_act.setIcon(get_svg_icon("hash", size=14))
         stamp_num_act.triggered.connect(self.configure_next_stamp_number)
         edit_menu.addAction(stamp_num_act)
 
-        preset_stamp_menu = edit_menu.addMenu("🏷️ 定型スタンプの種類を選択")
+        preset_stamp_menu = edit_menu.addMenu("定型スタンプの種類を選択")
+        preset_stamp_menu.setIcon(get_svg_icon("tag", size=14))
         for preset in STAMP_PRESETS:
             p_lbl, _, _ = preset
             p_act = QAction(p_lbl, self)
@@ -923,22 +966,27 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         draw_menu.addSeparator()
 
         my_styles_act = QAction("マイスタイル管理（お気に入り書式）...", self)
+        my_styles_act.setIcon(get_svg_icon("palette", size=14))
         my_styles_act.triggered.connect(self.open_my_styles_dialog)
         draw_menu.addAction(my_styles_act)
 
         saved_stamps_act = QAction("署名・はんこ画像の登録 / 押印...", self)
+        saved_stamps_act.setIcon(get_svg_icon("stamp", size=14))
         saved_stamps_act.triggered.connect(self.open_saved_stamps_dialog)
         draw_menu.addAction(saved_stamps_act)
 
         date_stamp_act = QAction("日付印（確認印・検印）を作成...", self)
+        date_stamp_act.setIcon(get_svg_icon("calendar", size=14))
         date_stamp_act.triggered.connect(self.open_date_stamp_dialog)
         draw_menu.addAction(date_stamp_act)
 
         watermark_act = QAction("透かし（ウォーターマーク）を追加...", self)
+        watermark_act.setIcon(get_svg_icon("droplet", size=14))
         watermark_act.triggered.connect(self.open_watermark_dialog)
         draw_menu.addAction(watermark_act)
 
         dim_scale_act = QAction("寸法・計測の縮尺設定...", self)
+        dim_scale_act.setIcon(get_svg_icon("ruler", size=14))
         dim_scale_act.triggered.connect(self.open_dimension_scale_dialog)
         draw_menu.addAction(dim_scale_act)
 
@@ -946,11 +994,13 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         view_menu = menubar.addMenu("表示")
 
         zi_act = QAction("拡大", self)
+        zi_act.setIcon(get_svg_icon("zoom_in", size=14))
         zi_act.setShortcuts([QKeySequence("Ctrl++"), QKeySequence("Ctrl+=")])
         zi_act.triggered.connect(self.zoom_in)
         view_menu.addAction(zi_act)
 
         zo_act = QAction("縮小", self)
+        zo_act.setIcon(get_svg_icon("zoom_out", size=14))
         zo_act.setShortcut(QKeySequence("Ctrl+-"))
         zo_act.triggered.connect(self.zoom_out)
         view_menu.addAction(zo_act)
@@ -961,6 +1011,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         view_menu.addAction(zr_act)
 
         zf_act = QAction("画面に合わせる", self)
+        zf_act.setIcon(get_svg_icon("fit", size=14))
         zf_act.setShortcut(QKeySequence("Ctrl+9"))
         zf_act.triggered.connect(self.fit_to_view)
         view_menu.addAction(zf_act)
@@ -968,23 +1019,27 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         view_menu.addSeparator()
 
         self.grid_action = QAction("補助グリッドを表示", self)
+        self.grid_action.setIcon(get_svg_icon("grid", size=14))
         self.grid_action.setCheckable(True)
         self.grid_action.setShortcut(QKeySequence("Ctrl+G"))
         self.grid_action.triggered.connect(self.toggle_grid)
         view_menu.addAction(self.grid_action)
 
         self.snap_guides_action = QAction("図形・文字の吸着（スナップ）ガイドを表示", self)
+        self.snap_guides_action.setIcon(get_svg_icon("magnet", size=14))
         self.snap_guides_action.setCheckable(True)
         self.snap_guides_action.setChecked(bool(self._app_settings.get("show_snap_guides", True)))
         self.snap_guides_action.triggered.connect(self.toggle_snap_guides)
         view_menu.addAction(self.snap_guides_action)
 
         search_pdf_act = QAction("PDF内の文字を検索...", self)
+        search_pdf_act.setIcon(get_svg_icon("search", size=14))
         search_pdf_act.setShortcut(QKeySequence("Ctrl+F"))
         search_pdf_act.triggered.connect(self.open_pdf_search)
         view_menu.addAction(search_pdf_act)
 
         self.annotation_panel_action = QAction("注釈一覧パネルを表示", self)
+        self.annotation_panel_action.setIcon(get_svg_icon("list_panel", size=14))
         self.annotation_panel_action.setCheckable(True)
         self.annotation_panel_action.setShortcut(QKeySequence("Ctrl+Shift+L"))
         self.annotation_panel_action.triggered.connect(self.toggle_annotation_panel)
@@ -1018,30 +1073,36 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         # --- ヘルプメニュー ---
         help_menu = menubar.addMenu("ヘルプ")
 
-        help_center_action = QAction("📖 使い方ガイド / ヘルプセンター", self)
+        help_center_action = QAction("使い方ガイド / ヘルプセンター", self)
+        help_center_action.setIcon(get_svg_icon("book", size=14))
         help_center_action.setShortcut(QKeySequence("F1"))
         help_center_action.triggered.connect(lambda: self.show_help_center(0))
         help_menu.addAction(help_center_action)
 
-        tool_guide_action = QAction("🎨 ツール・機能ガイド", self)
+        tool_guide_action = QAction("ツール・機能ガイド", self)
+        tool_guide_action.setIcon(get_svg_icon("palette", size=14))
         tool_guide_action.triggered.connect(lambda: self.show_help_center(1))
         help_menu.addAction(tool_guide_action)
 
-        shortcuts_action = QAction("⌨️ キーボードショートカット一覧", self)
+        shortcuts_action = QAction("キーボードショートカット一覧", self)
+        shortcuts_action.setIcon(get_svg_icon("keyboard", size=14))
         shortcuts_action.triggered.connect(self.show_shortcuts_dialog)
         help_menu.addAction(shortcuts_action)
 
-        tips_action = QAction("💡 素早く伝えるコツ・Q&A", self)
+        tips_action = QAction("素早く伝えるコツ・Q&A", self)
+        tips_action.setIcon(get_svg_icon("lightbulb", size=14))
         tips_action.triggered.connect(lambda: self.show_help_center(3))
         help_menu.addAction(tips_action)
 
-        readme_action = QAction("📄 Readmeを表示", self)
+        readme_action = QAction("Readmeを表示", self)
+        readme_action.setIcon(get_svg_icon("book", size=14))
         readme_action.triggered.connect(self.show_readme)
         help_menu.addAction(readme_action)
 
         help_menu.addSeparator()
 
-        version_action = QAction("ℹ️ バージョン情報", self)
+        version_action = QAction("バージョン情報", self)
+        version_action.setIcon(get_svg_icon("info", size=14))
         version_action.triggered.connect(self.show_version_info)
         help_menu.addAction(version_action)
     def show_help_center(self, initial_tab=0):
@@ -1302,7 +1363,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.line_combo = QComboBox(self)
         self.line_combo.addItems([label for label, _ in LINE_OPTIONS])
         self.line_combo.setStyleSheet(
-            "QComboBox { min-width: 52px; max-width: 60px; font-size: 7.7pt; padding: 1px 2px; }"
+            "QComboBox { min-width: 68px; max-width: 78px; font-size: 7.7pt; padding: 1px 2px; }"
             "QComboBox::drop-down { width: 11px; }"
         )
         self.line_combo.setToolTip("線の種類を選択（カーブ矢印・折れ線矢印も選択可）")
@@ -1756,14 +1817,27 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             return
         self.undo_action.setEnabled(self.scene.can_undo())
         self.redo_action.setEnabled(self.scene.can_redo())
+        if self.scene.can_undo():
+            self.undo_action.setToolTip(
+                f"戻る: {self.scene.undo_label()}（残り {self.scene.undo_count()} 件） (Ctrl+Z)"
+            )
+        else:
+            self.undo_action.setToolTip("直前の操作を取り消す (Ctrl+Z)")
+        if self.scene.can_redo():
+            self.redo_action.setToolTip(
+                f"進む: {self.scene.redo_label()}（残り {self.scene.redo_count()} 件） (Ctrl+Y / Ctrl+Shift+Z)"
+            )
+        else:
+            self.redo_action.setToolTip("取り消した操作をやり直す (Ctrl+Y / Ctrl+Shift+Z)")
 
         has_selection = any(
             it != self.scene.bg_item and not isinstance(it, MarginHandleItem)
             for it in self.scene.selectedItems()
         )
+        has_pdf_text_sel = self.scene.current_tool == "pdf_text_select" and self.scene.has_pdf_text_selection()
         self.delete_action.setEnabled(has_selection)
         if hasattr(self, "copy_action"):
-            self.copy_action.setEnabled(has_selection)
+            self.copy_action.setEnabled(has_selection or has_pdf_text_sel)
         if hasattr(self, "cut_action"):
             self.cut_action.setEnabled(has_selection)
         if hasattr(self, "paste_action"):
@@ -1882,18 +1956,43 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         self.pdf_search_bar.open_and_focus()
         if self.pdf_search_bar.edit.text().strip():
             self._on_pdf_search_query(self.pdf_search_bar.edit.text())
-    def _apply_search_highlights_to_active_scene(self):
+    def _on_tab_pdf_text_selection_changed(self, tab, has_sel, scene_rect):
+        if self._is_closing or tab is not self._active_doc_tab or not hasattr(self, "pdf_sel_bar") or not _is_qt_alive(self.pdf_sel_bar):
+            return
+        if not has_sel or scene_rect is None or scene_rect.isEmpty() or not _is_qt_alive(tab.view):
+            self.pdf_sel_bar.hide()
+            if hasattr(self, "copy_action"):
+                self.update_ui_state()
+            return
+        vp = tab.view.viewport()
+        central = self.centralWidget()
+        if vp is None or central is None:
+            self.pdf_sel_bar.hide()
+            return
+        pts = [
+            central.mapFromGlobal(vp.mapToGlobal(tab.view.mapFromScene(scene_rect.topLeft()))),
+            central.mapFromGlobal(vp.mapToGlobal(tab.view.mapFromScene(scene_rect.bottomRight()))),
+        ]
+        x0 = min(p.x() for p in pts)
+        y0 = min(p.y() for p in pts)
+        x1 = max(p.x() for p in pts)
+        y1 = max(p.y() for p in pts)
+        self.pdf_sel_bar.show_near_rect(QRect(x0, y0, max(1, x1 - x0), max(1, y1 - y0)))
+        if hasattr(self, "copy_action"):
+            self.copy_action.setEnabled(True)
+
+    def _apply_search_highlights_to_active_scene(self, update_menu=False):
         tab = self._active_doc_tab
         if tab is None or not _is_qt_alive(tab.scene):
             return
         matches = self._pdf_search_matches
         if not matches:
             tab.scene.set_search_highlights([])
-            self.pdf_search_bar.set_match_status(-1, 0)
+            self.pdf_search_bar.set_match_status(-1, 0, matches=[] if update_menu else None)
             return
         active_idx = max(0, min(len(matches) - 1, self._pdf_search_index))
         self._pdf_search_index = active_idx
-        self.pdf_search_bar.set_match_status(active_idx, len(matches))
+        self.pdf_search_bar.set_match_status(active_idx, len(matches), matches=matches if update_menu else None)
 
         highlights = []
         if tab.is_continuous_active and tab.continuous_page_rects:
@@ -1925,11 +2024,26 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
             self._pdf_search_index = -1
             if tab is not None and _is_qt_alive(tab.scene):
                 tab.scene.set_search_highlights([])
-            self.pdf_search_bar.set_match_status(-1, 0)
+            self.pdf_search_bar.set_match_status(-1, 0, matches=[])
             return
-        self._pdf_search_matches = search_pdf_matches(tab.current_pdf_doc, query)
+        total_p = len(tab.current_pdf_doc)
+        prog = create_progress_dialog(self, "PDF検索中", "PDF内の文字を検索しています...", total_p) if (total_p >= 15 and (query or "").strip()) else None
+
+        def _prog_cb(p_idx, tot):
+            if prog is None:
+                return True
+            prog.setLabelText(f"PDF内を検索中... ({p_idx + 1} / {tot} ページ)")
+            prog.setValue(p_idx)
+            QApplication.processEvents()
+            return not prog.wasCanceled()
+
+        try:
+            self._pdf_search_matches = search_pdf_matches(tab.current_pdf_doc, query, progress_cb=_prog_cb)
+        finally:
+            if prog is not None:
+                prog.close()
         self._pdf_search_index = 0 if self._pdf_search_matches else -1
-        self._apply_search_highlights_to_active_scene()
+        self._apply_search_highlights_to_active_scene(update_menu=True)
         if self._pdf_search_matches:
             self._focus_pdf_search_match(0)
     def _focus_pdf_search_match(self, match_idx):

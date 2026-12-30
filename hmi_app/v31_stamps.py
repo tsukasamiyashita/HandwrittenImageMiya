@@ -1,8 +1,8 @@
 """署名・はんこ画像登録・日付印（確認印）・透かし（ウォーターマーク）機能"""
 
 import os
-from PyQt6.QtCore import QBuffer, QByteArray, QDate, QIODevice, QPointF, QRectF, Qt
-from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap
+from PyQt6.QtCore import QBuffer, QByteArray, QDate, QIODevice, QPointF, QRectF, QTimer, Qt
+from PyQt6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap, QTransform
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -12,7 +12,6 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -25,8 +24,10 @@ from PyQt6.QtWidgets import (
 )
 from hmi_app.color_picker import create_role_color_icon, pick_color_simple
 from hmi_app.constants import DEFAULT_FONT_FAMILY, FILE_DIALOG_IMAGE_PDF_FILTER
+from hmi_app.icons import get_svg_icon
 from hmi_app.image_io import load_qimage_any
 from hmi_app.serializer import base64_to_pixmap
+from hmi_app.theme import localize_button_box
 
 MAX_SAVED_STAMPS = 20
 MAX_STAMP_EDGE = 512
@@ -39,10 +40,15 @@ def remove_white_background(
     auto_crop=True,
     remove_shadow=True,
     clean_speckles=True,
+    ink_enhance="none",
+    rotation_deg=0,
 ):
-    """スキャンした印影・署名画像の影・ムラ・紙色を取り除き、numpyで高精度に透過・余白整理する"""
-    if qimage is None or qimage.isNull():
-        return QImage()
+    """スキャンした印影・署名画像の影・ムラ・紙色を取り除き、numpyで高精度に透過・補正・余白整理する"""
+    if qimage is None or qimage.isNull() or qimage.width() < 2 or qimage.height() < 2:
+        return QImage() if (qimage is None or qimage.isNull()) else qimage
+    rot = int(rotation_deg) % 360
+    if rot != 0:
+        qimage = qimage.transformed(QTransform().rotate(float(rot)), Qt.TransformationMode.SmoothTransformation)
     import numpy as np
     from PIL import Image, ImageFilter
     from hmi_app.image_io import pil_image_to_qimage, qimage_to_pil_image
@@ -65,7 +71,6 @@ def remove_white_background(
         bg_small = bg_small.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(radius=5.0))
         bg_full = bg_small.resize((w, h), Image.Resampling.BILINEAR)
         bg_arr = np.maximum(np.asarray(bg_full, dtype=np.float32), 64.0)
-        # 極端に暗い箇所まで白飛びさせないよう穏やかに正規化
         rgb = np.clip(rgb * (252.0 / bg_arr[..., None]), 0.0, 255.0)
 
     # 2. 外周4辺のピクセル中央値から実際の紙の色味（白・クリーム・薄灰）を推定
@@ -95,7 +100,6 @@ def remove_white_background(
     dist_hi = dist_lo + 26.0
     dist_alpha = np.clip((dist - dist_lo) / (dist_hi - dist_lo), 0.0, 1.0)
     new_a = np.maximum(lum_alpha, dist_alpha)
-    # 明確に明るく紙色に近い領域は完全透明へスナップして薄い残りを解消
     paper_like = (lum >= thr - 2.0) & (dist <= dist_lo + 4.0)
     new_a = np.where(paper_like, 0.0, new_a)
     alpha = np.minimum(orig_a, new_a)
@@ -119,11 +123,29 @@ def remove_white_background(
         dehalo = (rgb[edge] - (1.0 - alpha[edge, None]) * paper_rgb) / denom
         rgb[edge] = np.clip(dehalo, 0.0, 255.0)
 
+    # 6. インクくっきり補正（朱肉 / 黒インク）
+    ink_mask = alpha > 0.05
+    if ink_enhance == "red_seal" and np.any(ink_mask):
+        r = rgb[ink_mask, 0]
+        g = rgb[ink_mask, 1]
+        b = rgb[ink_mask, 2]
+        rgb[ink_mask, 0] = np.clip(r * 1.12 + 12.0, 0.0, 232.0)
+        rgb[ink_mask, 1] = np.clip(g * 0.62, 0.0, 255.0)
+        rgb[ink_mask, 2] = np.clip(b * 0.58, 0.0, 255.0)
+        alpha = np.where(ink_mask, np.clip(alpha * 1.18, 0.0, 1.0), alpha)
+    elif ink_enhance == "black_ink" and np.any(ink_mask):
+        luma = 0.299 * rgb[ink_mask, 0] + 0.587 * rgb[ink_mask, 1] + 0.114 * rgb[ink_mask, 2]
+        dark = np.clip((luma - 28.0) * 0.52, 0.0, 90.0)
+        rgb[ink_mask, 0] = dark
+        rgb[ink_mask, 1] = dark
+        rgb[ink_mask, 2] = dark
+        alpha = np.where(ink_mask, np.clip(alpha * 1.22, 0.0, 1.0), alpha)
+
     out_arr = np.empty((h, w, 4), dtype=np.uint8)
     out_arr[..., :3] = np.clip(np.round(rgb), 0, 255).astype(np.uint8)
     out_arr[..., 3] = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
 
-    # 6. 透明余白の自動トリミング
+    # 7. 透明余白の自動トリミング
     if auto_crop:
         ys, xs = np.nonzero(out_arr[..., 3] > 12)
         if xs.size > 0 and ys.size > 0:
@@ -267,6 +289,200 @@ def render_watermark_pixmap(text, canvas_size, color, opacity_pct=22, angle=-30,
     return pm
 
 
+class StampImportPreviewDialog(QDialog):
+    """署名・はんこ画像の透過・インク補正・回転・余白カットをリアルタイム確認して登録するダイアログ"""
+
+    def __init__(self, parent, source_qimage, default_name="", *, initial_transparent=True, initial_auto_crop=True):
+        super().__init__(parent)
+        self.setWindowTitle("署名・はんこ画像の透過調整プレビュー")
+        self.setModal(True)
+        self.resize(620, 460)
+        self._src_image = source_qimage
+        self._rotation_deg = 0
+        self._result_image = source_qimage
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(45)
+        self._timer.timeout.connect(self._update_preview)
+
+        layout = QVBoxLayout(self)
+        tip = QLabel("左が元画像、右が透過後の仕上がりプレビュー（市松模様が透明部分）です。", self)
+        tip.setStyleSheet("color: #4B5B6E; font-size: 8.5pt;")
+        layout.addWidget(tip)
+
+        pre_row = QHBoxLayout()
+        pre_row.setSpacing(10)
+        self.orig_lbl = QLabel(self)
+        self.orig_lbl.setMinimumSize(240, 210)
+        self.orig_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.orig_lbl.setStyleSheet("background-color: #EEF2F6; border: 1px solid #C8D2DE; border-radius: 6px;")
+        self.after_lbl = QLabel(self)
+        self.after_lbl.setMinimumSize(240, 210)
+        self.after_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.after_lbl.setStyleSheet("background-color: #FFFFFF; border: 1px solid #8FB5DE; border-radius: 6px;")
+        pre_row.addWidget(self.orig_lbl, 1)
+        pre_row.addWidget(self.after_lbl, 1)
+        layout.addLayout(pre_row, 1)
+
+        form = QFormLayout()
+        self.name_edit = QLineEdit(default_name, self)
+        self.name_edit.setPlaceholderText("例: 承認印 / 自筆サイン")
+        form.addRow("登録名:", self.name_edit)
+
+        chk_row = QHBoxLayout()
+        self.transparent_cb = QCheckBox("白背景・影を自動透過", self)
+        self.transparent_cb.setChecked(bool(initial_transparent))
+        self.transparent_cb.toggled.connect(self._on_opts_changed)
+        self.auto_crop_cb = QCheckBox("余白を自動カット", self)
+        self.auto_crop_cb.setChecked(bool(initial_auto_crop))
+        self.auto_crop_cb.toggled.connect(lambda _c: self._schedule_preview())
+        chk_row.addWidget(self.transparent_cb)
+        chk_row.addWidget(self.auto_crop_cb)
+        chk_row.addStretch(1)
+        form.addRow("透過設定:", chk_row)
+
+        thr_row = QHBoxLayout()
+        self.thr_slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.thr_slider.setRange(150, 250)
+        self.thr_slider.setValue(230)
+        self.thr_val_lbl = QLabel("230", self)
+        self.thr_val_lbl.setFixedWidth(34)
+        self.thr_slider.valueChanged.connect(lambda v: (self.thr_val_lbl.setText(str(v)), self._schedule_preview()))
+        thr_row.addWidget(self.thr_slider, 1)
+        thr_row.addWidget(self.thr_val_lbl)
+        form.addRow("透過の強さ:", thr_row)
+
+        enh_row = QHBoxLayout()
+        self.ink_combo = QComboBox(self)
+        self.ink_combo.addItem("そのまま（元の色）", "none")
+        self.ink_combo.addItem("朱肉くっきり（はんこ向け）", "red_seal")
+        self.ink_combo.addItem("黒インクくっきり（署名向け）", "black_ink")
+        self.ink_combo.currentIndexChanged.connect(lambda _i: self._schedule_preview())
+        rot_btn = QPushButton("90°回転", self)
+        rot_btn.setIcon(get_svg_icon("rotate_cw", color="#163B65", size=13))
+        rot_btn.clicked.connect(self._rotate_90)
+        enh_row.addWidget(self.ink_combo, 1)
+        enh_row.addWidget(rot_btn)
+        form.addRow("インク・向き:", enh_row)
+        layout.addLayout(form)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
+        localize_button_box(buttons, ok_text="この設定で登録", cancel_text="キャンセル")
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self._on_opts_changed(self.transparent_cb.isChecked())
+
+    def _on_opts_changed(self, enabled):
+        self.thr_slider.setEnabled(bool(enabled))
+        self.auto_crop_cb.setEnabled(bool(enabled))
+        self.ink_combo.setEnabled(bool(enabled))
+        self._update_preview()
+
+    def _rotate_90(self):
+        self._rotation_deg = (self._rotation_deg + 90) % 360
+        self._update_preview()
+
+    def _schedule_preview(self):
+        self._timer.start()
+
+    _CHECKER_TILE = None
+
+    @classmethod
+    def _get_checker_tile(cls):
+        if cls._CHECKER_TILE is None or cls._CHECKER_TILE.isNull():
+            tile = QPixmap(20, 20)
+            tile.fill(QColor("#FFFFFF"))
+            tp = QPainter(tile)
+            try:
+                tp.fillRect(0, 0, 10, 10, QColor("#E2E7EE"))
+                tp.fillRect(10, 10, 10, 10, QColor("#E2E7EE"))
+            finally:
+                tp.end()
+            cls._CHECKER_TILE = tile
+        return cls._CHECKER_TILE
+
+    @classmethod
+    def _render_on_checker(cls, qimg, target_size):
+        w = max(80, target_size.width() - 12)
+        h = max(80, target_size.height() - 12)
+        pm = QPixmap(w, h)
+        pm.fill(Qt.GlobalColor.white)
+        p = QPainter(pm)
+        try:
+            p.drawTiledPixmap(0, 0, w, h, cls._get_checker_tile())
+            if qimg is not None and not qimg.isNull():
+                scaled = QPixmap.fromImage(qimg).scaled(
+                    w - 8, h - 8, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                )
+                p.drawPixmap((w - scaled.width()) // 2, (h - scaled.height()) // 2, scaled)
+        finally:
+            p.end()
+        return pm
+
+    def _compute_image(self):
+        if self.transparent_cb.isChecked():
+            return remove_white_background(
+                self._src_image,
+                threshold=int(self.thr_slider.value()),
+                auto_crop=self.auto_crop_cb.isChecked(),
+                remove_shadow=True,
+                clean_speckles=True,
+                ink_enhance=str(self.ink_combo.currentData() or "none"),
+                rotation_deg=self._rotation_deg,
+            )
+        if self._rotation_deg % 360 != 0:
+            return self._src_image.transformed(
+                QTransform().rotate(float(self._rotation_deg)), Qt.TransformationMode.SmoothTransformation
+            )
+        return self._src_image
+
+    def _update_preview(self):
+        if self._timer.isActive():
+            self._timer.stop()
+        orig_disp = (
+            self._src_image.transformed(QTransform().rotate(float(self._rotation_deg)), Qt.TransformationMode.SmoothTransformation)
+            if self._rotation_deg % 360 != 0
+            else self._src_image
+        )
+        self.orig_lbl.setPixmap(
+            QPixmap.fromImage(orig_disp).scaled(
+                max(80, self.orig_lbl.width() - 12),
+                max(80, self.orig_lbl.height() - 12),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+        self._result_image = self._compute_image()
+        self.after_lbl.setPixmap(self._render_on_checker(self._result_image, self.after_lbl.size()))
+
+    def _on_accept(self):
+        if not self.name_edit.text().strip():
+            QMessageBox.information(self, "確認", "登録名を入力してください。")
+            self.name_edit.setFocus()
+            return
+        self._result_image = self._compute_image()
+        self.accept()
+
+    def get_result(self):
+        return self.name_edit.text().strip()[:40], self._result_image
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._schedule_preview()
+
+    def closeEvent(self, event):
+        if self._timer.isActive():
+            self._timer.stop()
+        super().closeEvent(event)
+
+    def reject(self):
+        if self._timer.isActive():
+            self._timer.stop()
+        super().reject()
+
+
 class SavedStampsDialog(QDialog):
     """よく使う署名・はんこ画像の登録・背景白透過・1クリック押印ダイアログ"""
 
@@ -355,22 +571,20 @@ class SavedStampsDialog(QDialog):
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-        if self.transparent_cb.isChecked():
-            img = remove_white_background(
-                img,
-                threshold=230,
-                auto_crop=self.auto_crop_cb.isChecked(),
-                remove_shadow=True,
-                clean_speckles=True,
-            )
-        b64 = qimage_to_png_base64(img)
-        if not b64:
-            QMessageBox.warning(self, "エラー", "画像の変換に失敗しました。")
-            return
         default_name = os.path.splitext(os.path.basename(path))[0][:30]
-        name, ok = QInputDialog.getText(self, "登録名", "分かりやすい名前を入力してください:", QLineEdit.EchoMode.Normal, default_name)
-        cleaned = (name or "").strip()
-        if not ok or not cleaned:
+        preview_dlg = StampImportPreviewDialog(
+            self,
+            img,
+            default_name=default_name,
+            initial_transparent=self.transparent_cb.isChecked(),
+            initial_auto_crop=self.auto_crop_cb.isChecked(),
+        )
+        if preview_dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        cleaned, final_img = preview_dlg.get_result()
+        b64 = qimage_to_png_base64(final_img)
+        if not b64 or not cleaned:
+            QMessageBox.warning(self, "エラー", "画像の変換に失敗しました。")
             return
         self._stamps.append({"name": cleaned, "png_base64": b64})
         self._on_changed(list(self._stamps))
@@ -444,9 +658,7 @@ class DateStampDialog(QDialog):
         layout.addLayout(top_row)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
-        ok_b = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        if ok_b is not None:
-            ok_b.setText("キャンバスに配置")
+        localize_button_box(buttons, ok_text="キャンバスに配置", cancel_text="キャンセル")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -539,9 +751,7 @@ class WatermarkDialog(QDialog):
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self)
-        ok_b = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        if ok_b is not None:
-            ok_b.setText("透かしを追加")
+        localize_button_box(buttons, ok_text="透かしを追加", cancel_text="キャンセル")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

@@ -1,16 +1,24 @@
 {
   "app_name": "HandwrittenImageMiya",
-  "version": "v2.5.0",
+  "version": "v3.3.0",
   "settings_format_version": 1,
   "show_quick_hint_bar": true,
   "show_grid": false,
+  "show_snap_guides": true,
+  "autosave_enabled": true,
+  "window_geometry": [
+    100,
+    100,
+    1280,
+    820
+  ],
+  "window_maximized": true,
   "pdf_nav_wheel_mode": "continuous",
   "pdf_nav_thumbnails": false,
   "pdf_nav_page_keys": true,
   "pdf_overwrite_protected": true,
   "image_overwrite_protected": true,
   "hwi_overwrite_protected": true,
-  "save_as_adjust_size": false,
   "pen_color": "#ffff0000",
   "text_color": "#ffff0000",
   "brush_color": "#ffffffff",
@@ -29,8 +37,67 @@
     "#FFFFFF"
   ],
   "recent_files": [
+    "G:\\マイドライブ\\python\\テスト\\2026-02-22ペイント\\1.工事仕様書_まとめ.pdf",
     "G:\\マイドライブ\\python\\テスト\\2026-02-22ペイント\\1.工事仕様書_After.jpg",
     "G:\\マイドライブ\\python\\テスト\\2026-02-22ペイント\\1.工事仕様書.pdf",
     "G:\\マイドライブ\\python\\テスト\\2026-02-22ペイント\\工事工程説明.hwi"
-  ]
+  ],
+  "recent_colors": [],
+  "favorite_colors": [],
+  "eyedropper_colors": [],
+  "my_styles": [
+    {
+      "name": "赤枠（透過）",
+      "pen_color": "#ffe53935",
+      "text_color": "#ffe53935",
+      "brush_color": "#ffffffff",
+      "fill_mode": 0,
+      "pen_width": 4.0,
+      "pen_style": 1,
+      "font_family": "Meiryo UI",
+      "font_size": 20.0,
+      "font_bold": true,
+      "font_italic": false
+    },
+    {
+      "name": "黄色付箋メモ",
+      "pen_color": "#fff59e0b",
+      "text_color": "#ff1b2430",
+      "brush_color": "#fffff9c4",
+      "fill_mode": 1,
+      "pen_width": 2.0,
+      "pen_style": 1,
+      "font_family": "Meiryo UI",
+      "font_size": 18.0,
+      "font_bold": false,
+      "font_italic": false
+    },
+    {
+      "name": "青破線（案内）",
+      "pen_color": "#ff1e88e5",
+      "text_color": "#ff0d47a1",
+      "brush_color": "#ffe3f2fd",
+      "fill_mode": 2,
+      "pen_width": 3.0,
+      "pen_style": 2,
+      "font_family": "Meiryo UI",
+      "font_size": 16.0,
+      "font_bold": true,
+      "font_italic": false
+    },
+    {
+      "name": "強調白文字（濃赤背景）",
+      "pen_color": "#ffb71c1c",
+      "text_color": "#ffffffff",
+      "brush_color": "#ffd32f2f",
+      "fill_mode": 1,
+      "pen_width": 2.0,
+      "pen_style": 1,
+      "font_family": "Meiryo UI",
+      "font_size": 20.0,
+      "font_bold": true,
+      "font_italic": false
+    }
+  ],
+  "saved_stamps": []
 }

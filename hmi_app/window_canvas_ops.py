@@ -14,14 +14,14 @@ from hmi_app.color_picker import (
     pick_color_simple,
 )
 from hmi_app.constants import FILE_DIALOG_IMAGE_PDF_FILTER, LINE_TYPES, SHAPE_TYPES
-from hmi_app.helpers import _get_pymupdf, _is_qt_alive, create_blur_pixmap, create_mosaic_pixmap, render_pdf_page_to_pixmap
+from hmi_app.helpers import _get_pymupdf, _is_qt_alive, create_blur_pixmap, create_mosaic_pixmap, create_progress_dialog, render_pdf_page_to_pixmap
 from hmi_app.image_io import load_qimage_any
 from hmi_app.serializer import color_to_hex
 from hmi_app.items import ArrowItem, CalloutItem, CurvedArrowItem, CustomEllipseItem, CustomLineItem, CustomPathItem, CustomPixmapItem, CustomPolygonItem, CustomRectItem, CustomTextItem, DimensionItem, LabelStampItem, MagnifierItem, MarginHandleItem, NumberStampItem, SpotlightItem
 from hmi_app.view import CustomGraphicsView
 from hmi_app.dialogs import CanvasFrameDialog, QuickTextDialog, ScreenCaptureOverlay, StitchImageDialog
 from hmi_app.scene import AnnotationScene
-from hmi_app.v31_enhance import DimensionScaleDialog, DocumentEnhanceDialog, auto_crop_document_margins_rect
+from hmi_app.v31_enhance import DimensionScaleDialog, DocumentEnhanceDialog, auto_crop_document_margins_rect, enhance_document_qimage
 from hmi_app.v31_pdf_extras import SensitiveInfoDialog
 from hmi_app.v31_stamps import DateStampDialog, SavedStampsDialog, WatermarkDialog, render_watermark_pixmap
 from hmi_app.v31_styles import MyStylesDialog, apply_style_dict_to_items, extract_style_from_item, extract_style_from_scene
@@ -1368,7 +1368,7 @@ class CanvasOpsMixin:
             self.scene.clear_crop_selection()
             self.crop_bar.hide()
             self.scene.has_unsaved_changes = True
-            self.scene.save_state()
+            self.scene.save_state("切り抜き")
             self.set_tool("select")
             self.fit_to_view()
             self.update_ui_state()
@@ -2032,22 +2032,271 @@ class CanvasOpsMixin:
         self.apply_crop(rect)
         self.show_toast(f"余白を自動トリミングしました ({int(round(rect.width()))} × {int(round(rect.height()))} px)", 2200)
 
+    def _build_pdf_rect_item(self, bg_pix, clipped, kind, mode, pen_col, marker_col):
+        """PDF上の1矩形に対するマーカー・下線・取消線・目隠しアイテムを生成する共通ヘルパー"""
+        if kind == "marker":
+            pad_r = clipped.adjusted(-1.0, -1.0, 1.0, 1.0).intersected(QRectF(bg_pix.rect()))
+            item = CustomRectItem(QRectF(0.0, 0.0, pad_r.width(), pad_r.height()), QPen(Qt.PenStyle.NoPen))
+            item.setBrush(QBrush(marker_col))
+            item.setPos(pad_r.topLeft())
+            return item
+        if kind in ("underline", "strike"):
+            y_pos = clipped.bottom() - 1.0 if kind == "underline" else clipped.center().y()
+            l_pen = QPen(pen_col, max(2.0, clipped.height() * 0.11))
+            l_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            return CustomLineItem(QLineF(clipped.left(), y_pos, clipped.right(), y_pos), l_pen)
+        if mode in ("black", "white"):
+            col = QColor(Qt.GlobalColor.black if mode == "black" else Qt.GlobalColor.white)
+            item = CustomRectItem(QRectF(0.0, 0.0, clipped.width(), clipped.height()), QPen(Qt.PenStyle.NoPen))
+            item.setBrush(QBrush(col))
+            item.setPos(clipped.topLeft())
+            return item
+        aligned = clipped.toAlignedRect().intersected(bg_pix.rect())
+        if aligned.isEmpty():
+            return None
+        sub = bg_pix.copy(aligned)
+        if sub.isNull():
+            return None
+        fx = create_blur_pixmap(sub, strength=14) if mode == "blur" else create_mosaic_pixmap(sub, block_size=12)
+        if fx.isNull():
+            return None
+        item = CustomPixmapItem(fx, QRectF(0.0, 0.0, clipped.width(), clipped.height()))
+        item.setPos(clipped.topLeft())
+        return item
+
+    def _apply_pdf_rects_annotation(self, page_rects, kind, *, mode="mosaic", state_label=""):
+        """(page_idx, page_local_rect) 群へマーカー・下線・取消線・目隠しを一括追加する（単頁/連続・Undo完全対応）"""
+        tab = self._active_doc_tab
+        if tab is None or tab.current_pdf_doc is None or not page_rects:
+            return 0
+        self._commit_pending_property_state()
+
+        grouped = {}
+        for p_idx, rc in page_rects:
+            grouped.setdefault(int(p_idx), []).append(QRectF(rc))
+
+        pen_col = QColor(self.scene.current_pen_color) if self.scene is not None else QColor("#E53935")
+        marker_col = QColor(255, 235, 59, 115)
+        applied_count = 0
+
+        # 連続スクロールモード中はシーンへ直接追加（画面チラつき・スクロール飛びなし・Ctrl+Z完全対応）
+        if tab.is_continuous_active and tab.continuous_page_rects:
+            base_z = tab.scene.get_next_z_value()
+            z_off = 0
+            bg_items = getattr(tab.scene, "continuous_page_bg_items", [])
+            for p_idx, rects in grouped.items():
+                if not (0 <= p_idx < len(tab.current_pdf_doc)) or p_idx >= len(tab.continuous_page_rects):
+                    continue
+                pr = tab.continuous_page_rects[p_idx]
+                bg_pix = None
+                if p_idx < len(bg_items) and bg_items[p_idx] is not None:
+                    cand = bg_items[p_idx].pixmap()
+                    if not cand.isNull():
+                        bg_pix = cand
+                if bg_pix is None:
+                    bg_pix = render_pdf_page_to_pixmap(tab.current_pdf_doc.load_page(p_idx))
+                if bg_pix is None or bg_pix.isNull():
+                    continue
+                page_bounds = QRectF(0.0, 0.0, float(bg_pix.width()), float(bg_pix.height()))
+                page_added = False
+                for rc in rects:
+                    clipped = rc.intersected(page_bounds)
+                    if clipped.width() < 2.0 or clipped.height() < 2.0:
+                        continue
+                    item = self._build_pdf_rect_item(bg_pix, clipped, kind, mode, pen_col, marker_col)
+                    if item is None:
+                        continue
+                    item.moveBy(pr.left(), pr.top())
+                    item.setZValue(base_z + z_off)
+                    z_off += 1
+                    tab.scene.addItem(item)
+                    applied_count += 1
+                    page_added = True
+                if page_added:
+                    tab.pdf_modified_pages.add(p_idx)
+            if applied_count > 0:
+                tab.scene.has_unsaved_changes = True
+                tab.scene.save_state(state_label or "PDF注釈の追加")
+                self.update_ui_state()
+            return applied_count
+
+        # 単ページ表示モード: 現在ページはシーンへ直接追加（Undo完全対応）、他ページはpdf_page_statesへ反映
+        cur_p = tab.current_pdf_page
+        cur_page_added = False
+        for p_idx, rects in grouped.items():
+            if not (0 <= p_idx < len(tab.current_pdf_doc)):
+                continue
+            if p_idx == cur_p and tab.scene.bg_item is not None and not tab.scene.bg_item.pixmap().isNull():
+                bg_pix = tab.scene.bg_item.pixmap()
+                page_bounds = QRectF(bg_pix.rect())
+                base_z = tab.scene.get_next_z_value()
+                z_off = 0
+                for rc in rects:
+                    clipped = rc.intersected(page_bounds)
+                    if clipped.width() < 2.0 or clipped.height() < 2.0:
+                        continue
+                    item = self._build_pdf_rect_item(bg_pix, clipped, kind, mode, pen_col, marker_col)
+                    if item is None:
+                        continue
+                    item.setZValue(base_z + z_off)
+                    z_off += 1
+                    tab.scene.addItem(item)
+                    applied_count += 1
+                    cur_page_added = True
+                if cur_page_added:
+                    tab.pdf_modified_pages.add(p_idx)
+                continue
+
+            if p_idx not in tab.pdf_page_states:
+                bg_pix = render_pdf_page_to_pixmap(tab.current_pdf_doc.load_page(p_idx))
+                pr = QRectF(bg_pix.rect())
+                tab.pdf_page_states[p_idx] = {
+                    "items": [],
+                    "bg_pixmap": bg_pix,
+                    "bg_rect": pr,
+                    "original_image_rect": QRectF(pr),
+                    "next_stamp_number": 1,
+                }
+            st = tab.pdf_page_states[p_idx]
+            bg_pix = st.get("bg_pixmap")
+            if not isinstance(bg_pix, QPixmap) or bg_pix.isNull():
+                continue
+            tmp = AnnotationScene()
+            tmp.restore_scene_state(st)
+            base_z = tmp.get_next_z_value()
+            z_off = 0
+            page_added = False
+            for rc in rects:
+                clipped = rc.intersected(QRectF(bg_pix.rect()))
+                if clipped.width() < 2.0 or clipped.height() < 2.0:
+                    continue
+                item = self._build_pdf_rect_item(bg_pix, clipped, kind, mode, pen_col, marker_col)
+                if item is None:
+                    continue
+                item.setZValue(base_z + z_off)
+                z_off += 1
+                tmp.addItem(item)
+                applied_count += 1
+                page_added = True
+            if page_added:
+                tab.pdf_page_states[p_idx] = tmp.get_scene_state()
+                tab.pdf_modified_pages.add(p_idx)
+
+        if cur_page_added:
+            tab.scene.has_unsaved_changes = True
+            tab.scene.save_state(state_label or "PDF注釈の追加")
+        elif applied_count > 0:
+            tab.scene.has_unsaved_changes = True
+        if applied_count > 0:
+            self.update_ui_state()
+        return applied_count
+
+    def annotate_pdf_text_selection(self, kind, mode="mosaic"):
+        """PDF文字選択（X）で選択中の範囲へ1クリックでマーカー・下線・取消線・目隠しを追加する"""
+        if self.scene is None or not self.scene.has_pdf_text_selection():
+            return
+        page_rects = self.scene.get_selected_pdf_page_rects()
+        if not page_rects:
+            return
+        label_map = {
+            "marker": ("PDFマーカー", "蛍光マーカーを引きました"),
+            "underline": ("PDF下線", "下線を引きました"),
+            "strike": ("PDF取消線", "取り消し線を引きました"),
+            "redact": ("PDF目隠し", "目隠しを追加しました"),
+        }
+        st_lbl, msg = label_map.get(kind, ("PDF注釈", "注釈を追加しました"))
+        self.scene.clear_pdf_text_selection()
+        cnt = self._apply_pdf_rects_annotation(page_rects, kind, mode=mode, state_label=st_lbl)
+        if cnt > 0:
+            self.show_toast(f"選択箇所へ{msg}（{cnt} 箇所 / Ctrl+Z で戻せます）", 2200)
+
+    def annotate_pdf_search_matches(self, kind, mode="mosaic"):
+        """PDF検索バー（Ctrl+F）で一致した全箇所へ一括でマーカーまたは目隠しを適用する"""
+        matches = list(getattr(self, "_pdf_search_matches", []))
+        if not matches:
+            return
+        st_lbl = "検索結果一括マーカー" if kind == "marker" else "検索結果一括目隠し"
+        cnt = self._apply_pdf_rects_annotation(matches, kind, mode=mode, state_label=st_lbl)
+        if cnt > 0:
+            action_txt = "蛍光マーカー" if kind == "marker" else "目隠し"
+            self.show_toast(f"検索ヒット {cnt} 箇所すべてに{action_txt}を適用しました（Ctrl+Z で戻せます）", 2600)
+
     def open_document_enhance_dialog(self):
-        """書類・写真の明るさ/コントラスト/シャープ/白黒/傾きを補正する（Undo対応）"""
+        """書類・写真の明るさ/コントラスト/シャープ/影除去/白黒/傾き/余白カットを補正する（Undo・PDF全頁対応）"""
         if self.scene.bg_item is None:
             QMessageBox.information(self, "案内", "先に画像やPDFを開いてください。")
             return
+        tab = self._active_doc_tab
+        total_pages = self._total_page_count()
         if not self._ensure_single_page_for_canvas_op("書類を見やすく補正"):
             return
-        dlg = DocumentEnhanceDialog(self, self.scene.bg_item.pixmap())
+        dlg = DocumentEnhanceDialog(self, self.scene.bg_item.pixmap(), total_pages=total_pages)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
+        params = dlg.get_params()
+        want_crop = dlg.want_auto_crop()
+        apply_all = dlg.want_apply_all_pages()
+
+        if apply_all and tab is not None and tab.current_pdf_doc is not None and total_pages > 1:
+            self._commit_pending_property_state()
+            self._stash_current_pdf_page_state()
+            prog = create_progress_dialog(self, "全ページ補正中", "PDFの全ページへ書類補正を適用しています...", total_pages)
+            done_pages = 0
+            try:
+                for p_idx in range(total_pages):
+                    prog.setLabelText(f"書類補正を適用中... ({p_idx + 1} / {total_pages} ページ)")
+                    prog.setValue(p_idx)
+                    QApplication.processEvents()
+                    if prog.wasCanceled():
+                        break
+                    if p_idx not in tab.pdf_page_states:
+                        bg_pix = render_pdf_page_to_pixmap(tab.current_pdf_doc.load_page(p_idx))
+                        pr = QRectF(bg_pix.rect())
+                        tab.pdf_page_states[p_idx] = {
+                            "items": [], "bg_pixmap": bg_pix,
+                            "bg_rect": pr, "original_image_rect": QRectF(pr),
+                            "next_stamp_number": 1,
+                        }
+                    st = tab.pdf_page_states[p_idx]
+                    bg_pix = st.get("bg_pixmap")
+                    if not isinstance(bg_pix, QPixmap) or bg_pix.isNull():
+                        continue
+                    out_img = enhance_document_qimage(bg_pix.toImage(), **params)
+                    if want_crop:
+                        cr = auto_crop_document_margins_rect(out_img)
+                        if cr is not None:
+                            out_img = out_img.copy(cr.toAlignedRect())
+                    new_pm = QPixmap.fromImage(out_img)
+                    if not new_pm.isNull():
+                        st = dict(st)
+                        st["bg_pixmap"] = new_pm
+                        st["bg_rect"] = QRectF(new_pm.rect())
+                        st["original_image_rect"] = QRectF(new_pm.rect())
+                        tab.pdf_page_states[p_idx] = st
+                        tab.pdf_modified_pages.add(p_idx)
+                        done_pages += 1
+            finally:
+                prog.close()
+            tab.pdf_thumbnail_cache.clear()
+            self.load_pdf_page()
+            self.scene.has_unsaved_changes = True
+            self.scene.save_state("全ページ書類補正")
+            self.update_ui_state()
+            self.show_toast(f"{done_pages} ページに書類補正を適用しました", 2400)
+            return
+
         out_pix = dlg.render_full_pixmap()
         if out_pix.isNull():
             return
         self.scene.bg_item.setPixmap(out_pix)
+        if want_crop:
+            cr = auto_crop_document_margins_rect(out_pix.toImage())
+            if cr is not None:
+                self.apply_crop(cr)
+                self.show_toast("書類補正と余白自動カットを適用しました（Ctrl+Z で戻せます）", 2200)
+                return
         self.scene.has_unsaved_changes = True
-        self.scene.save_state()
+        self.scene.save_state("書類補正")
         self.update_ui_state()
         self.show_toast("書類・画像の補正を適用しました（Ctrl+Z で戻せます）", 2200)
     def open_dimension_scale_dialog(self):
@@ -2087,68 +2336,9 @@ class CanvasOpsMixin:
         entries, mode = dlg.get_selected_redactions()
         if not entries:
             return
-
-        self._commit_pending_property_state()
-        was_cont = tab.is_continuous_active
-        self._stash_current_pdf_page_state()
-        if was_cont:
-            self._exit_continuous_mode(tab)
-
-        grouped = {}
-        for e in entries:
-            grouped.setdefault(int(e["page"]), []).append(e["rect"])
-
-        applied_count = 0
-        for p_idx, rects in grouped.items():
-            if not (0 <= p_idx < len(tab.current_pdf_doc)):
-                continue
-            if p_idx not in tab.pdf_page_states:
-                bg_pix = render_pdf_page_to_pixmap(tab.current_pdf_doc.load_page(p_idx))
-                pr = QRectF(bg_pix.rect())
-                tab.pdf_page_states[p_idx] = {
-                    "items": [],
-                    "bg_pixmap": bg_pix,
-                    "bg_rect": pr,
-                    "original_image_rect": QRectF(pr),
-                    "next_stamp_number": 1,
-                }
-            st = tab.pdf_page_states[p_idx]
-            bg_pix = st.get("bg_pixmap")
-            if not isinstance(bg_pix, QPixmap) or bg_pix.isNull():
-                continue
-            tmp = AnnotationScene()
-            tmp.restore_scene_state(st)
-            base_z = tmp.get_next_z_value()
-            for off, rc in enumerate(rects):
-                clipped = rc.intersected(QRectF(bg_pix.rect()))
-                if clipped.width() < 2.0 or clipped.height() < 2.0:
-                    continue
-                if mode in ("black", "white"):
-                    col = QColor(Qt.GlobalColor.black if mode == "black" else Qt.GlobalColor.white)
-                    item = CustomRectItem(QRectF(0.0, 0.0, clipped.width(), clipped.height()), QPen(Qt.PenStyle.NoPen))
-                    item.setBrush(QBrush(col))
-                    item.setPos(clipped.topLeft())
-                    item.setZValue(base_z + off)
-                    tmp.addItem(item)
-                else:
-                    aligned = clipped.toAlignedRect().intersected(bg_pix.rect())
-                    if aligned.isEmpty():
-                        continue
-                    sub = bg_pix.copy(aligned)
-                    if sub.isNull():
-                        continue
-                    patched = create_blur_pixmap(sub, strength=14) if mode == "blur" else create_mosaic_pixmap(sub, block_size=12)
-                    item = CustomPixmapItem(patched, QRectF(0.0, 0.0, clipped.width(), clipped.height()))
-                    item.setPos(clipped.topLeft())
-                    item.setZValue(base_z + off)
-                    tmp.addItem(item)
-                applied_count += 1
-            tab.pdf_page_states[p_idx] = tmp.get_scene_state()
-            tab.pdf_modified_pages.add(p_idx)
-
-        self.load_pdf_page()
-        if was_cont and self.pdf_nav_wheel_mode == "continuous" and tab.total_page_count() > 1:
-            self._enter_continuous_mode(tab)
-        tab.scene.has_unsaved_changes = True
-        self.update_ui_state()
-        self.show_toast(f"{applied_count} 箇所に目隠し（{mode}）を適用しました", 2400)
+        page_rects = [(int(e["page"]), e["rect"]) for e in entries]
+        applied_count = self._apply_pdf_rects_annotation(
+            page_rects, "redact", mode=mode, state_label="個人情報一括目隠し"
+        )
+        if applied_count > 0:
+            self.show_toast(f"{applied_count} 箇所に目隠し（{mode}）を適用しました（Ctrl+Z で戻せます）", 2400)
