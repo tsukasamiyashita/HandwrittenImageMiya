@@ -34,7 +34,7 @@ jobs:
         --onefile 
         --noconsole 
         --clean 
-        --name "HandwrittenImageMiya-v3.3.0" 
+        --name "HandwrittenImageMiya-v3.4.0" 
         --icon "icon.ico" 
         --add-data "README.MD;."
         --add-data "icon.ico;."
@@ -47,11 +47,13 @@ jobs:
         --hidden-import PyQt6.QtPrintSupport 
         --hidden-import PyQt6.QtSvg 
         --hidden-import numpy 
+        --hidden-import hmi_app.v34_ocr 
+        --hidden-import hmi_app.v34_vectorize 
         app.py
 
     # 完成したexeファイルをGitHub上にアップロード
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: HandwrittenImageMiya-v3.3.0
-        path: dist/HandwrittenImageMiya-v3.3.0.exe
+        name: HandwrittenImageMiya-v3.4.0
+        path: dist/HandwrittenImageMiya-v3.4.0.exe

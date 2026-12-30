@@ -873,6 +873,121 @@ class FileOpsMixin:
         )
         dlg.exec()
 
+    def open_ocr_pdf_in_new_tab(self, pdf_path, *, display_name="", temp_source=False, default_dir=""):
+        """OCR変換したPDFを既存タブを上書きせず新しいタブとして開く（一時生成PDFはタブ終了時に自動削除）"""
+        if not pdf_path or not os.path.exists(pdf_path):
+            return False
+        abs_path = os.path.abspath(pdf_path)
+        if not temp_source:
+            existing_idx, _ = self._find_tab_by_path(abs_path)
+            if existing_idx >= 0:
+                self.doc_tabs.setCurrentIndex(existing_idx)
+                self.show_toast(f"既に開いているタブを表示しました: {os.path.basename(abs_path)}", 1800)
+                return True
+
+        prev_tab = self._active_doc_tab
+        target_tab = self._create_document_tab(switch=True)
+        doc_handed_off = False
+        try:
+            doc = _get_pymupdf().open(abs_path)
+            try:
+                if len(doc) == 0:
+                    QMessageBox.warning(self, "エラー", "このPDFにはページが含まれていません。")
+                    if temp_source:
+                        target_tab.temp_source_path = abs_path
+                        self._cleanup_tab_temp_source(target_tab)
+                    self._rollback_failed_new_tab(True, target_tab, prev_tab)
+                    return False
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    self._close_current_pdf()
+                    target_tab.current_pdf_doc = doc
+                    doc_handed_off = True
+                    target_tab.current_pdf_page = 0
+                    shown_name = display_name or os.path.basename(abs_path)
+                    if temp_source:
+                        target_tab.current_file_path = ""
+                        target_tab.current_dir = default_dir or self.current_dir or os.path.expanduser("~")
+                        target_tab.current_filename = os.path.splitext(shown_name)[0] or "ocr_document"
+                        target_tab.current_ext = ".pdf"
+                        target_tab.custom_title = shown_name
+                        target_tab.temp_source_path = abs_path
+                        target_tab.confirm_overwrite_original = False
+                        target_tab.overwrite_protected = False
+                    else:
+                        target_tab.current_file_path = abs_path
+                        target_tab.current_dir = os.path.dirname(abs_path)
+                        target_tab.current_filename = os.path.splitext(os.path.basename(abs_path))[0]
+                        target_tab.current_ext = ".pdf"
+                        target_tab.custom_title = ""
+                        target_tab.confirm_overwrite_original = True
+                        target_tab.overwrite_protected = self.pdf_overwrite_protected
+                    self.zoom_reset()
+                    self.load_pdf_page()
+                    if temp_source:
+                        self.update_ui_state()
+                        self.show_toast(
+                            f"OCR変換結果を新しいタブで開きました: {shown_name}（保存は Ctrl+S）",
+                            3200,
+                        )
+                    else:
+                        self._finalize_opened_document(abs_path)
+                    return True
+                finally:
+                    QApplication.restoreOverrideCursor()
+            finally:
+                if not doc_handed_off:
+                    with contextlib.suppress(Exception):
+                        doc.close()
+        except Exception as e:
+            if temp_source and not doc_handed_off:
+                target_tab.temp_source_path = abs_path
+                self._cleanup_tab_temp_source(target_tab)
+            self._rollback_failed_new_tab(True, target_tab, prev_tab)
+            QMessageBox.warning(self, "エラー", f"変換したPDFを開けませんでした。\n{e}")
+            return False
+
+    def open_ocr_to_pdf_dialog(self):
+        """手書き・スキャンPDF/画像を文字認識し、検索可能PDFまたは清書テキストPDFへ新しく変換する"""
+        from hmi_app.v34_ocr import OcrToPdfDialog, collect_tab_page_qimages
+        self._commit_pending_property_state()
+        tab = self._active_doc_tab
+        tab_images = collect_tab_page_qimages(self, tab) if tab is not None else []
+        default_name = tab.base_display_name() if tab is not None else "document"
+        default_dir = (
+            os.path.dirname(tab.current_file_path)
+            if (tab is not None and tab.current_file_path)
+            else (self.current_dir or os.path.expanduser("~"))
+        )
+        dlg = OcrToPdfDialog(
+            self,
+            active_tab_images=tab_images,
+            default_base_name=default_name,
+            default_dir=default_dir,
+            existing_path_checker=lambda p: self._find_tab_by_path(p)[0] >= 0,
+            overwrite_protected_checker=lambda p: self._find_overwrite_protected_tab(p) is not None,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            meta = dlg.get_output_metadata()
+            out_path = meta["path"]
+            if out_path and os.path.exists(out_path):
+                if meta["is_temp"]:
+                    self.open_ocr_pdf_in_new_tab(
+                        out_path,
+                        display_name=meta["display_name"],
+                        temp_source=True,
+                        default_dir=meta["default_dir"],
+                    )
+                else:
+                    self.show_toast(f"データ化PDFを作成しました: {os.path.basename(out_path)}", 3000)
+                    if meta["open_in_tab"]:
+                        self.open_ocr_pdf_in_new_tab(
+                            out_path,
+                            display_name=meta["display_name"],
+                            temp_source=False,
+                            default_dir=meta["default_dir"],
+                        )
+
     def save_file_as(self, adjust_size=False):
         """名前を付けて保存（adjust_size=True 時は容量設定を先に表示する専用フローを実行）"""
         if adjust_size:
@@ -882,11 +997,21 @@ class FileOpsMixin:
         if self.scene.bg_item is None or rect.isEmpty():
             QMessageBox.warning(self, "エラー", "保存する内容がありません。")
             return False
-        default_ext = ".jpg"
-        initial_name = f"{self.current_filename}_After{default_ext}" if self.current_filename else f"untitled{default_ext}"
+        is_unsaved_pdf = (
+            self.current_pdf_doc is not None
+            and not self.current_file_path
+            and self.current_ext == ".pdf"
+        )
+        if is_unsaved_pdf:
+            default_ext = ".pdf"
+            initial_name = f"{self.current_filename or 'document'}{default_ext}"
+            filter_str = "PDF Document (*.pdf);;JPEG Image (*.jpg);;PNG Image (*.png)"
+        else:
+            default_ext = ".jpg"
+            initial_name = f"{self.current_filename}_After{default_ext}" if self.current_filename else f"untitled{default_ext}"
+            filter_str = "JPEG Image (*.jpg);;PNG Image (*.png);;PDF Document (*.pdf)"
         initial_path = os.path.join(self.current_dir, initial_name) if self.current_dir else initial_name
 
-        filter_str = "JPEG Image (*.jpg);;PNG Image (*.png);;PDF Document (*.pdf)"
         file_path, selected_filter = QFileDialog.getSaveFileName(
             self, "名前を付けて保存", initial_path, filter_str
         )
@@ -1495,6 +1620,9 @@ class FileOpsMixin:
         self.current_dir = os.path.dirname(file_path)
         self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
         self.current_ext = ".pdf"
+        if self._active_doc_tab is not None:
+            self._active_doc_tab.custom_title = ""
+            self._cleanup_tab_temp_source(self._active_doc_tab)
         self._confirm_overwrite_original = False
         self._overwrite_protected = False
         self._add_recent_file(file_path)
@@ -1557,6 +1685,9 @@ class FileOpsMixin:
                 self.current_dir = os.path.dirname(file_path)
                 self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
                 self.current_ext = ".hwi"
+                if self._active_doc_tab is not None:
+                    self._active_doc_tab.custom_title = ""
+                    self._cleanup_tab_temp_source(self._active_doc_tab)
                 self._confirm_overwrite_original = False
                 self._overwrite_protected = False
                 self._add_recent_file(file_path)
@@ -1581,6 +1712,9 @@ class FileOpsMixin:
                     self.current_dir = os.path.dirname(file_path)
                     self.current_filename = os.path.splitext(os.path.basename(file_path))[0]
                     self.current_ext = save_ext
+                    if self._active_doc_tab is not None:
+                        self._active_doc_tab.custom_title = ""
+                        self._cleanup_tab_temp_source(self._active_doc_tab)
                     self._confirm_overwrite_original = False
                     self._overwrite_protected = False
                     self._add_recent_file(file_path)

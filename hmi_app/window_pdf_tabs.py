@@ -2,6 +2,8 @@
 
 import contextlib
 import os
+import shutil
+import tempfile
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QAction, QActionGroup, QColor, QPixmap
 from PyQt6.QtWidgets import QGraphicsView, QInputDialog, QMenu, QMessageBox
@@ -34,6 +36,7 @@ class DocumentTab:
         self.custom_title = ""
         self.confirm_overwrite_original = False
         self.overwrite_protected = False
+        self.temp_source_path = ""
 
     def clear_continuous_meta(self):
         self.is_continuous_active = False
@@ -220,6 +223,8 @@ class PdfAndTabMixin:
         return text.replace("&", "&&")
     @staticmethod
     def _format_tab_tooltip(tab, raw_title):
+        if tab.temp_source_path and not tab.current_file_path:
+            return f"{raw_title}\n状態: 未保存（OCR変換結果 — Ctrl+S または「名前を付けて保存」で保存できます）"
         base_tip = tab.current_file_path if tab.current_file_path else raw_title
         if tab.overwrite_protected:
             return f"{base_tip}\n状態: 🔒 上書き禁止中（元のファイルを保護）"
@@ -409,6 +414,24 @@ class PdfAndTabMixin:
             ):
                 return i, tab
         return -1, None
+    @staticmethod
+    def _cleanup_tab_temp_source(tab):
+        """OCR一時生成PDFなどのタブ紐づき一時ファイル（と専用一時フォルダ）を安全に削除する"""
+        if tab is None:
+            return
+        tmp_path = getattr(tab, "temp_source_path", "")
+        if not tmp_path:
+            return
+        tab.temp_source_path = ""
+        with contextlib.suppress(OSError):
+            if os.path.isfile(tmp_path):
+                os.remove(tmp_path)
+        parent_dir = os.path.dirname(os.path.abspath(tmp_path))
+        tmp_root = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+        parent_norm = os.path.normcase(parent_dir)
+        base_name = os.path.basename(parent_dir)
+        if base_name.startswith("hmi_ocr_") and parent_norm.startswith(tmp_root + os.sep):
+            shutil.rmtree(parent_dir, ignore_errors=True)
     def _close_tab_pdf(self, tab):
         if tab is not None and tab.current_pdf_doc is not None:
             with contextlib.suppress(Exception):
@@ -421,6 +444,7 @@ class PdfAndTabMixin:
             tab.pdf_modified_pages.clear()
             tab.pdf_thumbnail_cache.clear()
             tab.clear_continuous_meta()
+            self._cleanup_tab_temp_source(tab)
     def _confirm_discard_tab(self, tab):
         if tab is None:
             return True

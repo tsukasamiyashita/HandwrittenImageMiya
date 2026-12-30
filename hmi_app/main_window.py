@@ -583,6 +583,13 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         )
         self.file_tools_action.triggered.connect(lambda _checked=False: self.open_file_tools_dialog())
 
+        self.ocr_to_pdf_action = QAction("文字認識してPDF化（OCR）...", self)
+        self.ocr_to_pdf_action.setIcon(get_svg_icon("scan_text", size=14))
+        self.ocr_to_pdf_action.setToolTip(
+            "手書きやスキャンされたPDF・画像を文字認識して、検索・コピー可能PDFまたは清書テキストPDFへ新しく変換します"
+        )
+        self.ocr_to_pdf_action.triggered.connect(self.open_ocr_to_pdf_dialog)
+
         self.print_preview_action = QAction("印刷", self)
         self.print_preview_action.setIcon(get_svg_icon("printer", size=14))
         self.print_preview_action.setShortcut(QKeySequence("Ctrl+Alt+P"))
@@ -754,6 +761,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         file_menu.addAction(self.save_all_tabs_action)
 
         file_menu.addAction(self.file_tools_action)
+        file_menu.addAction(self.ocr_to_pdf_action)
 
         sensitive_act = QAction("PDFの個人情報・機密候補チェック...", self)
         sensitive_act.setIcon(get_svg_icon("shield", size=14))
@@ -1649,6 +1657,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
         btn_save_project = _add_compact_action_btn(toolbar1, self.save_project_action, "プロジェクト")
         btn_save_all_tabs = _add_compact_action_btn(toolbar1, self.save_all_tabs_action, "まとめ")
         btn_file_tools = _add_compact_action_btn(toolbar1, self.file_tools_action, "分割/結合")
+        btn_ocr_pdf = _add_compact_action_btn(toolbar1, self.ocr_to_pdf_action, "OCR化")
         toolbar1.addAction(self.open_action)
 
         capture_toolbar_action = QAction("撮影", self)
@@ -2010,6 +2019,7 @@ class AdvancedAnnotationApp(PdfAndTabMixin, CanvasOpsMixin, FileOpsMixin, PrintM
                 (btn_save_project, "save_project", self.save_project_action),
                 (btn_save_all_tabs, "save_all_tabs", self.save_all_tabs_action),
                 (btn_file_tools, "file_tools", self.file_tools_action),
+                (btn_ocr_pdf, "ocr_pdf", self.ocr_to_pdf_action),
             ),
             capture_toolbar_action=capture_toolbar_action,
             copy_img_toolbar_action=copy_img_toolbar_action,
