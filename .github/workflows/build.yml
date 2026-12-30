@@ -45,6 +45,8 @@ jobs:
         --hidden-import pillow_heif 
         --hidden-import PyQt6 
         --hidden-import PyQt6.QtPrintSupport 
+        --hidden-import PyQt6.QtSvg 
+        --hidden-import numpy 
         app.py
 
     # 完成したexeファイルをGitHub上にアップロード

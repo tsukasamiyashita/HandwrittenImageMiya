@@ -32,26 +32,111 @@ MAX_SAVED_STAMPS = 20
 MAX_STAMP_EDGE = 512
 
 
-def remove_white_background(qimage, threshold=230):
-    """スキャンした印影・署名画像の白背景をPillowのC実装LUTで高速に滑らか透過する"""
+def remove_white_background(
+    qimage,
+    threshold=230,
+    *,
+    auto_crop=True,
+    remove_shadow=True,
+    clean_speckles=True,
+):
+    """スキャンした印影・署名画像の影・ムラ・紙色を取り除き、numpyで高精度に透過・余白整理する"""
     if qimage is None or qimage.isNull():
         return QImage()
-    from PIL import ImageChops
+    import numpy as np
+    from PIL import Image, ImageFilter
     from hmi_app.image_io import pil_image_to_qimage, qimage_to_pil_image
 
     pil = qimage_to_pil_image(qimage)
     if pil.mode != "RGBA":
         pil = pil.convert("RGBA")
-    thr = max(120, min(252, int(threshold)))
-    soft = 24.0
-    lut = [
-        0 if v >= thr else (int(255.0 * max(0.0, min(1.0, (thr - v) / soft))) if v >= thr - soft else 255)
-        for v in range(256)
-    ]
-    lum_alpha = pil.convert("L").point(lut)
-    new_alpha = ImageChops.darker(pil.getchannel("A"), lum_alpha)
-    pil.putalpha(new_alpha)
-    return pil_image_to_qimage(pil)
+    arr = np.asarray(pil, dtype=np.float32)
+    h, w = arr.shape[:2]
+    rgb = arr[..., :3].copy()
+    orig_a = arr[..., 3] / 255.0
+
+    # 1. 照明ムラ・影の正規化（最大フィルタでインクを潰して紙面輝度を滑らかに推定）
+    if remove_shadow and min(h, w) >= 24:
+        gray_pil = pil.convert("L")
+        scale = min(1.0, 160.0 / float(max(h, w)))
+        sw = max(8, int(round(w * scale)))
+        sh = max(8, int(round(h * scale)))
+        bg_small = gray_pil.resize((sw, sh), Image.Resampling.BILINEAR)
+        bg_small = bg_small.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(radius=5.0))
+        bg_full = bg_small.resize((w, h), Image.Resampling.BILINEAR)
+        bg_arr = np.maximum(np.asarray(bg_full, dtype=np.float32), 64.0)
+        # 極端に暗い箇所まで白飛びさせないよう穏やかに正規化
+        rgb = np.clip(rgb * (252.0 / bg_arr[..., None]), 0.0, 255.0)
+
+    # 2. 外周4辺のピクセル中央値から実際の紙の色味（白・クリーム・薄灰）を推定
+    bw = max(1, min(4, min(h, w) // 8))
+    border_pixels = np.concatenate(
+        [
+            rgb[:bw, :, :].reshape(-1, 3),
+            rgb[-bw:, :, :].reshape(-1, 3),
+            rgb[:, :bw, :].reshape(-1, 3),
+            rgb[:, -bw:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    paper_rgb = np.median(border_pixels, axis=0)
+    if float(np.mean(paper_rgb)) < 160.0:
+        paper_rgb = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+
+    # 3. 輝度＋紙色距離による滑らかなアルファ透過（朱肉の赤や細い筆跡の欠け・白縁を抑止）
+    thr = float(max(120, min(252, int(threshold))))
+    soft = 28.0
+    lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    diff = rgb - paper_rgb
+    dist = np.sqrt(0.30 * diff[..., 0] ** 2 + 0.59 * diff[..., 1] ** 2 + 0.11 * diff[..., 2] ** 2)
+
+    lum_alpha = np.clip((thr - lum) / soft, 0.0, 1.0)
+    dist_lo = max(8.0, (255.0 - thr) * 0.55)
+    dist_hi = dist_lo + 26.0
+    dist_alpha = np.clip((dist - dist_lo) / (dist_hi - dist_lo), 0.0, 1.0)
+    new_a = np.maximum(lum_alpha, dist_alpha)
+    # 明確に明るく紙色に近い領域は完全透明へスナップして薄い残りを解消
+    paper_like = (lum >= thr - 2.0) & (dist <= dist_lo + 4.0)
+    new_a = np.where(paper_like, 0.0, new_a)
+    alpha = np.minimum(orig_a, new_a)
+
+    # 4. 孤立1pxゴミ（スキャン埃など）を3x3近傍カウントで除去
+    if clean_speckles and min(h, w) >= 5:
+        solid = (alpha > 0.15).astype(np.uint8)
+        padded = np.pad(solid, 1, mode="constant", constant_values=0)
+        neighbors = (
+            padded[:-2, :-2] + padded[:-2, 1:-1] + padded[:-2, 2:]
+            + padded[1:-1, :-2] + padded[1:-1, 2:]
+            + padded[2:, :-2] + padded[2:, 1:-1] + padded[2:, 2:]
+        )
+        speckle = (solid == 1) & ((neighbors == 0) | ((neighbors == 1) & (alpha < 0.85)))
+        alpha = np.where(speckle, 0.0, alpha)
+
+    # 5. 半透明エッジの白フリンジ軽減（カラーデコンタミネーション）
+    edge = (alpha > 0.05) & (alpha < 0.92)
+    if np.any(edge):
+        denom = np.maximum(alpha[edge, None], 0.25)
+        dehalo = (rgb[edge] - (1.0 - alpha[edge, None]) * paper_rgb) / denom
+        rgb[edge] = np.clip(dehalo, 0.0, 255.0)
+
+    out_arr = np.empty((h, w, 4), dtype=np.uint8)
+    out_arr[..., :3] = np.clip(np.round(rgb), 0, 255).astype(np.uint8)
+    out_arr[..., 3] = np.clip(np.round(alpha * 255.0), 0, 255).astype(np.uint8)
+
+    # 6. 透明余白の自動トリミング
+    if auto_crop:
+        ys, xs = np.nonzero(out_arr[..., 3] > 12)
+        if xs.size > 0 and ys.size > 0:
+            pad = 4
+            x0 = max(0, int(xs.min()) - pad)
+            y0 = max(0, int(ys.min()) - pad)
+            x1 = min(w, int(xs.max()) + 1 + pad)
+            y1 = min(h, int(ys.max()) + 1 + pad)
+            if (x1 - x0) >= 8 and (y1 - y0) >= 8:
+                out_arr = out_arr[y0:y1, x0:x1]
+
+    out_pil = Image.fromarray(out_arr, mode="RGBA")
+    return pil_image_to_qimage(out_pil)
 
 
 def qimage_to_png_base64(qimage):
@@ -206,9 +291,13 @@ class SavedStampsDialog(QDialog):
         layout.addWidget(self.list_widget, 1)
 
         opt_row = QHBoxLayout()
-        self.transparent_cb = QCheckBox("登録時に白い背景を透明にする（スキャン印影・署名向け）", self)
+        self.transparent_cb = QCheckBox("登録時に白い背景・影を自動透過（印影・署名向け）", self)
         self.transparent_cb.setChecked(True)
+        self.auto_crop_cb = QCheckBox("余白を自動カット", self)
+        self.auto_crop_cb.setChecked(True)
+        self.transparent_cb.toggled.connect(self.auto_crop_cb.setEnabled)
         opt_row.addWidget(self.transparent_cb)
+        opt_row.addWidget(self.auto_crop_cb)
         opt_row.addStretch(1)
         layout.addLayout(opt_row)
 
@@ -267,7 +356,13 @@ class SavedStampsDialog(QDialog):
                 Qt.TransformationMode.SmoothTransformation,
             )
         if self.transparent_cb.isChecked():
-            img = remove_white_background(img, threshold=230)
+            img = remove_white_background(
+                img,
+                threshold=230,
+                auto_crop=self.auto_crop_cb.isChecked(),
+                remove_shadow=True,
+                clean_speckles=True,
+            )
         b64 = qimage_to_png_base64(img)
         if not b64:
             QMessageBox.warning(self, "エラー", "画像の変換に失敗しました。")

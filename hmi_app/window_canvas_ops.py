@@ -21,7 +21,7 @@ from hmi_app.items import ArrowItem, CalloutItem, CurvedArrowItem, CustomEllipse
 from hmi_app.view import CustomGraphicsView
 from hmi_app.dialogs import CanvasFrameDialog, QuickTextDialog, ScreenCaptureOverlay, StitchImageDialog
 from hmi_app.scene import AnnotationScene
-from hmi_app.v31_enhance import DimensionScaleDialog, DocumentEnhanceDialog
+from hmi_app.v31_enhance import DimensionScaleDialog, DocumentEnhanceDialog, auto_crop_document_margins_rect
 from hmi_app.v31_pdf_extras import SensitiveInfoDialog
 from hmi_app.v31_stamps import DateStampDialog, SavedStampsDialog, WatermarkDialog, render_watermark_pixmap
 from hmi_app.v31_styles import MyStylesDialog, apply_style_dict_to_items, extract_style_from_item, extract_style_from_scene
@@ -198,6 +198,8 @@ class CanvasOpsMixin:
         elif tool == "eraser":
             relevant = {"width_lbl", "width_combo"}
             hint_text = "ドラッグで触れた注釈を消去"
+        elif tool == "pdf_text_select":
+            hint_text = "PDF上の文字をドラッグ選択して Ctrl+C でコピー"
         elif tool == "crop":
             hint_text = "残したい範囲をドラッグして選択"
         elif tool == "eyedropper":
@@ -362,6 +364,13 @@ class CanvasOpsMixin:
             if hasattr(w, "copy"):
                 w.copy()
             return
+        if self.scene.current_tool == "pdf_text_select" and self.scene.has_pdf_text_selection():
+            txt = self.scene.get_selected_pdf_text()
+            cb = QGuiApplication.clipboard()
+            if cb is not None:
+                cb.setText(txt)
+                self.show_toast(f"PDFの文字をコピーしました（{len(txt)} 文字）", 1800)
+            return
         if self.scene.copy_selected_items():
             self.show_toast("選択した注釈をコピーしました（別タブへも貼付可）", 1500)
     def _shortcut_cut(self):
@@ -388,6 +397,11 @@ class CanvasOpsMixin:
             w = QApplication.focusWidget()
             if hasattr(w, "selectAll"):
                 w.selectAll()
+            return
+        if self.scene.current_tool == "pdf_text_select":
+            if self.scene.select_all_pdf_text_on_page():
+                txt = self.scene.get_selected_pdf_text()
+                self.show_toast(f"ページ内の全文字を選択しました（{len(txt)} 文字 / Ctrl+C でコピー）", 2000)
             return
         self.set_tool("select")
         self.scene.select_all_items()
@@ -501,6 +515,8 @@ class CanvasOpsMixin:
                 return
 
         self.scene.current_tool = tool_id
+        if tool_id != "pdf_text_select":
+            self.scene.clear_pdf_text_selection()
         for tid, action in self.tool_actions.items():
             action.setChecked(tid == tool_id)
 
@@ -2002,6 +2018,20 @@ class CanvasOpsMixin:
         self.scene.save_state()
         self.set_tool("select")
         self.show_toast(f"透かし「{opts['text']}」を追加しました", 1800)
+    def auto_crop_document_margins(self):
+        """外周の白余白やスキャン黒枠をnumpyで自動検出し、Undo対応で切り抜く"""
+        if self.scene.bg_item is None:
+            QMessageBox.information(self, "案内", "先に画像やPDFを開いてください。")
+            return
+        if not self._ensure_single_page_for_canvas_op("余白を自動トリミング"):
+            return
+        rect = auto_crop_document_margins_rect(self.scene.bg_item.pixmap().toImage())
+        if rect is None:
+            self.show_toast("切り抜ける余白は見つかりませんでした", 2000)
+            return
+        self.apply_crop(rect)
+        self.show_toast(f"余白を自動トリミングしました ({int(round(rect.width()))} × {int(round(rect.height()))} px)", 2200)
+
     def open_document_enhance_dialog(self):
         """書類・写真の明るさ/コントラスト/シャープ/白黒/傾きを補正する（Undo対応）"""
         if self.scene.bg_item is None:

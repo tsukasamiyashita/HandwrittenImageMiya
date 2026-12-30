@@ -11,6 +11,7 @@ from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QGuiApplication, QImage, QPixmap
 from PyQt6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QLineEdit, QMessageBox
 from hmi_app.constants import APP_NAME, FILE_DIALOG_OPEN_FILTER, SUPPORTED_OPEN_EXTS
+from hmi_app.icons import get_svg_icon
 from hmi_app.image_io import load_qimage_with_page_count, save_qimage_any_atomic
 from hmi_app.helpers import (
     _calc_pdf_page_pixel_size,
@@ -108,11 +109,13 @@ class FileOpsMixin:
         is_protected = self._overwrite_protected
 
         if is_protected:
-            btn_text = "🔒 上書き禁止中"
+            btn_text = "上書き禁止中"
             tip_text = "上書き禁止中: 元のファイルへの上書きは禁止されています（クリックで許可に切替 / 右「▾」で初期設定変更）"
+            tb_icon = get_svg_icon("lock", color="#FFFFFF", active_color="#FFFFFF", size=14)
+            sb_icon = get_svg_icon("lock", color="#B71C1C", active_color="#B71C1C", size=13)
             tb_style = (
                 "QToolButton { background-color: #C62828; border: 1px solid #991B1B; border-radius: 4px; "
-                "color: #FFFFFF; font-size: 8.5pt; font-weight: bold; padding: 1px 18px 1px 6px; min-height: 18px; }"
+                "color: #FFFFFF; font-size: 8.5pt; font-weight: bold; padding: 1px 18px 1px 5px; min-height: 18px; }"
                 "QToolButton:hover { background-color: #B71C1C; border-color: #7F1D1D; }"
                 "QToolButton::menu-button { width: 15px; border-left: 1px solid rgba(255, 255, 255, 0.38); "
                 "border-top-right-radius: 4px; border-bottom-right-radius: 4px; }"
@@ -124,11 +127,13 @@ class FileOpsMixin:
                 "QToolButton:hover { background-color: #FADBD8; border-color: #C62828; }"
             )
         else:
-            btn_text = "🔓 上書き可"
+            btn_text = "上書き可"
             tip_text = "上書き許可中: Ctrl+S等で上書き保存できます（クリックでこのタブを上書き禁止 / 右「▾」で初期設定変更）"
+            tb_icon = get_svg_icon("unlock", color="#4A5568", active_color="#4A5568", size=14)
+            sb_icon = get_svg_icon("unlock", color="#57606A", active_color="#57606A", size=13)
             tb_style = (
                 "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; border-radius: 4px; "
-                "color: #4A5568; font-size: 8.5pt; font-weight: normal; padding: 1px 18px 1px 6px; min-height: 18px; }"
+                "color: #4A5568; font-size: 8.5pt; font-weight: normal; padding: 1px 18px 1px 5px; min-height: 18px; }"
                 "QToolButton:hover { background-color: #E8F1FA; border-color: #8FB5DE; color: #1B2430; }"
                 "QToolButton::menu-button { width: 15px; border-left: 1px solid #D0D7DE; "
                 "border-top-right-radius: 4px; border-bottom-right-radius: 4px; }"
@@ -149,7 +154,7 @@ class FileOpsMixin:
                 self.overwrite_protect_action.blockSignals(False)
             self.overwrite_protect_action.setToolTip(tip_text)
 
-        for attr, st in (("overwrite_protect_btn", tb_style), ("status_overwrite_btn", sb_style)):
+        for attr, st, ic in (("overwrite_protect_btn", tb_style, tb_icon), ("status_overwrite_btn", sb_style, sb_icon)):
             btn = getattr(self, attr, None)
             if _is_qt_alive(btn):
                 btn.setEnabled(has_tab)
@@ -159,6 +164,8 @@ class FileOpsMixin:
                 finally:
                     btn.blockSignals(False)
                 btn.setText(btn_text)
+                btn.setIcon(ic)
+                btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 btn.setToolTip(tip_text)
                 btn.setStyleSheet(st)
 

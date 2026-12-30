@@ -291,6 +291,9 @@ class PdfAndTabMixin:
         elif tool_id == "margin":
             tab.view.setDragMode(QGraphicsView.DragMode.NoDrag)
             tab.view.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+        elif tool_id == "pdf_text_select":
+            tab.view.setDragMode(QGraphicsView.DragMode.NoDrag)
+            tab.view.viewport().setCursor(Qt.CursorShape.IBeamCursor)
         else:
             tab.view.setDragMode(QGraphicsView.DragMode.NoDrag)
             tab.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
@@ -308,6 +311,7 @@ class PdfAndTabMixin:
             prev_tab.scene.clear_eraser_cursor()
             prev_tab.scene.clear_snap_guides()
             prev_tab.scene.set_search_highlights([])
+            prev_tab.scene.clear_pdf_text_selection()
             if prev_tab.scene.pending_text_item is not None:
                 prev_tab.scene.removeItem(prev_tab.scene.pending_text_item)
                 prev_tab.scene.pending_text_item = None

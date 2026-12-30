@@ -1,6 +1,6 @@
 """書類見やすく補正（明るさ・コントラスト・シャープ・白黒・傾き微調整）＆寸法縮尺ダイアログ"""
 
-from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtCore import QRectF, QTimer, Qt
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import (
     QCheckBox,
@@ -18,6 +18,146 @@ from PyQt6.QtWidgets import (
 from hmi_app.image_io import pil_image_to_qimage, qimage_to_pil_image
 
 
+def _remove_uneven_lighting_pil(pil):
+    """numpyとPillowで照明ムラ・影を推定して紙面を均一な明るさへ補正する"""
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    has_alpha = pil.mode == "RGBA"
+    alpha_ch = pil.getchannel("A") if has_alpha else None
+    rgb_pil = pil.convert("RGB")
+    w, h = rgb_pil.size
+    if min(h, w) < 24:
+        return pil
+
+    gray_pil = rgb_pil.convert("L")
+    scale = min(1.0, 200.0 / float(max(h, w)))
+    sw = max(8, int(round(w * scale)))
+    sh = max(8, int(round(h * scale)))
+    bg_small = gray_pil.resize((sw, sh), Image.Resampling.BILINEAR)
+    bg_small = bg_small.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(radius=6.0))
+    bg_full = bg_small.resize((w, h), Image.Resampling.BILINEAR)
+
+    rgb_arr = np.asarray(rgb_pil, dtype=np.float32)
+    bg_arr = np.maximum(np.asarray(bg_full, dtype=np.float32), 48.0)
+    norm = np.clip(rgb_arr * (252.0 / bg_arr[..., None]), 0.0, 255.0).astype(np.uint8)
+    out = Image.fromarray(norm, mode="RGB")
+    if has_alpha and alpha_ch is not None:
+        out.putalpha(alpha_ch)
+    return out
+
+
+def estimate_document_skew_deg(qimage, max_angle=12.0):
+    """numpy投影プロファイル（行ごとの分散最大化）で書類の傾き角度を自動推定する"""
+    if qimage is None or qimage.isNull():
+        return 0.0
+    import numpy as np
+    from PIL import Image
+    from hmi_app.image_io import qimage_to_pil_image
+
+    pil = qimage_to_pil_image(qimage)
+    if pil is None:
+        return 0.0
+    gray = pil.convert("L")
+    w, h = gray.size
+    if min(w, h) < 40:
+        return 0.0
+    scale = min(1.0, 480.0 / float(max(w, h)))
+    gray = gray.resize((max(24, int(round(w * scale))), max(24, int(round(h * scale)))), Image.Resampling.BILINEAR)
+    arr = np.asarray(gray, dtype=np.float32)
+    lo = float(np.percentile(arr, 1))
+    hi = float(np.percentile(arr, 95))
+    if hi - lo < 18.0:
+        return 0.0
+    thr = lo + (hi - lo) * 0.55
+    ink = (arr < thr).astype(np.uint8) * 255
+    if float(np.mean(ink)) < 0.25:
+        return 0.0
+    ink_pil = Image.fromarray(ink, mode="L")
+
+    def _score(deg):
+        rot = ink_pil.rotate(float(deg), resample=Image.Resampling.NEAREST, expand=False, fillcolor=0)
+        row_sums = np.asarray(rot, dtype=np.float32).sum(axis=1)
+        return float(np.var(row_sums))
+
+    base_score = _score(0.0)
+    best_deg = 0.0
+    best_score = base_score
+
+    coarse = -float(max_angle)
+    while coarse <= float(max_angle) + 1e-6:
+        sc = _score(coarse)
+        if sc > best_score:
+            best_score = sc
+            best_deg = coarse
+        coarse += 0.5
+
+    fine_start = max(-float(max_angle), best_deg - 0.6)
+    fine_end = min(float(max_angle), best_deg + 0.6)
+    fine = fine_start
+    while fine <= fine_end + 1e-6:
+        sc = _score(fine)
+        if sc > best_score:
+            best_score = sc
+            best_deg = fine
+        fine += 0.1
+
+    if best_score < base_score * 1.04:
+        return 0.0
+    return round(float(best_deg), 1)
+
+
+def auto_crop_document_margins_rect(qimage, tol=22, pad=8):
+    """外周の背景色（白余白やスキャン黒枠等）をnumpyで検出し、残すべき領域のQRectFを返す"""
+    if qimage is None or qimage.isNull():
+        return None
+    import numpy as np
+    from hmi_app.image_io import qimage_to_pil_image
+
+    pil = qimage_to_pil_image(qimage)
+    if pil is None:
+        return None
+    rgb = np.asarray(pil.convert("RGB"), dtype=np.float32)
+    h, w = rgb.shape[:2]
+    if min(h, w) < 32:
+        return None
+
+    bw = max(1, min(6, min(h, w) // 16))
+    border = np.concatenate(
+        [
+            rgb[:bw, :, :].reshape(-1, 3),
+            rgb[-bw:, :, :].reshape(-1, 3),
+            rgb[:, :bw, :].reshape(-1, 3),
+            rgb[:, -bw:, :].reshape(-1, 3),
+        ],
+        axis=0,
+    )
+    bg_rgb = np.median(border, axis=0)
+    dist = np.max(np.abs(rgb - bg_rgb), axis=2)
+    fg = dist > float(tol)
+
+    row_hits = np.sum(fg, axis=1)
+    col_hits = np.sum(fg, axis=0)
+    min_row = max(2, int(w * 0.003))
+    min_col = max(2, int(h * 0.003))
+    ys = np.nonzero(row_hits >= min_row)[0]
+    xs = np.nonzero(col_hits >= min_col)[0]
+    if ys.size == 0 or xs.size == 0:
+        return None
+
+    x0 = max(0, int(xs[0]) - int(pad))
+    y0 = max(0, int(ys[0]) - int(pad))
+    x1 = min(w, int(xs[-1]) + 1 + int(pad))
+    y1 = min(h, int(ys[-1]) + 1 + int(pad))
+    cw = x1 - x0
+    ch = y1 - y0
+    if cw < 16 or ch < 16:
+        return None
+    if x0 < 8 and y0 < 8 and (w - x1) < 8 and (h - y1) < 8:
+        return None
+    return QRectF(float(x0), float(y0), float(cw), float(ch))
+
+
 def enhance_document_qimage(
     qimage,
     *,
@@ -26,9 +166,10 @@ def enhance_document_qimage(
     sharpness=1.0,
     autocontrast=False,
     grayscale=False,
+    remove_shadow=False,
     deskew_deg=0.0,
 ):
-    """Pillowを用いて書類や写真の明るさ・コントラスト・シャープ・傾きを補正する"""
+    """Pillow/numpyを用いて書類や写真の影ムラ・明るさ・コントラスト・シャープ・傾きを補正する"""
     if qimage is None or qimage.isNull():
         return qimage
     from PIL import Image, ImageEnhance, ImageOps
@@ -38,6 +179,8 @@ def enhance_document_qimage(
         return qimage
     if pil.mode not in ("RGB", "RGBA", "L"):
         pil = pil.convert("RGB")
+    if remove_shadow:
+        pil = _remove_uneven_lighting_pil(pil)
     if grayscale:
         if pil.mode == "RGBA":
             alpha_ch = pil.getchannel("A")
@@ -117,6 +260,7 @@ class DocumentEnhanceDialog(QDialog):
         form.addRow("コントラスト:", contrast_row)
         form.addRow("くっきり(シャープ):", sharp_row)
 
+        deskew_row = QHBoxLayout()
         self.deskew_spin = QDoubleSpinBox(self)
         self.deskew_spin.setRange(-15.0, 15.0)
         self.deskew_spin.setSingleStep(0.2)
@@ -124,7 +268,16 @@ class DocumentEnhanceDialog(QDialog):
         self.deskew_spin.setValue(0.0)
         self.deskew_spin.setSuffix(" °")
         self.deskew_spin.valueChanged.connect(lambda _v: self._schedule_preview())
-        form.addRow("傾き微調整:", self.deskew_spin)
+        auto_deskew_btn = QPushButton("傾き自動検出", self)
+        auto_deskew_btn.setToolTip("文字行の角度を自動解析して傾き補正値を設定します")
+        auto_deskew_btn.clicked.connect(self._run_auto_deskew)
+        deskew_row.addWidget(self.deskew_spin, 1)
+        deskew_row.addWidget(auto_deskew_btn)
+        form.addRow("傾き微調整:", deskew_row)
+
+        self.shadow_cb = QCheckBox("影・ムラを除去（スキャン風白背景化）", self)
+        self.shadow_cb.toggled.connect(lambda _c: self._update_preview())
+        form.addRow("", self.shadow_cb)
 
         self.auto_cb = QCheckBox("自動コントラスト最適化", self)
         self.auto_cb.toggled.connect(lambda _c: self._update_preview())
@@ -159,10 +312,16 @@ class DocumentEnhanceDialog(QDialog):
         row.addWidget(lbl)
         return sl, row
 
+    def _run_auto_deskew(self):
+        deg = estimate_document_skew_deg(self._src_image)
+        self.deskew_spin.setValue(deg)
+        self._update_preview()
+
     def _preset_doc(self):
         self.bright_sl.setValue(108)
         self.contrast_sl.setValue(132)
         self.sharp_sl.setValue(140)
+        self.shadow_cb.setChecked(True)
         self.auto_cb.setChecked(True)
         self.gray_cb.setChecked(False)
 
@@ -170,6 +329,7 @@ class DocumentEnhanceDialog(QDialog):
         self.bright_sl.setValue(112)
         self.contrast_sl.setValue(155)
         self.sharp_sl.setValue(160)
+        self.shadow_cb.setChecked(True)
         self.auto_cb.setChecked(True)
         self.gray_cb.setChecked(True)
 
@@ -178,6 +338,7 @@ class DocumentEnhanceDialog(QDialog):
         self.contrast_sl.setValue(100)
         self.sharp_sl.setValue(100)
         self.deskew_spin.setValue(0.0)
+        self.shadow_cb.setChecked(False)
         self.auto_cb.setChecked(False)
         self.gray_cb.setChecked(False)
 
@@ -188,6 +349,7 @@ class DocumentEnhanceDialog(QDialog):
             "sharpness": self.sharp_sl.value() / 100.0,
             "autocontrast": self.auto_cb.isChecked(),
             "grayscale": self.gray_cb.isChecked(),
+            "remove_shadow": self.shadow_cb.isChecked(),
             "deskew_deg": float(self.deskew_spin.value()),
         }
 
@@ -210,6 +372,7 @@ class DocumentEnhanceDialog(QDialog):
             and abs(params["sharpness"] - 1.0) <= 1e-3
             and not params["autocontrast"]
             and not params["grayscale"]
+            and not params["remove_shadow"]
             and abs(params["deskew_deg"]) <= 0.05
         )
 

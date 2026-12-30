@@ -49,6 +49,96 @@ def _pdf_rect_to_scene(rc, page, zoom):
     return QRectF(rc.x0 * zoom, rc.y0 * zoom, (rc.x1 - rc.x0) * zoom, (rc.y1 - rc.y0) * zoom)
 
 
+def _bbox_tuple_to_scene(bbox, page, zoom):
+    """(x0, y0, x1, y1) タプルを回転補正込みのシーン座標QRectFへ変換する"""
+    x0, y0, x1, y1 = bbox
+    if page.rotation % 360 != 0:
+        from hmi_app.helpers import _get_pymupdf
+        rc = (_get_pymupdf().Rect(x0, y0, x1, y1) * page.rotation_matrix).normalize()
+        x0, y0, x1, y1 = rc.x0, rc.y0, rc.x1, rc.y1
+    return QRectF(x0 * zoom, y0 * zoom, max(1.0, (x1 - x0) * zoom), max(1.0, (y1 - y0) * zoom))
+
+
+def extract_pdf_page_chars(pdf_doc, page_idx):
+    """PDF指定ページの各文字と表示座標（ページローカル座標）を読み順で抽出する"""
+    if pdf_doc is None or not (0 <= page_idx < len(pdf_doc)):
+        return []
+    page = pdf_doc.load_page(page_idx)
+    _, _, zoom = _calc_pdf_page_pixel_size(page)
+    try:
+        raw = page.get_text("rawdict")
+    except Exception:
+        return []
+    chars = []
+    for b_idx, block in enumerate(raw.get("blocks", ())):
+        if block.get("type", 0) != 0:
+            continue
+        for l_idx, line in enumerate(block.get("lines", ())):
+            line_key = (b_idx, l_idx)
+            for span in line.get("spans", ()):
+                for ch_info in span.get("chars", ()):
+                    c = ch_info.get("c", "")
+                    bbox = ch_info.get("bbox")
+                    if not c or not bbox:
+                        continue
+                    rect = _bbox_tuple_to_scene(bbox, page, zoom)
+                    chars.append((c, rect, line_key))
+    return chars
+
+
+def build_pdf_selection(page_chars_map, anchor, end, page_offsets):
+    """(page_idx, char_idx) の始点・終点から行結合済みハイライト矩形群とコピー用文字列を生成する"""
+    if anchor is None or end is None:
+        return [], ""
+    p0, c0 = anchor
+    p1, c1 = end
+    if (p1, c1) < (p0, c0):
+        p0, c0, p1, c1 = p1, c1, p0, c0
+
+    rects = []
+    text_parts = []
+    prev_page = None
+    prev_line = None
+
+    for p_idx in range(p0, p1 + 1):
+        chars = page_chars_map.get(p_idx)
+        if not chars:
+            continue
+        lo = c0 if p_idx == p0 else 0
+        hi = c1 if p_idx == p1 else (len(chars) - 1)
+        lo = max(0, min(len(chars) - 1, lo))
+        hi = max(0, min(len(chars) - 1, hi))
+        if hi < lo:
+            continue
+        ox, oy = page_offsets.get(p_idx, (0.0, 0.0))
+
+        cur_line_key = None
+        cur_rect = None
+        for idx in range(lo, hi + 1):
+            ch, rc, line_key = chars[idx]
+            if prev_page is not None and p_idx != prev_page:
+                text_parts.append("\n")
+                prev_line = None
+            elif prev_line is not None and line_key != prev_line:
+                text_parts.append("\n")
+            text_parts.append(ch)
+            prev_page = p_idx
+            prev_line = line_key
+
+            s_rc = rc.translated(ox, oy)
+            if line_key != cur_line_key:
+                if cur_rect is not None:
+                    rects.append(cur_rect)
+                cur_line_key = line_key
+                cur_rect = QRectF(s_rc)
+            else:
+                cur_rect = cur_rect.united(s_rc)
+        if cur_rect is not None:
+            rects.append(cur_rect)
+
+    return rects, "".join(text_parts)
+
+
 def search_pdf_matches(pdf_doc, query, max_matches=500):
     """PDF全ページからqueryに一致する矩形群をレンダー倍率のQRectFで返す"""
     q = (query or "").strip()

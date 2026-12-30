@@ -7,6 +7,7 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QMessageBox
 from hmi_app.constants import ALLOWED_PDF_NAV_WHEEL_MODES, ALLOWED_PEN_STYLES, APP_NAME, APP_VERSION, DEFAULT_FONT_FAMILY, LINE_TYPES, SETTINGS_FORMAT_VERSION, SHAPE_TYPES, STAMP_PRESETS
 from hmi_app.helpers import _is_finite_number, _is_qt_alive, _is_strict_int, _normalize_recent_files, _write_json_atomic, get_settings_file_path
+from hmi_app.icons import get_svg_icon
 from hmi_app.serializer import color_to_hex, hex_to_color
 from hmi_app.v31_stamps import sanitize_saved_stamps
 from hmi_app.v31_styles import DEFAULT_MY_STYLES, sanitize_my_styles
@@ -288,8 +289,9 @@ class SettingsMixin:
         """未保存の設定変更があるかどうかに応じて設定保存ボタン・メニューの表示を同期更新する"""
         base_tip = f"現在の表示・移動方法・上書き保護初期設定・履歴・描画初期設定をアプリと同じ場所へ保存します\n{get_settings_file_path()}"
         if self._settings_dirty:
-            btn_text = "⚙️ 設定保存 ●"
-            act_text = "⚙️ 設定を保存 ●"
+            btn_text = "設定保存 ●"
+            act_text = "設定を保存 ●"
+            btn_icon = get_svg_icon("settings", color="#005FB8", active_color="#005FB8", size=13)
             tip = f"{base_tip}\n（未保存の設定変更があります）"
             style = (
                 "QToolButton { background-color: #EBF4FC; border: 1px solid #005FB8; "
@@ -298,8 +300,9 @@ class SettingsMixin:
                 "QToolButton:hover { background-color: #DCEBFA; border-color: #004A94; color: #004A94; }"
             )
         else:
-            btn_text = "⚙️ 設定保存"
-            act_text = "⚙️ 設定を保存"
+            btn_text = "設定保存"
+            act_text = "設定を保存"
+            btn_icon = get_svg_icon("settings", color="#163B65", active_color="#163B65", size=13)
             tip = base_tip
             style = (
                 "QToolButton { background-color: #FFFFFF; border: 1px solid #C8D0DA; "
@@ -311,12 +314,15 @@ class SettingsMixin:
             btn = getattr(self, attr, None)
             if _is_qt_alive(btn):
                 btn.setText(btn_text)
+                btn.setIcon(btn_icon)
+                btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 btn.setToolTip(tip)
                 btn.setStyleSheet(style)
 
         act = getattr(self, "save_settings_action", None)
         if _is_qt_alive(act):
             act.setText(act_text)
+            act.setIcon(btn_icon)
             act.setToolTip(tip)
         if hasattr(self, "_sync_menubar_corner_width"):
             self._sync_menubar_corner_width()

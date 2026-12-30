@@ -51,6 +51,13 @@ class AnnotationScene(QGraphicsScene):
         self._snap_guides = []
         self._expanding_group_selection = False
         self._search_highlights = []
+        self._pdf_text_cache = {}
+        self._pdf_sel_anchor = None
+        self._pdf_sel_end = None
+        self._pdf_sel_rects = []
+        self._pdf_sel_text = ""
+        self._pdf_sel_dragging = False
+        self._last_pdf_sel_dirty = QRectF()
         self._suppress_context_menu_until = 0.0
         self._is_exporting = False
         self._last_handles_rect = QRectF()
@@ -781,6 +788,7 @@ class AnnotationScene(QGraphicsScene):
         self.clear_crop_selection()
         self.clear_eyedropper()
         self.clear_eraser_cursor()
+        self.clear_pdf_text_selection()
 
     def _compute_crop_dirty_rect(self, cr):
         if cr is None or cr.isEmpty():
@@ -978,6 +986,8 @@ class AnnotationScene(QGraphicsScene):
 
         self.undo_stack.clear()
         self.redo_stack.clear()
+        self._pdf_text_cache.clear()
+        self.clear_pdf_text_selection()
         self.save_state()
         self.mark_as_saved()
         self.update_margin_handles()
@@ -1015,6 +1025,8 @@ class AnnotationScene(QGraphicsScene):
 
         self.undo_stack.clear()
         self.redo_stack.clear()
+        self._pdf_text_cache.clear()
+        self.clear_pdf_text_selection()
         self.save_state()
         if is_modified:
             self._saved_state_id = None
@@ -1036,6 +1048,8 @@ class AnnotationScene(QGraphicsScene):
         self.restore_scene_state(state)
         self.undo_stack.clear()
         self.redo_stack.clear()
+        self._pdf_text_cache.clear()
+        self.clear_pdf_text_selection()
         self.save_state()
         if is_modified:
             self._saved_state_id = None
@@ -1185,6 +1199,134 @@ class AnnotationScene(QGraphicsScene):
             handles.append(("rotate", rot_points[1], Qt.CursorShape.OpenHandCursor))
         return handles
 
+    def clear_pdf_text_selection(self):
+        had = bool(self._pdf_sel_rects) or self._pdf_sel_text or self._pdf_sel_anchor is not None
+        dirty = QRectF(self._last_pdf_sel_dirty)
+        self._pdf_sel_anchor = None
+        self._pdf_sel_end = None
+        self._pdf_sel_rects = []
+        self._pdf_sel_text = ""
+        self._pdf_sel_dragging = False
+        self._last_pdf_sel_dirty = QRectF()
+        if had:
+            self.invalidate(dirty if not dirty.isEmpty() else self.sceneRect(), QGraphicsScene.SceneLayer.ForegroundLayer)
+
+    def has_pdf_text_selection(self):
+        return bool(self._pdf_sel_text)
+
+    def get_selected_pdf_text(self):
+        return self._pdf_sel_text
+
+    def _get_active_pdf_doc_and_page(self):
+        main_win = self.parent()
+        tab = getattr(main_win, "_active_doc_tab", None) if main_win is not None else None
+        if tab is None or getattr(tab, "scene", None) is not self:
+            return None, 0
+        doc = getattr(tab, "current_pdf_doc", None)
+        cur_p = int(getattr(tab, "current_pdf_page", 0))
+        return doc, cur_p
+
+    def _get_pdf_page_chars(self, page_idx):
+        doc, _ = self._get_active_pdf_doc_and_page()
+        if doc is None or not (0 <= page_idx < len(doc)):
+            return []
+        try:
+            rot = int(doc.load_page(page_idx).rotation) % 360
+        except Exception:
+            return []
+        key = (id(doc), page_idx, rot)
+        cached = self._pdf_text_cache.get(key)
+        if cached is not None:
+            return cached
+        from hmi_app.v31_pdf_extras import extract_pdf_page_chars
+        chars = extract_pdf_page_chars(doc, page_idx)
+        if len(self._pdf_text_cache) > 16:
+            self._pdf_text_cache.clear()
+        self._pdf_text_cache[key] = chars
+        return chars
+
+    def _pdf_page_pos_info(self, scene_pos):
+        doc, cur_p = self._get_active_pdf_doc_and_page()
+        if doc is None:
+            return None, None
+        if self.is_continuous_mode() and self.continuous_page_rects:
+            p_idx = self.page_index_for_point(scene_pos)
+            p_idx = max(0, min(len(doc) - 1, p_idx))
+            pr = self.continuous_page_rects[p_idx]
+            return p_idx, QPointF(scene_pos.x() - pr.left(), scene_pos.y() - pr.top())
+        return cur_p, QPointF(scene_pos)
+
+    def _pdf_page_offsets_map(self, p0, p1):
+        offsets = {}
+        if self.is_continuous_mode() and self.continuous_page_rects:
+            for p_idx in range(min(p0, p1), max(p0, p1) + 1):
+                if 0 <= p_idx < len(self.continuous_page_rects):
+                    pr = self.continuous_page_rects[p_idx]
+                    offsets[p_idx] = (pr.left(), pr.top())
+        else:
+            for p_idx in range(min(p0, p1), max(p0, p1) + 1):
+                offsets[p_idx] = (0.0, 0.0)
+        return offsets
+
+    def _hit_pdf_char(self, page_idx, local_pos):
+        chars = self._get_pdf_page_chars(page_idx)
+        if not chars:
+            return None
+        px, py = local_pos.x(), local_pos.y()
+        for idx, (_ch, rc, _lk) in enumerate(chars):
+            if rc.adjusted(-1.5, -1.5, 1.5, 1.5).contains(px, py):
+                return idx
+        best_same = None
+        best_same_d = float("inf")
+        best_any = 0
+        best_any_d = float("inf")
+        for idx, (_ch, rc, _lk) in enumerate(chars):
+            dx = max(rc.left() - px, 0.0, px - rc.right())
+            dy = max(rc.top() - py, 0.0, py - rc.bottom())
+            d = dx * dx + dy * dy
+            if d < best_any_d:
+                best_any_d = d
+                best_any = idx
+            if rc.top() - 4.0 <= py <= rc.bottom() + 4.0 and dx < best_same_d:
+                best_same_d = dx
+                best_same = idx
+        return best_same if best_same is not None else best_any
+
+    def _update_pdf_text_selection_visual(self):
+        if self._pdf_sel_anchor is None or self._pdf_sel_end is None:
+            self.clear_pdf_text_selection()
+            return
+        from hmi_app.v31_pdf_extras import build_pdf_selection
+        p0, _ = self._pdf_sel_anchor
+        p1, _ = self._pdf_sel_end
+        lo_p, hi_p = min(p0, p1), max(p0, p1)
+        chars_map = {pi: self._get_pdf_page_chars(pi) for pi in range(lo_p, hi_p + 1)}
+        offsets = self._pdf_page_offsets_map(lo_p, hi_p)
+        rects, text = build_pdf_selection(chars_map, self._pdf_sel_anchor, self._pdf_sel_end, offsets)
+        self._pdf_sel_rects = rects
+        self._pdf_sel_text = text
+        new_dirty = QRectF()
+        for r in rects:
+            new_dirty = r if new_dirty.isEmpty() else new_dirty.united(r)
+        if not new_dirty.isEmpty():
+            new_dirty = new_dirty.adjusted(-4.0, -4.0, 4.0, 4.0)
+        dirty = self._last_pdf_sel_dirty.united(new_dirty) if not self._last_pdf_sel_dirty.isEmpty() else new_dirty
+        self._last_pdf_sel_dirty = new_dirty
+        if not dirty.isEmpty():
+            self.invalidate(dirty, QGraphicsScene.SceneLayer.ForegroundLayer)
+
+    def select_all_pdf_text_on_page(self):
+        doc, cur_p = self._get_active_pdf_doc_and_page()
+        if doc is None:
+            return False
+        chars = self._get_pdf_page_chars(cur_p)
+        if not chars:
+            return False
+        self._pdf_sel_anchor = (cur_p, 0)
+        self._pdf_sel_end = (cur_p, len(chars) - 1)
+        self._update_pdf_text_selection_visual()
+        return bool(self._pdf_sel_text)
+
     def set_search_highlights(self, highlights):
         """PDF検索一致箇所のハイライト矩形リスト [(QRectF, is_active), ...] を更新する"""
         self._search_highlights = list(highlights or [])
@@ -1292,6 +1434,15 @@ class AnnotationScene(QGraphicsScene):
             return
 
         # PDF検索ハイライト
+        if self._pdf_sel_rects:
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(0, 95, 184, 72)))
+            for s_rect in self._pdf_sel_rects:
+                if s_rect.intersects(rect):
+                    painter.drawRect(s_rect)
+            painter.restore()
+
         if self._search_highlights:
             painter.save()
             for h_rect, is_active in self._search_highlights:
@@ -1685,6 +1836,28 @@ class AnnotationScene(QGraphicsScene):
                 event.accept()
             return
 
+        if self.current_tool == "pdf_text_select":
+            if event.button() == Qt.MouseButton.LeftButton:
+                p_idx, local_pos = self._pdf_page_pos_info(event.scenePos())
+                if p_idx is None:
+                    self.statusMessageRequested.emit("PDFファイルを開いているときに文字を選択できます（右クリックで選択に戻る）", 2600)
+                    event.accept()
+                    return
+                chars = self._get_pdf_page_chars(p_idx)
+                if not chars:
+                    self.clear_pdf_text_selection()
+                    self.statusMessageRequested.emit("このページには選択できる文字データがありません（スキャン画像の可能性があります）", 3000)
+                    event.accept()
+                    return
+                c_idx = self._hit_pdf_char(p_idx, local_pos)
+                if c_idx is not None:
+                    self._pdf_sel_anchor = (p_idx, c_idx)
+                    self._pdf_sel_end = (p_idx, c_idx)
+                    self._pdf_sel_dragging = True
+                    self._update_pdf_text_selection_visual()
+            event.accept()
+            return
+
         if self.current_tool == "eyedropper":
             if event.button() == Qt.MouseButton.LeftButton:
                 color = self._sample_eyedropper_color(event.scenePos())
@@ -2040,6 +2213,30 @@ class AnnotationScene(QGraphicsScene):
                 main_win.confirm_crop()
             event.accept()
             return
+        if self.current_tool == "pdf_text_select":
+            p_idx, local_pos = self._pdf_page_pos_info(event.scenePos())
+            if p_idx is not None:
+                chars = self._get_pdf_page_chars(p_idx)
+                c_idx = self._hit_pdf_char(p_idx, local_pos)
+                if chars and c_idx is not None:
+                    target_lk = chars[c_idx][2]
+                    lo = c_idx
+                    while lo > 0 and chars[lo - 1][2] == target_lk and not chars[lo - 1][0].isspace():
+                        lo -= 1
+                    hi = c_idx
+                    while hi + 1 < len(chars) and chars[hi + 1][2] == target_lk and not chars[hi + 1][0].isspace():
+                        hi += 1
+                    self._pdf_sel_anchor = (p_idx, lo)
+                    self._pdf_sel_end = (p_idx, hi)
+                    self._pdf_sel_dragging = False
+                    self._update_pdf_text_selection_visual()
+                    if self._pdf_sel_text:
+                        self.statusMessageRequested.emit(
+                            f"選択中: {len(self._pdf_sel_text)} 文字（Ctrl+C でコピー / 右クリックで選択に戻る）", 0
+                        )
+            event.accept()
+            return
+
         super().mouseDoubleClickEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -2065,6 +2262,21 @@ class AnnotationScene(QGraphicsScene):
             self.invalidate(dirty, QGraphicsScene.SceneLayer.ForegroundLayer)
             if self._is_erasing and (event.buttons() & Qt.MouseButton.LeftButton):
                 self._erase_at(pos)
+            event.accept()
+            return
+
+        if self.current_tool == "pdf_text_select":
+            if self._pdf_sel_dragging and (event.buttons() & Qt.MouseButton.LeftButton):
+                p_idx, local_pos = self._pdf_page_pos_info(event.scenePos())
+                if p_idx is not None:
+                    c_idx = self._hit_pdf_char(p_idx, local_pos)
+                    if c_idx is not None and (p_idx, c_idx) != self._pdf_sel_end:
+                        self._pdf_sel_end = (p_idx, c_idx)
+                        self._update_pdf_text_selection_visual()
+                        if self._pdf_sel_text:
+                            self.statusMessageRequested.emit(
+                                f"選択中: {len(self._pdf_sel_text)} 文字（Ctrl+C でコピー / 右クリックで選択に戻る）", 0
+                            )
             event.accept()
             return
 
@@ -2431,6 +2643,15 @@ class AnnotationScene(QGraphicsScene):
                 if self._erased_in_stroke:
                     self._erased_in_stroke = False
                     self.save_state()
+            event.accept()
+            return
+
+        if self.current_tool == "pdf_text_select":
+            self._pdf_sel_dragging = False
+            if self._pdf_sel_text:
+                self.statusMessageRequested.emit(
+                    f"選択中: {len(self._pdf_sel_text)} 文字（Ctrl+C でコピー / 右クリックで選択に戻る）", 0
+                )
             event.accept()
             return
 
