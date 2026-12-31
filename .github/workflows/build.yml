@@ -34,26 +34,35 @@ jobs:
         --onefile 
         --noconsole 
         --clean 
-        --name "HandwrittenImageMiya-v3.4.0" 
+        --name "HandwrittenImageMiya-v4.0.0" 
         --icon "icon.ico" 
         --add-data "README.MD;."
         --add-data "icon.ico;."
         --collect-all pymupdf 
         --collect-all pillow_heif 
         --collect-all PIL 
+        --collect-all rapidocr 
+        --collect-all onnxruntime 
         --hidden-import pymupdf 
         --hidden-import pillow_heif 
         --hidden-import PyQt6 
         --hidden-import PyQt6.QtPrintSupport 
         --hidden-import PyQt6.QtSvg 
         --hidden-import numpy 
+        --hidden-import rapidocr 
+        --hidden-import onnxruntime 
+        --hidden-import cv2 
+        --hidden-import pyclipper 
+        --hidden-import shapely 
+        --hidden-import omegaconf 
         --hidden-import hmi_app.v34_ocr 
         --hidden-import hmi_app.v34_vectorize 
+        --hidden-import hmi_app.v34_rapidocr 
         app.py
 
     # 完成したexeファイルをGitHub上にアップロード
     - name: Upload Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: HandwrittenImageMiya-v3.4.0
-        path: dist/HandwrittenImageMiya-v3.4.0.exe
+        name: HandwrittenImageMiya-v4.0.0
+        path: dist/HandwrittenImageMiya-v4.0.0.exe

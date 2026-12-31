@@ -56,6 +56,7 @@ class SettingsMixin:
             "eyedropper_colors": [],
             "my_styles": [dict(s) for s in DEFAULT_MY_STYLES],
             "saved_stamps": [],
+            "ocr_custom_dict": [],
         }
 
     @staticmethod
@@ -119,6 +120,9 @@ class SettingsMixin:
             cleaned["my_styles"] = sanitize_my_styles(raw_data.get("my_styles"))
         if "saved_stamps" in raw_data:
             cleaned["saved_stamps"] = sanitize_saved_stamps(raw_data.get("saved_stamps"))
+        if "ocr_custom_dict" in raw_data:
+            from hmi_app.v34_ocr import sanitize_ocr_custom_dict
+            cleaned["ocr_custom_dict"] = sanitize_ocr_custom_dict(raw_data.get("ocr_custom_dict"))
 
         wheel_mode = raw_data.get("pdf_nav_wheel_mode")
         if wheel_mode in ALLOWED_PDF_NAV_WHEEL_MODES:
@@ -374,6 +378,7 @@ class SettingsMixin:
             "eyedropper_colors": self._normalize_color_hex_list(getattr(self, "eyedropper_colors", [])),
             "my_styles": sanitize_my_styles(getattr(self, "my_styles", None)),
             "saved_stamps": sanitize_saved_stamps(getattr(self, "saved_stamps", [])),
+            "ocr_custom_dict": list((getattr(self, "_app_settings", None) or {}).get("ocr_custom_dict") or []),
             "show_snap_guides": bool(self.scene.show_snap_guides) if self.scene is not None else True,
             "autosave_enabled": bool(getattr(self, "autosave_enabled", True)),
             "window_maximized": bool(self.isMaximized()),

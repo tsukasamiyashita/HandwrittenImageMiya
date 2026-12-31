@@ -3,3 +3,5 @@ PyQt6
 pillow>=11.3.0
 pillow-heif
 numpy
+rapidocr>=3.10.0
+onnxruntime

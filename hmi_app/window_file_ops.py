@@ -949,23 +949,31 @@ class FileOpsMixin:
 
     def open_ocr_to_pdf_dialog(self):
         """手書き・スキャンPDF/画像を文字認識し、検索可能PDFまたは清書テキストPDFへ新しく変換する"""
-        from hmi_app.v34_ocr import OcrToPdfDialog, collect_tab_page_qimages
+        from hmi_app.v34_ocr import OcrToPdfDialog, collect_tab_ocr_sources
         self._commit_pending_property_state()
         tab = self._active_doc_tab
-        tab_images = collect_tab_page_qimages(self, tab) if tab is not None else []
+        tab_images, tab_native_pages = collect_tab_ocr_sources(self, tab) if tab is not None else ([], [])
         default_name = tab.base_display_name() if tab is not None else "document"
         default_dir = (
             os.path.dirname(tab.current_file_path)
             if (tab is not None and tab.current_file_path)
             else (self.current_dir or os.path.expanduser("~"))
         )
+        cur_dict = list((getattr(self, "_app_settings", None) or {}).get("ocr_custom_dict") or [])
+
+        def _save_custom_dict(entries):
+            self._update_app_settings({"ocr_custom_dict": list(entries)})
+
         dlg = OcrToPdfDialog(
             self,
             active_tab_images=tab_images,
+            active_tab_native_pages=tab_native_pages,
             default_base_name=default_name,
             default_dir=default_dir,
             existing_path_checker=lambda p: self._find_tab_by_path(p)[0] >= 0,
             overwrite_protected_checker=lambda p: self._find_overwrite_protected_tab(p) is not None,
+            custom_dict=cur_dict,
+            on_custom_dict_changed=_save_custom_dict,
         )
         if dlg.exec() == QDialog.DialogCode.Accepted:
             meta = dlg.get_output_metadata()

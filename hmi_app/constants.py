@@ -6,7 +6,7 @@ from PyQt6.QtCore import Qt
 
 
 APP_NAME = "HandwrittenImageMiya"
-APP_VERSION = "v3.4.0"
+APP_VERSION = "v4.0.0"
 PROJECT_FORMAT_VERSION = "2.1.0"
 SINGLE_INSTANCE_MUTEX_NAME = f"Local\\{APP_NAME}_SingleInstance_Mutex_v1"
 SINGLE_INSTANCE_LOCK_PATH = os.path.join(tempfile.gettempdir(), f"{APP_NAME}_SingleInstance.lock")
